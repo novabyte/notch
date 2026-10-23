@@ -1,0 +1,64 @@
+// Copyright 2026 Chris Molozian, and Notch Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+package notch
+
+import (
+	"context"
+	"fmt"
+	"time"
+	"weak"
+
+	"github.com/novabyte/notch/internal/link"
+)
+
+func init() {
+	link.AddCollector = func(scope any, name string, owner any, build func(link.Registrar) (func(), error)) (func(), error) {
+		s, _ := scope.(*Scope)
+		if !s.valid() {
+			return nil, errNilScope
+		}
+		return s.addCollector(name, owner, build)
+	}
+	link.Register = func(scope any, specs []link.Spec) ([]any, error) {
+		s, _ := scope.(*Scope)
+		if !s.valid() {
+			return nil, errNilScope
+		}
+		return s.registerAll(specs)
+	}
+	link.RegistryOf = func(scope any) any {
+		if s, _ := scope.(*Scope); s.valid() {
+			return s.reg
+		}
+		return nil
+	}
+	link.SetCounter = func(c any, v uint64) {
+		c.(*Counter).set(v)
+	}
+	link.SetFloatCounter = func(c any, v float64) {
+		c.(*FloatCounter).set(v)
+	}
+	link.LoadHistogram = func(h any, counts []uint64, sum float64) {
+		h.(*Histogram).load(counts, sum)
+	}
+	link.Collect = func(ctx context.Context, reg any, v link.Visitor, f *link.Family, s *link.Series) {
+		reg.(*Registry).collect(ctx, v, f, s)
+	}
+	link.CollectNamed = func(reg any, want func(string) bool, v link.Visitor, lf *link.Family, ls *link.Series) {
+		reg.(*Registry).collectNamed(want, v, lf, ls)
+	}
+	link.Clock = func(reg any) (time.Time, time.Duration) {
+		r := reg.(*Registry)
+		return time.Unix(0, r.startUnixNano), time.Duration(r.now())
+	}
+	link.Live = func(ref any) func() bool {
+		w := weak.Make(ref.(*series))
+		return func() bool { return w.Value() != nil }
+	}
+	link.ReadStats = func(reg any, st *link.Stats) {
+		reg.(*Registry).readStats(st)
+	}
+}
+
+var errNilScope = fmt.Errorf("%w: nil or zero scope", ErrInvalid)
