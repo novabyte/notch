@@ -1,0 +1,26 @@
+# Copyright 2026 Chris Molozian, and Notch Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+version: 2
+
+updates:
+-   package-ecosystem: 'github-actions'
+    directory: '/'
+    schedule:
+        interval: 'weekly'
+    groups:
+        actions:
+            patterns:
+            - '*'
+
+# The root module requires nothing; internal/e2e has the development tools.
+-   package-ecosystem: 'gomod'
+    directories:
+    - '/'
+    - '/internal/e2e'
+    schedule:
+        interval: 'weekly'
+    groups:
+        go:
+            patterns:
+            - '*'

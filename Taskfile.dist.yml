@@ -1,0 +1,67 @@
+# Copyright 2026 Chris Molozian, and Notch Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+version: '3'
+
+tasks:
+    default:
+        cmds:
+        - '{{ .TASK_EXE }} --list'
+        desc: 'List all available tasks.'
+        silent: true
+
+    test:
+        cmds:
+        - go test -race ./...
+        - go test -run Allocations ./...
+        desc: 'Run the tests with the race detector, then the allocation tests without it.'
+
+    bench:
+        cmds:
+        - go test -run '^$' -bench . -benchmem ./...
+        desc: 'Run the benchmarks.'
+
+    soak:
+        vars:
+            SOAKTIME: '{{.SOAKTIME | default "1h"}}'
+        cmds:
+        - go test -race -run '^TestSoak$' -timeout 0 -v . -args -soak={{.SOAKTIME}}
+        desc: 'Run the soak test with the race detector for SOAKTIME (default 1h), for example task soak SOAKTIME=10m.'
+
+    fuzz:
+        vars:
+            FUZZTIME: '{{.FUZZTIME | default "1m"}}'
+        cmds:
+        - |
+            for pkg in .; do
+                targets=$(go test -list '^Fuzz' "$pkg") || exit 1
+                for target in $targets; do
+                    case $target in
+                    Fuzz*)
+                        go test -run '^$' -fuzz "^$target\$" -fuzztime '{{.FUZZTIME}}' "$pkg" || exit 1
+                        ;;
+                    esac
+                done
+            done
+        desc: 'Run each fuzz test for FUZZTIME (default 1m), for example task fuzz FUZZTIME=10m.'
+
+    lint:
+        vars:
+            STATICCHECK:
+                sh: 'go tool -n -modfile=internal/e2e/go.mod staticcheck'
+        cmds:
+        - GOOS=linux go vet ./...
+        - GOOS=darwin go vet ./...
+        - GOOS=windows go vet ./...
+        - GOOS=linux "{{.STATICCHECK}}" ./...
+        - GOOS=darwin "{{.STATICCHECK}}" ./...
+        - GOOS=windows "{{.STATICCHECK}}" ./...
+        - 'test -z "$(gofmt -l .)" || { echo "Run gofmt -w on:"; gofmt -l .; exit 1; }'
+        - go mod tidy -diff
+        - go -C internal/e2e mod tidy -diff
+        desc: 'Vet and staticcheck the module for Linux, macOS and Windows, and check gofmt and go mod tidy in the module and the tools module.'
+
+    vulncheck:
+        cmds:
+        - go tool -modfile=internal/e2e/go.mod govulncheck ./...
+        desc: 'Check the module and the standard library it uses for known vulnerabilities (govulncheck).'

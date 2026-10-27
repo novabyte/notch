@@ -1,4 +1,5 @@
 .task/
+Taskfile.yml
 
 # Edit at https://gitignore.io?templates=linux,macos,windows,go,intellij+all,visualstudiocode,sublimetext
 
