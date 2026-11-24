@@ -33,7 +33,7 @@ tasks:
             FUZZTIME: '{{.FUZZTIME | default "1m"}}'
         cmds:
         - |
-            for pkg in . ./collectors ./notchtest; do
+            for pkg in . ./collectors ./notchtest ./otlp; do
                 targets=$(go test -list '^Fuzz' "$pkg") || exit 1
                 for target in $targets; do
                     case $target in

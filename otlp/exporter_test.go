@@ -1,0 +1,587 @@
+// Copyright 2026 Chris Molozian, and Notch Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+package otlp
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"runtime/debug"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/novabyte/notch"
+	"github.com/novabyte/notch/internal/wire"
+)
+
+// receiver is an OTLP/HTTP endpoint that records the requests it gets,
+// as they come, and answers with status and body. requests decodes them.
+type receiver struct {
+	mu     sync.Mutex
+	bodies [][]byte
+	header []http.Header
+	errs   []error
+	status int
+	ctype  string
+	body   []byte
+	retry  string
+}
+
+func (rc *receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	b, err := io.ReadAll(r.Body)
+	rc.mu.Lock()
+	rc.bodies = append(rc.bodies, b)
+	rc.header = append(rc.header, r.Header.Clone())
+	rc.errs = append(rc.errs, err)
+	status, ctype, resBody, retry := rc.status, rc.ctype, rc.body, rc.retry
+	rc.mu.Unlock()
+	if ctype != "" {
+		w.Header().Set("Content-Type", ctype)
+	}
+	if retry != "" {
+		w.Header().Set("Retry-After", retry)
+	}
+	if status != 0 {
+		w.WriteHeader(status)
+	}
+	_, _ = w.Write(resBody)
+}
+
+// requests decodes the requests the receiver got, and returns them with
+// their headers.
+func (rc *receiver) requests(t *testing.T) ([]request, []http.Header) {
+	t.Helper()
+	rc.mu.Lock()
+	bodies, headers, errs := slices.Clone(rc.bodies), slices.Clone(rc.header), slices.Clone(rc.errs)
+	rc.mu.Unlock()
+	reqs := make([]request, len(bodies))
+	for i, b := range bodies {
+		if errs[i] != nil {
+			t.Fatalf("request %d: reading the body: %v", i, errs[i])
+		}
+		reqs[i] = decodeBody(t, headers[i], b)
+	}
+	return reqs, headers
+}
+
+// count returns the number of requests the receiver got.
+func (rc *receiver) count() int {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	return len(rc.bodies)
+}
+
+func newReceiver(t *testing.T) (*receiver, string) {
+	rc := &receiver{ctype: protobufContentType}
+	srv := httptest.NewServer(rc)
+	t.Cleanup(srv.Close)
+	return rc, srv.URL + "/v1/metrics"
+}
+
+// decodeBody decodes b, the body of a request with the header h, in the
+// compression and encoding h names.
+func decodeBody(t *testing.T, h http.Header, b []byte) request {
+	t.Helper()
+	if h.Get("Content-Encoding") == "gzip" {
+		zr, err := gzip.NewReader(bytes.NewReader(b))
+		if err != nil {
+			t.Fatalf("gzip: %v", err)
+		}
+		if b, err = io.ReadAll(zr); err != nil {
+			t.Fatalf("gzip: %v", err)
+		}
+	}
+	if h.Get("Content-Type") == jsonContentType {
+		return decodeJSONRequest(t, b)
+	}
+	return decodeRequest(t, b)
+}
+
+// mustExporter returns an exporter of r configured by cfg, without the
+// environment.
+func mustExporter(t testing.TB, r *notch.Registry, cfg Config) *Exporter {
+	t.Helper()
+	e, err := newExporter(r, cfg, noEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+// checkExportErr checks that err is nil if want is, and otherwise that it
+// is or wraps a *PartialSuccessError or *StatusError equal to want.
+func checkExportErr(t *testing.T, err, want error) {
+	t.Helper()
+	switch want := want.(type) {
+	case nil:
+		if err != nil {
+			t.Errorf("got %v, want no error", err)
+		}
+	case *PartialSuccessError:
+		if got, ok := errors.AsType[*PartialSuccessError](err); !ok || *got != *want {
+			t.Errorf("got %v, want %v", err, want)
+		}
+	case *StatusError:
+		if got, ok := errors.AsType[*StatusError](err); !ok || *got != *want {
+			t.Errorf("got %#v, want %#v", err, want)
+		}
+	default:
+		t.Fatalf("unexpected error %T", want)
+	}
+}
+
+// TestExport checks the requests of each protocol, with and without gzip:
+// their headers, which replace a Content-Type and a Content-Encoding of
+// Config.Header, name the exporter and its version in the User-Agent and
+// leave out the Idempotency-Key that makes them idempotent, and their
+// resource and point, and that JSON keeps no state per series with
+// cumulative temporality.
+func TestExport(t *testing.T) {
+	r := notch.NewRegistry()
+	notch.Must(r.Scope().CounterVec("c_total", "Count.", []string{"k"})).With("a").Add(2)
+	for _, tc := range []struct {
+		name, protocol, compression string
+		json, gzip                  bool
+	}{
+		{"Protobuf", "", "", false, false},
+		{"ProtobufGzip", "http/protobuf", "GZIP", false, true},
+		{"JSON", " HTTP/JSON", "none", true, false},
+		{"JSONGzip", "http/json", "gzip", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc, url := newReceiver(t)
+			e := mustExporter(t, r, Config{
+				Endpoint:    url,
+				Protocol:    tc.protocol,
+				Compression: tc.compression,
+				Header:      http.Header{"Authorization": {"Bearer x"}, "Content-Type": {"text/plain"}, "Content-Encoding": {"br"}},
+				Resource:    map[string]string{"service.name": "svc"},
+			})
+			if err := e.Export(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			reqs, headers := rc.requests(t)
+			if len(reqs) != 1 {
+				t.Fatalf("%d requests, want 1", len(reqs))
+			}
+			ctype, encoding := protobufContentType, ""
+			if tc.json {
+				ctype = jsonContentType
+			}
+			if tc.gzip {
+				encoding = "gzip"
+			}
+			h := headers[0]
+			if _, ok := h["Idempotency-Key"]; ok || h.Get("Content-Type") != ctype || h.Get("Authorization") != "Bearer x" || h.Get("Content-Encoding") != encoding {
+				t.Errorf("headers %v, want Content-Type %s, Content-Encoding %q and no Idempotency-Key", h, ctype, encoding)
+			}
+			if ua := h.Get("User-Agent"); ua != userAgent(moduleVersion()) || !strings.HasPrefix(ua, "novabyte-notch-otlp") {
+				t.Errorf("User-Agent %q", ua)
+			}
+			req := reqs[0]
+			if got := req.render(); len(req.resource) != 1 || req.resource[0] != "service.name=svc" || len(req.metrics) != 1 || len(req.metrics[0].points) != 1 ||
+				!strings.Contains(got, "c_total sum temporality=2 monotonic \"Count.\"\n  {k=a} start=") || !strings.HasSuffix(got, " int 2\n") {
+				t.Fatalf("got:\n%s", got)
+			}
+			p := req.metrics[0].points[0]
+			if now := uint64(time.Now().UnixNano()); p.start == 0 || p.start > p.time || p.time > now {
+				t.Errorf("start %d, time %d, now %d", p.start, p.time, now)
+			}
+			// With cumulative temporality, JSON keeps no state per series.
+			if n := len(e.enc.states.series); tc.json && n != 0 {
+				t.Errorf("%d states, want 0", n)
+			}
+		})
+	}
+}
+
+func TestExportNothing(t *testing.T) {
+	r := notch.NewRegistry()
+	notch.Must(r.Scope().CounterVec("c_total", "", []string{"a"}))
+	rc, url := newReceiver(t)
+	e := mustExporter(t, r, Config{Endpoint: url})
+	if err := e.Export(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if n := rc.count(); n != 0 {
+		t.Errorf("%d requests without series, want 0", n)
+	}
+}
+
+// TestExportErrors checks the errors of responses in protobuf and in JSON,
+// whatever the protocol of the request.
+func TestExportErrors(t *testing.T) {
+	r := notch.NewRegistry()
+	notch.Must(r.Scope().Counter("c_total", "")).Inc()
+	partial := encodeResponse(3, "bad points")
+	warning := encodeResponse(0, "slow down")
+	status := wire.AppendString(wire.AppendVarint(nil, 1, 3), 2, "invalid metric")
+
+	for _, tc := range []struct {
+		name     string
+		protocol string
+		status   int
+		ctype    string
+		body     string
+		retry    string
+		want     error
+	}{
+		{"empty success", "", 200, protobufContentType, "", "", nil},
+		{"no content", "", 204, "", "", "", nil},
+		{"json success", "", 200, "application/json", "{}", "", nil},
+		{"garbage success", "", 200, protobufContentType, "\xff", "", nil},
+		{"partial success", "", 200, protobufContentType, string(partial), "", &PartialSuccessError{Rejected: 3, Message: "bad points"}},
+		// A warning without rejected data points isn't an error.
+		{"warning", "", 200, protobufContentType + "; charset=binary", string(warning), "", nil},
+		{"bad request", "", 400, protobufContentType, string(status), "", &StatusError{StatusCode: 400, Message: "invalid metric"}},
+		{"bad request without a status", "", 400, protobufContentType, " upstream down\n", "", &StatusError{StatusCode: 400, Message: "upstream down"}},
+		// The Retry-After delay is longer than the timeout, so the 503
+		// isn't retried.
+		{"unavailable", "", 503, "text/plain", " overloaded\n", "7", &StatusError{StatusCode: 503, Message: "overloaded", RetryAfter: 7 * time.Second}},
+		{"JSON empty", "http/json", 200, jsonContentType, "", "", nil},
+		{"JSON null partial success", "http/json", 200, jsonContentType + "; charset=utf-8", `{"partialSuccess":null}`, "", nil},
+		{"JSON empty partial success", "http/json", 200, jsonContentType, `{"partialSuccess":{}}`, "", nil},
+		{"JSON partial success", "http/json", 200, jsonContentType, `{"partialSuccess":{"rejectedDataPoints":"3","errorMessage":"bad points"}}`, "", &PartialSuccessError{Rejected: 3, Message: "bad points"}},
+		{"JSON partial success as a number", "http/json", 200, "Application/JSON", `{"partialSuccess":{"rejectedDataPoints":4,"errorMessage":"bad"},"other":1}`, "", &PartialSuccessError{Rejected: 4, Message: "bad"}},
+		{"JSON warning", "http/json", 200, jsonContentType, `{"partialSuccess":{"errorMessage":"slow down"}}`, "", nil},
+		{"JSON invalid", "http/json", 200, jsonContentType, `{"partialSuccess":{"rejectedDataPoints":"x"}}`, "", nil},
+		{"JSON protobuf response", "http/json", 200, protobufContentType, string(encodeResponse(2, "pb")), "", &PartialSuccessError{Rejected: 2, Message: "pb"}},
+		{"JSON bad request", "http/json", 400, jsonContentType, `{"code":3,"message":"invalid metric"}`, "", &StatusError{StatusCode: 400, Message: "invalid metric"}},
+		{"JSON bad request without a status", "http/json", 400, jsonContentType, " not json\n", "", &StatusError{StatusCode: 400, Message: "not json"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc, url := newReceiver(t)
+			rc.status, rc.ctype, rc.body, rc.retry = tc.status, tc.ctype, []byte(tc.body), tc.retry
+			e := mustExporter(t, r, Config{Endpoint: url, Protocol: tc.protocol, Timeout: 5 * time.Second})
+			checkExportErr(t, e.Export(t.Context()), tc.want)
+			if n := rc.count(); n != 1 {
+				t.Errorf("%d requests, want 1", n)
+			}
+		})
+	}
+}
+
+// cutShort is a response body that ends early, before its length.
+type cutShort struct{ io.Reader }
+
+func (cutShort) Close() error { return nil }
+
+func (b cutShort) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+// TestExportCutShort checks that the status of a response whose body is
+// cut short decides the export: a 503 is retried, and a 200 is a success,
+// which commits its deltas.
+func TestExportCutShort(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := notch.NewRegistry()
+		c := notch.Must(r.Scope().Counter("c_total", ""))
+		var bodies [][]byte
+		tr := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			b, _ := io.ReadAll(req.Body)
+			bodies = append(bodies, b)
+			status := http.StatusOK
+			if len(bodies) == 1 {
+				status = http.StatusServiceUnavailable
+			}
+			// The start of a partial success.
+			body := cutShort{bytes.NewReader(encodeResponse(1, "rejected")[:4])}
+			return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {protobufContentType}}, Body: body, ContentLength: 100, Request: req}, nil
+		})
+		e := mustExporter(t, r, Config{Client: &http.Client{Transport: tr}, Temporality: Delta})
+		c.Add(5)
+		if err := e.Export(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		c.Add(1)
+		if err := e.Export(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		var values []string
+		for _, b := range bodies {
+			values = append(values, decodeRequest(t, b).metrics[0].points[0].value)
+		}
+		if want := []string{"int 5", "int 5", "int 1"}; !slices.Equal(values, want) {
+			t.Errorf("sent %q, want %q", values, want)
+		}
+	})
+}
+
+// TestExportPanic checks that a func that panics during an export panics
+// in Export, whose caller may recover, and that Run passes the panic to
+// onError instead, wrapping an error, and that neither keeps the exporter
+// from encoding and exporting.
+func TestExportPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := notch.NewRegistry()
+		errBang := errors.New("bang")
+		var panics atomic.Value
+		panics.Store([]any{"boom", "boom", errBang})
+		if _, err := r.Scope().GaugeFunc("g", "", func() float64 {
+			if p := panics.Load().([]any); len(p) > 0 {
+				panics.Store(p[1:])
+				panic(p[0])
+			}
+			return 1
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rc := &receiver{ctype: protobufContentType}
+		e := mustExporter(t, r, Config{Client: &http.Client{Transport: memTransport{rc}}, Interval: time.Minute})
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Error("Export didn't panic")
+				}
+			}()
+			_ = e.Export(t.Context())
+		}()
+
+		errs := make(chan error, 10)
+		ctx, cancel := context.WithCancel(t.Context())
+		go e.Run(ctx, func(err error) { errs <- err })
+		if err := <-errs; err == nil || err.Error() != "notch: otlp: export panicked: boom" {
+			t.Errorf("Run passed on %v, want the panic", err)
+		}
+		if err := <-errs; !errors.Is(err, errBang) || err.Error() != "notch: otlp: export panicked: bang" {
+			t.Errorf("Run passed on %v, want the panic wrapping its error", err)
+		}
+		e.AppendRequest(nil)
+		time.Sleep(time.Minute + time.Second)
+		cancel()
+		synctest.Wait()
+		if n := rc.count(); n != 1 || len(errs) != 0 {
+			t.Errorf("%d requests and %d more errors, want 1 request", n, len(errs))
+		}
+	})
+}
+
+// heldTransport answers every request with an empty 200 response at once,
+// and keeps its body to read later, as a transport may read and close it
+// after the response.
+type heldTransport struct {
+	mu     sync.Mutex
+	bodies []io.ReadCloser
+}
+
+func (tr *heldTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	tr.mu.Lock()
+	tr.bodies = append(tr.bodies, req.Body)
+	tr.mu.Unlock()
+	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
+}
+
+// TestExportBodyReuse checks that an export doesn't overwrite the body of
+// an earlier request that the transport hasn't closed, and that once it's
+// closed, the exporter reuses its buffers.
+func TestExportBodyReuse(t *testing.T) {
+	for _, compression := range []string{"none", "gzip"} {
+		t.Run(compression, func(t *testing.T) {
+			r := notch.NewRegistry()
+			c := notch.Must(r.Scope().Counter("c_total", ""))
+			tr := &heldTransport{}
+			e := mustExporter(t, r, Config{Compression: compression, Client: &http.Client{Transport: tr}})
+			var bufs []*byte
+			for range 3 {
+				c.Inc()
+				if err := e.Export(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				bufs = append(bufs, &e.buf[0])
+				if len(tr.bodies) == 2 {
+					for i, body := range tr.bodies {
+						b, err := io.ReadAll(body)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if got, want := decodeBody(t, e.header, b).metrics[0].points[0].value, []string{"int 1", "int 2"}[i]; got != want {
+							t.Errorf("body %d: %s, want %s", i, got, want)
+						}
+						_ = body.Close()
+					}
+				}
+			}
+			if bufs[0] == bufs[1] || bufs[1] != bufs[2] {
+				t.Error("the buffers of a body the transport kept were reused, or those of closed ones weren't")
+			}
+		})
+	}
+}
+
+// TestBuildVersion checks the version of the instrumentation scope, and
+// the User-Agent with it, for the ways a program can build with this
+// module.
+func TestBuildVersion(t *testing.T) {
+	app := debug.Module{Path: "example.com/app", Version: "(devel)"}
+	for _, tc := range []struct {
+		name, want, agent string
+		bi                debug.BuildInfo
+	}{
+		{"main module", "v0.3.0", "novabyte-notch-otlp/0.3.0", debug.BuildInfo{Main: debug.Module{Path: modulePath, Version: "v0.3.0"}}},
+		{"devel main module", "", "novabyte-notch-otlp", debug.BuildInfo{Main: debug.Module{Path: modulePath, Version: "(devel)"}}},
+		{"dependency replaced by a module version", "v0.5.0", "novabyte-notch-otlp/0.5.0", debug.BuildInfo{Main: app, Deps: []*debug.Module{
+			{Path: "example.com/other", Version: "v1.0.0"},
+			{Path: modulePath, Version: "v0.0.0", Replace: &debug.Module{Path: "example.com/fork/metrics", Version: "v0.5.0"}},
+		}}},
+		{"not a dependency, but another module's replacement", "", "novabyte-notch-otlp", debug.BuildInfo{Main: app, Deps: []*debug.Module{
+			{Path: "example.com/other", Version: "v1.0.0", Replace: &debug.Module{Path: modulePath, Version: "v9.9.9"}},
+		}}},
+	} {
+		got := buildVersion(&tc.bi)
+		if agent := userAgent(got); got != tc.want || agent != tc.agent {
+			t.Errorf("%s: version %q and User-Agent %q, want %q and %q", tc.name, got, agent, tc.want, tc.agent)
+		}
+	}
+}
+
+// TestNewExporterInvalid checks the errors of a nil registry and of
+// invalid fields of Config, which come without warnings about an invalid
+// environment and don't show the password or query values of an endpoint
+// or the values of headers.
+func TestNewExporterInvalid(t *testing.T) {
+	r := notch.NewRegistry()
+	env := map[string]string{
+		"OTEL_EXPORTER_OTLP_PROTOCOL":                       "grpc",
+		"OTEL_EXPORTER_OTLP_HEADERS":                        "x",
+		"OTEL_EXPORTER_OTLP_TIMEOUT":                        "1s",
+		"OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE": "none",
+		"OTEL_RESOURCE_ATTRIBUTES":                          "x",
+	}
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+		want string
+	}{
+		{"endpoint without a scheme", Config{Endpoint: "localhost:4318"}, `OTLP endpoint "localhost:4318"`},
+		{"ftp endpoint", Config{Endpoint: "ftp://localhost/v1/metrics"}, `OTLP endpoint "ftp://localhost/v1/metrics"`},
+		{"endpoint without a host", Config{Endpoint: "http:///v1/metrics"}, `OTLP endpoint "http:///v1/metrics"`},
+		{"endpoint with a password", Config{Endpoint: "ftp://user:secret@localhost/v1/metrics"}, `OTLP endpoint "ftp://user:xxxxx@localhost/v1/metrics"`},
+		{"endpoint with a password that doesn't parse", Config{Endpoint: "http://user:secret#x@localhost/v1/metrics"}, `OTLP endpoint "http://xxxxx@localhost/v1/metrics"`},
+		{"endpoint with a query", Config{Endpoint: "ftp://localhost/v1/metrics?api_key=secret"}, `OTLP endpoint "ftp://localhost/v1/metrics?api_key=xxxxx"`},
+		{"negative timeout", Config{Timeout: -1}, "OTLP timeout -1ns"},
+		{"negative interval", Config{Interval: -time.Second}, "OTLP interval -1s"},
+		{"negative timeout and interval", Config{Timeout: -time.Second, Interval: -time.Second}, "OTLP timeout -1s"},
+		{"negative maximum request size", Config{MaxRequestSize: -1}, "OTLP maximum request size -1"},
+		{"compression", Config{Compression: "br"}, `OTLP compression "br"`},
+		{"temporality", Config{Temporality: LowMemory + 1}, "OTLP temporality Temporality(4)"},
+		{"grpc", Config{Endpoint: "http://localhost:4318/v1/metrics", Protocol: "grpc"}, `OTLP protocol "grpc"`},
+		{"protocol", Config{Protocol: "http/jsonl"}, `OTLP protocol "http/jsonl"`},
+		{"header name with a value", Config{Header: http.Header{"Authorization: Bearer secret": {"x"}}}, `OTLP header name "Authorization..."`},
+		{"empty header name", Config{Header: http.Header{"": {"secret"}}}, `OTLP header name ""`},
+		{"header value", Config{Header: http.Header{"X-Token": {"ok", "secret\r\nX-Other: 1"}}}, `OTLP header "X-Token" with a control character in its value`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := newExporter(r, tc.cfg, noEnv)
+			if want := "notch: invalid: " + tc.want; !errors.Is(err, notch.ErrInvalid) || err.Error() != want {
+				t.Errorf("got %v, want %s", err, want)
+			}
+			var warnings []string
+			if _, err := newExporter(r, tc.cfg, warnEnv(env, &warnings)); !errors.Is(err, notch.ErrInvalid) || len(warnings) > 0 {
+				t.Errorf("with an invalid environment: got %v and warnings %q, want ErrInvalid without warnings", err, warnings)
+			}
+		})
+	}
+	if _, err := NewExporter(nil, Config{Getenv: noEnv.getenv}); !errors.Is(err, notch.ErrInvalid) || err.Error() != "notch: invalid: nil registry" {
+		t.Errorf("nil registry: got %v, want ErrInvalid", err)
+	}
+}
+
+// TestExportMaxRequestSize checks that an export whose request is larger
+// than Config.MaxRequestSize before compression fails without sending
+// it, and that with deltas, the next export sends its changes.
+func TestExportMaxRequestSize(t *testing.T) {
+	r := notch.NewRegistry()
+	c := notch.Must(r.Scope().Counter("c_total", ""))
+	c.Add(5)
+	rc, url := newReceiver(t)
+	e := mustExporter(t, r, Config{Endpoint: url, Compression: "gzip", Temporality: Delta, MaxRequestSize: 1})
+	size := len(e.AppendRequest(nil))
+	err := e.Export(t.Context())
+	if want := fmt.Sprintf("notch: otlp: request too large: %d bytes, more than the limit of 1", size); !errors.Is(err, ErrRequestTooLarge) || err.Error() != want {
+		t.Errorf("got %v, want %s", err, want)
+	}
+	if n := rc.count(); n != 0 {
+		t.Fatalf("%d requests, want none", n)
+	}
+	e.maxSize = size
+	c.Add(1)
+	if err := e.Export(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	reqs, _ := rc.requests(t)
+	if len(reqs) != 1 || reqs[0].metrics[0].points[0].value != "int 6" {
+		t.Errorf("requests %+v, want one with the delta 6", reqs)
+	}
+}
+
+// TestConcurrent encodes requests with AppendRequest, cumulative and
+// delta, during exports, while series are updated, created, deleted and
+// dropped, and the text format is scraped.
+func TestConcurrent(t *testing.T) {
+	for _, temporality := range []Temporality{Cumulative, Delta} {
+		t.Run(temporality.String(), func(t *testing.T) {
+			r := notch.NewRegistry()
+			cv := notch.Must(r.Scope().CounterVec("c_total", "", []string{"k"}, notch.WithIdleTimeout(time.Nanosecond), notch.WithMaxSeries(50)))
+			hv := notch.Must(r.Scope().HistogramVec("h", "", []string{"k"}, notch.DefaultBuckets()))
+			_, url := newReceiver(t)
+			e := mustExporter(t, r, Config{Endpoint: url, Temporality: temporality})
+			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+			defer cancel()
+			var wg sync.WaitGroup
+			defer wg.Wait()
+			for i := range 4 {
+				wg.Go(func() {
+					for n := 0; ctx.Err() == nil; n++ {
+						k := strings.Repeat("k", (i*n)%200)
+						cv.With(k).Inc()
+						hv.With(k).Observe(float64(n % 20))
+						if n%50 == 0 {
+							cv.Delete(k)
+						}
+					}
+				})
+			}
+			wg.Go(func() {
+				for ctx.Err() == nil {
+					_ = r.AppendText(nil)
+				}
+			})
+			wg.Go(func() {
+				for ctx.Err() == nil {
+					_ = e.Export(ctx)
+				}
+			})
+			var buf []byte
+			for ctx.Err() == nil {
+				buf = e.AppendRequest(buf[:0])
+				for _, m := range decodeRequest(t, buf).metrics {
+					for _, p := range m.points {
+						var sum uint64
+						for _, n := range p.buckets {
+							sum += n
+						}
+						if m.data == "histogram" && (sum != p.count || len(p.buckets) != len(p.bounds)+1) {
+							t.Fatalf("%s: count %d, buckets %v, bounds %v, want the count of the buckets, one more than the bounds", m.name, p.count, p.buckets, p.bounds)
+						}
+					}
+				}
+			}
+		})
+	}
+}
