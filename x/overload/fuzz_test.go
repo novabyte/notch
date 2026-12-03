@@ -1,0 +1,466 @@
+// Copyright 2026 Chris Molozian, and Notch Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+package overload
+
+import (
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/novabyte/notch"
+)
+
+// FuzzObserve checks that the observer reads what textObserver reads from
+// AppendText, in the registries, signals and updates the input picks (see
+// checkObserve and newWorld for how it's decoded).
+func FuzzObserve(f *testing.F) {
+	for _, seed := range [][]byte{
+		// A tagged GaugeVec with quotes, backslashes and newlines in its
+		// label values, read with Where on them.
+		{
+			0, 0, 2, 2, 1, 4, 2, // registry, family
+			0, 1, 0, 0, 3, 1, 1, 1, 1, 1, 0, 1, 4, // Gauge with Where
+			2,                                                    // steps
+			2, 0, 0, 1, 1, 1, 2, 1, 7, 0, 0, 1, 3, 1, 4, 1, 8, 0, // step 1
+			1, 0, 0, 1, 1, 1, 2, 1, 9, 0, // step 2
+			0, 0, // step 3
+		},
+		// No families.
+		{14, 0, 1, 0, 2, 1, 0, 0, 0, 0},
+		// A HistogramVec with one bound, so two buckets, whose only series
+		// is deleted, leaving the family empty, then created again.
+		{
+			0, 0, 4, 0, 1, 0, 4, // registry, family
+			1, 1, 0, 0, 3, 2, 0, 0, 1, 0, 5, 1, 0, 0, 0, // Quantile, Rate of _bucket
+			3,                                   // steps
+			1, 0, 0, 1, 0, 1, 3, 4, 5, 7, 14, 0, // step 1
+			1, 0, 0, 1, 0, 0, 0, // step 2: delete
+			1, 0, 0, 1, 5, 1, 1, 2, 16, 0, // step 3
+			0, 0, // step 4
+		},
+		// A histogram with native buckets only and a cap of 2 buckets,
+		// which halves its resolution.
+		{
+			0, 0, 6, 0, 0, 0, 1, 1, // registry, family
+			2, 1, 0, 0, 3, 0, 0, 1, 0, 3, 1, 0, 1, 0, 5, 0, 0, 0, 0, // Mean, Rate of _count, Gauge of _bucket
+			2,                                               // steps
+			2, 0, 0, 3, 2, 6, 9, 11, 0, 0, 2, 12, 13, 15, 0, // step 1
+			1, 0, 0, 3, 3, 4, 10, 16, 0, // step 2
+			0, 0, // step 3
+		},
+		// UTF-8 names: a CounterVec in two tagged scopes and a CounterFunc
+		// whose constant label isn't valid UTF-8.
+		{
+			1, 1, 0, 3, 1, 2, 1, 7, 2, 0, 2, 0xff, 'x', // registry, families
+			3, 1, 0, 1, 2, 1, 0, 1, 1, 1, 1, 0, 3, 1, 0, 0, 2, 0xff, 'x', 1, 0, 1, 0, 1, 0, 6, 1, 0, 7, 1, // signals
+			1,                                                    // steps
+			3, 0, 0, 1, 1, 1, 2, 1, 0, 1, 5, 0, 1, 1, 3, 1, 1, 0, // step 1
+			2, 0, 0, 1, 1, 1, 0, 1, 0, 2, 3, 2, // step 2
+		},
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		checkObserve(t, data)
+	})
+}
+
+// TestObserveConsistency runs checkObserve on 50 random inputs, a smoke test
+// of what FuzzObserve explores.
+func TestObserveConsistency(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2))
+	for range 50 {
+		data := make([]byte, 100+r.IntN(1000))
+		for j := range data {
+			data[j] = byte(r.Uint32())
+		}
+		checkObserve(t, data)
+	}
+}
+
+// checkObserve builds a world from data and checks that the readings of an
+// observer and of a textObserver of the signals it picks agree at each of
+// the steps it picks.
+func checkObserve(t *testing.T, data []byte) {
+	in := &fuzzInput{data}
+	w := newWorld(t, in)
+	var hs []Heuristic
+	for i := range 1 + in.intn(8) {
+		hs = append(hs, Heuristic{Name: fmt.Sprintf("h%d", i), Signal: w.signal(in), Threshold: 0.5})
+	}
+	o, err := newObserver(w.reg, hs...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := newTextObserver(w.reg, hs...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_700_000_000, 0)
+	for step := range 1 + in.intn(8) {
+		for range in.intn(32) {
+			w.update(in)
+		}
+		now = now.Add([]time.Duration{time.Second, 0, 250 * time.Millisecond}[in.intn(3)])
+		got := o.Observe(now)
+		want := ref.Observe(now)
+		for i := range want {
+			g, r := got[i], want[i]
+			same := g.Value == r.Value || math.IsNaN(g.Value) && math.IsNaN(r.Value)
+			if g.Valid != r.Valid || g.Valid && (!same || g.Hot != r.Hot) {
+				text := w.reg.AppendText(nil)
+				t.Fatalf("input %q, step %d: %s = %+v, want %+v from\n%s", data, step, hs[i].Signal, g, r, text)
+			}
+		}
+	}
+}
+
+// fuzzInput decodes the choices of a test from bytes, 0 once they run out.
+type fuzzInput struct{ b []byte }
+
+func (in *fuzzInput) next() byte {
+	if len(in.b) == 0 {
+		return 0
+	}
+	c := in.b[0]
+	in.b = in.b[1:]
+	return c
+}
+
+func (in *fuzzInput) intn(n int) int {
+	return int(in.next()) % n
+}
+
+var labelPool = []string{"", `"`, `\`, "\n", "a\"b\\c\n}", "é"}
+
+// labelValue returns a value of labelPool or, once in 8, one of up to 3
+// bytes of the input, which may not be valid UTF-8.
+func (in *fuzzInput) labelValue() string {
+	if in.intn(8) != 0 {
+		return labelPool[in.intn(len(labelPool))]
+	}
+	b := make([]byte, in.intn(4))
+	for i := range b {
+		b[i] = in.next()
+	}
+	return string(b)
+}
+
+var valuePool = []float64{0, 1e-300, 0.001, 0.01, 0.1, 0.25, 0.3, 1, 2.5, 7, 100, 1e6, -0.5, -3, math.Inf(1), math.Inf(-1), math.NaN()}
+
+var boundPool = []float64{-1, 0, 0.005, 0.1, 0.25, 1, 2.5, 10}
+
+const (
+	kindCounter = iota
+	kindFloatCounter
+	kindGauge
+	kindIntGauge
+	kindHistogram
+	kindNative      // native and classic buckets
+	kindNativeOnly  // native buckets only
+	kindCounterFunc // one func per scope
+	kindGaugeFunc
+	numKinds
+)
+
+// A testFamily is a family of a world. text and labels are its name and
+// label names as AppendText writes them, constant label first if tagged.
+type testFamily struct {
+	kind   int
+	text   string
+	labels []string
+	vars   int // variable labels
+	bounds []float64
+	scopes int
+	// series returns the series of the scope i with the variable label
+	// values, del deletes it (nil for families without variable labels),
+	// and funcs holds the values of the funcs.
+	series func(i int, values []string) any
+	del    func(i int, values []string)
+	funcs  []float64
+}
+
+func (f *testFamily) hist() bool {
+	return f.kind == kindHistogram || f.kind == kindNative || f.kind == kindNativeOnly
+}
+
+func (f *testFamily) native() bool {
+	return f.kind == kindNative || f.kind == kindNativeOnly
+}
+
+// A world is a registry the input builds, with its families.
+type world struct {
+	reg  *notch.Registry
+	fams []*testFamily
+}
+
+func newWorld(t testing.TB, in *fuzzInput) *world {
+	flags := in.next()
+	utf8 := flags&1 != 0
+	var opts []notch.RegistryOption
+	if utf8 {
+		opts = append(opts, notch.WithUTF8Names())
+	}
+	w := &world{reg: notch.NewRegistry(opts...)}
+	n := 1 + in.intn(4)
+	if flags&2 != 0 && flags&4 != 0 && flags&8 != 0 {
+		n = 0
+	}
+	for i := range n {
+		w.fams = append(w.fams, w.family(t, in, i, utf8))
+	}
+	return w
+}
+
+func (w *world) family(t testing.TB, in *fuzzInput, i int, utf8 bool) *testFamily {
+	// Classic histograms, whose quantiles the text format has, twice as
+	// often as each other kind.
+	f := &testFamily{kind: in.intn(numKinds + 1)}
+	if f.kind == numKinds {
+		f.kind = kindHistogram
+	}
+	name, text := fmt.Sprintf("m%d", i), fmt.Sprintf("m%d", i)
+	label, constant := "a.1", "c.d"
+	if !utf8 {
+		label, constant = "a_1", "c_d"
+	}
+	if utf8 {
+		name = fmt.Sprintf("m.%d", i)
+		text = fmt.Sprintf("m_%d", i)
+	}
+	if f.kind == kindCounter || f.kind == kindFloatCounter || f.kind == kindCounterFunc {
+		name += "_total"
+		text += "_total"
+	}
+	f.text = text
+	tags := []string{}
+	switch in.intn(4) {
+	case 2:
+		tags = []string{in.labelValue()}
+	case 3:
+		a, b := in.intn(len(labelPool)), in.intn(len(labelPool)-1)
+		if b >= a {
+			b++
+		}
+		tags = []string{labelPool[a], labelPool[b]}
+	}
+	scopes := []*notch.Scope{w.reg.Scope()}
+	if len(tags) > 0 {
+		scopes = scopes[:0]
+		f.labels = append(f.labels, "c_d")
+		for _, v := range tags {
+			scopes = append(scopes, w.reg.Scope().Tagged(notch.Labels{constant: v}))
+		}
+	}
+	f.scopes = len(scopes)
+	var vars []string
+	if f.kind != kindCounterFunc && f.kind != kindGaugeFunc {
+		vars = []string{label, "b"}[:in.intn(3)]
+	}
+	f.vars = len(vars)
+	for _, v := range vars {
+		f.labels = append(f.labels, strings.ReplaceAll(v, ".", "_"))
+	}
+	var hopts []notch.Option
+	switch f.kind {
+	case kindHistogram, kindNative:
+		mask := in.next()
+		for j, b := range boundPool {
+			if mask&(1<<j) != 0 {
+				f.bounds = append(f.bounds, b)
+			}
+		}
+		if len(f.bounds) == 0 {
+			f.bounds = []float64{boundPool[in.intn(len(boundPool))]}
+		}
+	}
+	if f.native() {
+		factor := []float64{0, 2, 1.5, 65536}[in.intn(4)]
+		hopts = append(hopts, notch.WithNativeBuckets(factor, []int{0, 2, 3, 8}[in.intn(4)]))
+		if in.intn(4) == 0 {
+			hopts = append(hopts, notch.WithNativeReset(time.Nanosecond))
+		}
+	}
+	vecs := make([]any, len(scopes))
+	for j, s := range scopes {
+		var err error
+		switch {
+		case f.kind == kindCounterFunc || f.kind == kindGaugeFunc:
+			f.funcs = append(f.funcs, 0)
+			fn := func() float64 { return f.funcs[j] }
+			if f.kind == kindCounterFunc {
+				_, err = s.CounterFunc(name, "", fn)
+			} else {
+				_, err = s.GaugeFunc(name, "", fn)
+			}
+		case len(vars) == 0:
+			switch f.kind {
+			case kindCounter:
+				vecs[j], err = s.Counter(name, "")
+			case kindFloatCounter:
+				vecs[j], err = s.FloatCounter(name, "")
+			case kindGauge:
+				vecs[j], err = s.Gauge(name, "")
+			case kindIntGauge:
+				vecs[j], err = s.IntGauge(name, "")
+			default:
+				vecs[j], err = s.Histogram(name, "", f.bounds, hopts...)
+			}
+		default:
+			switch f.kind {
+			case kindCounter:
+				vecs[j], err = s.CounterVec(name, "", vars)
+			case kindFloatCounter:
+				vecs[j], err = s.FloatCounterVec(name, "", vars)
+			case kindGauge:
+				vecs[j], err = s.GaugeVec(name, "", vars)
+			case kindIntGauge:
+				vecs[j], err = s.IntGaugeVec(name, "", vars)
+			default:
+				vecs[j], err = s.HistogramVec(name, "", vars, f.bounds, hopts...)
+			}
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.series = func(i int, values []string) any {
+		switch v := vecs[i].(type) {
+		case *notch.CounterVec:
+			return v.With(values...)
+		case *notch.FloatCounterVec:
+			return v.With(values...)
+		case *notch.GaugeVec:
+			return v.With(values...)
+		case *notch.IntGaugeVec:
+			return v.With(values...)
+		case *notch.HistogramVec:
+			return v.With(values...)
+		}
+		return vecs[i]
+	}
+	if len(vars) > 0 {
+		f.del = func(i int, values []string) {
+			switch v := vecs[i].(type) {
+			case *notch.CounterVec:
+				v.Delete(values...)
+			case *notch.FloatCounterVec:
+				v.Delete(values...)
+			case *notch.GaugeVec:
+				v.Delete(values...)
+			case *notch.IntGaugeVec:
+				v.Delete(values...)
+			case *notch.HistogramVec:
+				v.Delete(values...)
+			}
+		}
+	}
+	return f
+}
+
+// update makes a change to the registry.
+func (w *world) update(in *fuzzInput) {
+	if len(w.fams) == 0 {
+		return
+	}
+	f := w.fams[in.intn(len(w.fams))]
+	i := in.intn(f.scopes)
+	if f.funcs != nil {
+		switch in.intn(3) {
+		case 0:
+			f.funcs[i] = valuePool[in.intn(len(valuePool))]
+		default:
+			f.funcs[i] += float64(in.intn(10))
+		}
+		return
+	}
+	values := make([]string, f.vars)
+	for j := range values {
+		values[j] = in.labelValue()
+	}
+	if f.del != nil && in.intn(8) == 0 {
+		f.del(i, values)
+		return
+	}
+	op := in.next()
+	switch s := f.series(i, values).(type) {
+	case *notch.Counter:
+		s.Add([]uint64{1, 5, 1 << 60, 0}[op%4])
+	case *notch.FloatCounter:
+		s.Add([]float64{0.5, 1e-3, 3, 1e300}[op%4])
+	case *notch.Gauge:
+		if op%4 == 0 {
+			s.Add(1)
+		} else {
+			s.Set(valuePool[int(op)%len(valuePool)])
+		}
+	case *notch.IntGauge:
+		if op%4 == 0 {
+			s.Add(1)
+		} else {
+			s.Set([]int64{-5, 0, 3, 1 << 62}[op%4])
+		}
+	case *notch.Histogram:
+		for range 1 + op%4 {
+			s.Observe(valuePool[in.intn(len(valuePool))])
+		}
+	}
+}
+
+// signal returns a signal of the world's families, as the input picks.
+func (w *world) signal(in *fuzzInput) Signal {
+	if len(w.fams) == 0 || in.intn(10) == 0 {
+		return []Signal{Gauge("missing"), Rate("m0"), Quantile("m1_count", 0.5)}[in.intn(3)]
+	}
+	f := w.fams[in.intn(len(w.fams))]
+	name := f.text
+	if f.hist() {
+		name += []string{"", "", "", "_count", "_sum", "_bucket"}[in.intn(6)]
+	}
+	var s Signal
+	switch in.intn(8) {
+	case 0:
+		s = Gauge(name)
+	case 1, 2:
+		s = Rate(name)
+	case 3, 4, 5:
+		if name == f.text && f.hist() && !f.native() {
+			s = Quantile(name, []float64{0, 0.25, 0.5, 0.9, 0.99, 1}[in.intn(6)])
+		} else {
+			s = Mean(name)
+		}
+	case 6:
+		return Ratio(Rate(name), Gauge(name))
+	case 7:
+		return InFlight(name, name, in.intn(3))
+	}
+	if s.op == opMean || s.op == opQuantile {
+		s = s.MinSamples([]int{0, 1, 3}[in.intn(3)])
+	}
+	where := notch.Labels{}
+	for range []int{0, 0, 1, 2}[in.intn(4)] {
+		label := "zz"
+		if len(f.labels) > 0 && in.intn(8) != 0 {
+			label = f.labels[in.intn(len(f.labels))]
+		}
+		where[label] = in.labelValue()
+	}
+	if len(where) > 0 {
+		s = s.Where(where)
+	}
+	if strings.HasSuffix(name, "_bucket") && in.intn(2) == 0 {
+		le := "+Inf"
+		if i := in.intn(len(f.bounds) + 2); i < len(f.bounds) {
+			le = strconv.FormatFloat(f.bounds[i], 'g', -1, 64)
+		} else if i == len(f.bounds)+1 {
+			le = "9"
+		}
+		s = s.Where(notch.Labels{"le": le})
+	}
+	return s
+}

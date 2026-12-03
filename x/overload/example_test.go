@@ -1,0 +1,172 @@
+// Copyright 2026 Chris Molozian, and Notch Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+package overload_test
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/novabyte/notch"
+	"github.com/novabyte/notch/collectors"
+	"github.com/novabyte/notch/httpmetrics"
+	"github.com/novabyte/notch/x/overload"
+)
+
+// ExampleThrottle steps a throttle on a clock of its own: a second of slow
+// requests cuts its limit to Backoff times the throughput.
+func ExampleThrottle() {
+	reg := notch.NewRegistry()
+	latency := notch.Must(reg.Scope().Histogram("http_server_request_duration_seconds", "Request latency.", notch.DefaultBuckets()))
+	now := time.Unix(1_700_000_000, 0)
+	throttle, err := overload.NewThrottle(reg.Scope(), overload.ThrottleConfig{
+		Heuristics: []overload.Heuristic{{
+			Name:      "p99",
+			Signal:    overload.Quantile("http_server_request_duration_seconds", 0.99),
+			Threshold: 0.1,
+		}},
+		Throughput: overload.HTTPThroughput(),
+		Now:        func() time.Time { return now },
+	})
+	if err != nil {
+		panic(err)
+	}
+	throttle.Step()
+	for range 1000 {
+		if throttle.Allow() {
+			latency.Observe(0.5)
+		}
+	}
+	now = now.Add(time.Second)
+	rep := throttle.Step()
+	fmt.Printf("hot=%v throughput=%.0f limit=%.0f\n", rep.Hot, rep.Throughput, rep.Limit)
+	// Output: hot=true throughput=1000 limit=700
+}
+
+// ExampleThrottle_Wrap protects a server instrumented with httpmetrics and
+// the Go runtime collectors with the heuristics of ServerHeuristics. Its
+// health checks and metrics are Critical, so the throttle never sheds them,
+// and its clients are the API keys of their requests.
+func ExampleThrottle_Wrap() {
+	reg := notch.NewRegistry()
+	if err := collectors.RegisterGo(reg.Scope()); err != nil {
+		panic(err)
+	}
+	if err := collectors.RegisterGoRuntimeMetrics(reg.Scope()); err != nil {
+		panic(err)
+	}
+	server := notch.Must(httpmetrics.NewServer(reg.Scope()))
+	throttle := notch.Must(overload.NewThrottle(reg.Scope(), overload.ThrottleConfig{
+		Heuristics: overload.ServerHeuristics(100 * time.Millisecond),
+		Throughput: overload.HTTPThroughput(),
+		Classify: func(r *http.Request) overload.Request {
+			switch r.URL.Path {
+			case "/healthz", "/metrics":
+				return overload.Request{Priority: overload.Critical}
+			}
+			return overload.Request{Key: r.Header.Get("X-Api-Key")}
+		},
+	}))
+	defer throttle.Close()
+	// go throttle.Run(ctx)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /hello", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "hello")
+	})
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {})
+	mux.Handle("GET /metrics", reg.Handler())
+	ts := httptest.NewServer(throttle.Wrap(server.Wrap(mux)))
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/hello")
+	if err != nil {
+		panic(err)
+	}
+	resp.Body.Close()
+	fmt.Println(resp.Status)
+	// Output: 200 OK
+}
+
+// ExampleSaturationHeuristics records the metrics of a server's pool of
+// workers that SaturationHeuristics reads: the time each request waited for
+// a worker, and the requests waiting for one or holding one. The handler
+// reads the request before it waits, so slow clients hold no worker.
+func ExampleSaturationHeuristics() {
+	reg := notch.NewRegistry()
+	scope := reg.Scope()
+	wait := notch.Must(scope.Histogram("worker_wait_seconds", "Time requests waited for a worker.", notch.DefaultBuckets()))
+	inPool := notch.Must(scope.IntGauge("worker_requests", "Requests waiting for a worker or holding one."))
+	workers := make(chan struct{}, 16)
+	work := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			return
+		}
+		inPool.Inc()
+		defer inPool.Dec()
+		start := time.Now()
+		select {
+		case workers <- struct{}{}:
+			wait.ObserveSince(start)
+		case <-r.Context().Done():
+			wait.ObserveSince(start)
+			return
+		}
+		defer func() { <-workers }()
+		fmt.Fprintf(w, "%d bytes\n", len(body))
+	})
+	server := notch.Must(httpmetrics.NewServer(scope))
+	throttle := notch.Must(overload.NewThrottle(scope, overload.ThrottleConfig{
+		Heuristics: overload.SaturationHeuristics(100*time.Millisecond, "worker_wait_seconds", "worker_requests"),
+		Throughput: overload.HTTPThroughput(),
+	}))
+	defer throttle.Close()
+	ts := httptest.NewServer(throttle.Wrap(server.Wrap(work)))
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL, "text/plain", strings.NewReader("hello"))
+	if err != nil {
+		panic(err)
+	}
+	io.Copy(os.Stdout, resp.Body)
+	resp.Body.Close()
+	for _, h := range overload.SaturationHeuristics(100*time.Millisecond, "worker_wait_seconds", "worker_requests")[:2] {
+		fmt.Printf("%s: %v above %v\n", h.Name, h.Signal, h.Threshold)
+	}
+	// Output:
+	// 5 bytes
+	// wait_p99: quantile(0.99, worker_wait_seconds) above 0.025
+	// pool_inflight: inflight(gauge(worker_requests), rate(worker_wait_seconds_count), 20) above 0.025
+}
+
+// ExampleFunc steps a throttle whose heuristic is the length of a queue the
+// server keeps, read by a function rather than from a registry: with a nil
+// scope, the throttle reads no registry and records nothing.
+func ExampleFunc() {
+	var queue atomic.Int64
+	now := time.Unix(1_700_000_000, 0)
+	throttle := notch.Must(overload.NewThrottle(nil, overload.ThrottleConfig{
+		Heuristics: []overload.Heuristic{{
+			Name:      "queue",
+			Signal:    overload.Func(func() (float64, bool) { return float64(queue.Load()), true }),
+			Threshold: 100,
+		}},
+		Now: func() time.Time { return now },
+	}))
+	throttle.Step()
+	for range 500 {
+		throttle.Allow()
+	}
+	queue.Store(200)
+	now = now.Add(time.Second)
+	rep := throttle.Step()
+	fmt.Printf("hot=%v admitted=%.0f limit=%.0f\n", rep.Hot, rep.Admitted, rep.Limit)
+	// Output: hot=true admitted=500 limit=350
+}
