@@ -1,0 +1,281 @@
+// Copyright 2026 Chris Molozian, and Notch Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+package sim
+
+import (
+	"fmt"
+	"math"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/novabyte/notch/internal/race"
+	"github.com/novabyte/notch/x/overload"
+)
+
+const slo = 100 * time.Millisecond
+
+// run runs a simulation. A simulation runs on one goroutine, in virtual
+// time, so the race detector has nothing to check in it, and only makes it
+// slow: the tests skip under it.
+func run(t *testing.T, cfg Config) []Result {
+	t.Helper()
+	if race.Enabled {
+		t.Skip("a simulation runs on one goroutine")
+	}
+	rs, err := Run(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rs
+}
+
+// TestUnprotected checks that the simulated server collapses without a
+// throttle: its queue grows until clients give up on everything it serves.
+func TestUnprotected(t *testing.T) {
+	rs := run(t, Overload(1, nil))
+	t.Logf("unprotected:\n%s", table(rs))
+	if rs[0].Good < 0.99*rs[0].Offered {
+		t.Errorf("normal: %+v, want everything served within the SLO", rs[0])
+	}
+	for _, r := range rs[1:4] {
+		if r.Good > 0.05*1600 {
+			t.Errorf("%s: %.0f good per second, want a collapse", r.Phase, r.Good)
+		}
+	}
+}
+
+// TestThrottled checks that the throttle, with either set of heuristics,
+// keeps the simulated server near its capacity and its latency near the SLO
+// under overload, sheds what's left fast, and lets the traffic through
+// again once the overload is over, for several seeds. In the brownout,
+// whose requests miss the SLO however few there are, the latency throttle
+// blows its fuse and holds its limit under what the slowed workers
+// complete, while the saturation throttle, which sees the slow requests
+// don't queue, keeps serving about what they complete without blowing it.
+// The latency throttle's recovery depends on when its fuse heals: when it
+// heals in the brownout's last seconds, the first readings of the recovery
+// are hot, so its recovery is checked on average, as is what it serves in
+// the brownout, about 85 requests per second.
+func TestThrottled(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		th   func(time.Duration) *overload.ThrottleConfig
+	}{{"latency", Protection}, {"saturation", Saturation}} {
+		recovered, browned := 0.0, 0.0
+		const seeds = 5
+		for seed := range uint64(seeds) {
+			rs := run(t, Overload(seed, c.th(slo)))
+			if seed == 0 {
+				t.Logf("%s:\n%s", c.name, table(rs))
+			}
+			normal, spike, slow, brownout, recovery := rs[0], rs[1], rs[2], rs[3], rs[4]
+			if normal.Shed > 0 || normal.Good < 0.99*normal.Offered {
+				t.Errorf("%s, seed %d: normal: %+v, want nothing shed", c.name, seed, normal)
+			}
+			for _, p := range []struct {
+				r        Result
+				capacity float64
+			}{{spike, 1600}, {slow, 800}} {
+				r := p.r
+				if r.Served < 0.85*p.capacity || r.Good < 0.8*p.capacity || r.TimedOut > 0 {
+					t.Errorf("%s, seed %d: %s: %+v, want 85%% of %.0f served, 80%% within the SLO", c.name, seed, r.Phase, r, p.capacity)
+				}
+				if r.Settled > slo*3/2 {
+					t.Errorf("%s, seed %d: %s: settled p99 %v, want at most %v", c.name, seed, r.Phase, r.Settled, slo*3/2)
+				}
+			}
+			switch c.name {
+			case "latency":
+				if brownout.Blown < 0.25 || brownout.Served < 0.5*16/0.15 {
+					t.Errorf("%s, seed %d: brownout: %+v, want the fuse blown, half of what the workers complete, 107 per second, served", c.name, seed, brownout)
+				}
+			case "saturation":
+				if brownout.Served < 0.5*16/0.15 || brownout.Blown > 0 {
+					t.Errorf("%s, seed %d: brownout: %+v, want half of what the workers complete, 107 per second, served, the fuse ok", c.name, seed, brownout)
+				}
+				if recovery.Served < 0.85*recovery.Offered {
+					t.Errorf("%s, seed %d: recovery: %+v, want 85%% of the requests served", c.name, seed, recovery)
+				}
+			}
+			if recovery.Settled > slo {
+				t.Errorf("%s, seed %d: recovery: settled p99 %v, want at most %v", c.name, seed, recovery.Settled, slo)
+			}
+			recovered += recovery.Served / recovery.Offered / seeds
+			browned += brownout.Served / seeds
+		}
+		if recovered < 0.6 {
+			t.Errorf("%s: %.0f%% of the recovery's requests served on average, want 60%%", c.name, 100*recovered)
+		}
+		if c.name == "latency" && browned < 75 {
+			t.Errorf("%s: %.0f requests per second served in the brownout on average, want about 85", c.name, browned)
+		}
+	}
+}
+
+// TestSlowClients checks the probe: slow clients that take none of the
+// workers make the latency heuristic shed most legitimate requests, while
+// the attack lasts for clients that hold requests briefly and after it for
+// those that hold them long, and make httpmetrics' requests in flight shed
+// them once they hold enough at once; the saturation heuristics shed none.
+func TestSlowClients(t *testing.T) {
+	inflight := &overload.ThrottleConfig{Heuristics: []overload.Heuristic{overload.ConcurrencyHeuristic(slo/4, 20)}, Throughput: overload.HTTPThroughput()}
+	for _, c := range []struct {
+		name      string
+		th        *overload.ThrottleConfig
+		share     float64
+		slowFor   time.Duration
+		harmed    bool
+		describes string
+	}{
+		{"latency", Protection(slo), 0.02, 300 * time.Millisecond, true, "16 per second for 300ms"},
+		{"latency", Protection(slo), 0.005, 30 * time.Second, true, "4 per second for 30s"},
+		{"inflight", inflight, 0.02, 300 * time.Millisecond, false, "16 per second for 300ms"},
+		{"inflight", inflight, 0.005, 30 * time.Second, true, "4 per second for 30s"},
+		{"saturation", Saturation(slo), 0.02, 300 * time.Millisecond, false, "16 per second for 300ms"},
+		{"saturation", Saturation(slo), 0.005, 30 * time.Second, false, "4 per second for 30s"},
+	} {
+		rs := run(t, SlowClients(1, c.th, c.share, c.slowFor))
+		during, after := rs[1], rs[2]
+		served := min(during.Served/during.Offered, after.Served/after.Offered)
+		if harmed := served < 0.8; harmed != c.harmed || !c.harmed && served < 0.99 {
+			t.Errorf("%s, slow clients %s: %.0f%% of the legitimate requests served during the attack, %.0f%% after it",
+				c.name, c.describes, 100*during.Served/during.Offered, 100*after.Served/after.Offered)
+		}
+	}
+}
+
+func TestDeterministic(t *testing.T) {
+	a := run(t, Overload(7, Protection(slo)))
+	b := run(t, Overload(7, Protection(slo)))
+	if !reflect.DeepEqual(a, b) {
+		t.Errorf("two runs with the same seed differ:\n%s\n%s", table(a), table(b))
+	}
+}
+
+// TestIdle checks that a throttle doesn't blow its fuse while the server
+// is idle after an overload, and lets the traffic through when it returns.
+func TestIdle(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		th   *overload.ThrottleConfig
+	}{{"latency", Protection(slo)}, {"saturation", Saturation(slo)}} {
+		rs := run(t, Idle(1, c.th))
+		idle, after := rs[2], rs[3]
+		if idle.Blown > 0 || after.Served < 0.99*after.Offered || !math.IsInf(after.Limit, 1) {
+			t.Errorf("%s: idle %+v, after %+v, want the fuse ok, then everything served, unlimited", c.name, idle, after)
+		}
+	}
+}
+
+// TestFlood checks that fairness keeps an attacker's heavy client from
+// crowding out the legitimate ones, which then get nearly all they ask for,
+// and that it can't tell a botnet's clients from legitimate ones.
+func TestFlood(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		fair   bool
+		bots   int
+		served float64
+		atMost bool
+	}{
+		{"heavy client, unfair", false, 0, 0.5, true},
+		{"heavy client, fair", true, 0, 0.95, false},
+		{"botnet, fair", true, 1000, 0.5, true},
+	} {
+		attack := run(t, Flood(1, Saturation(slo), c.fair, c.bots))[1]
+		share := attack.Served / attack.Offered
+		if c.atMost && share > c.served || !c.atMost && share < c.served {
+			t.Errorf("%s: %.0f%% of the legitimate requests served during the attack: %+v", c.name, 100*share, attack)
+		}
+	}
+}
+
+// TestPriorities checks that Low requests are shed before Normal ones: the
+// Normal ones get nearly all the saturation throttle serves of the
+// capacity in a spike, about 90%.
+func TestPriorities(t *testing.T) {
+	spike := run(t, Priorities(1, Saturation(slo)))[1]
+	if spike.Served < 0.8*spike.Offered || spike.LowServed > 0.2*spike.LowOffered {
+		t.Errorf("spike: %.0f%% of the Normal requests served, %.0f%% of the Low ones: %+v",
+			100*spike.Served/spike.Offered, 100*spike.LowServed/spike.LowOffered, spike)
+	}
+}
+
+// TestSlowService checks the server whose requests take a third of the SLO
+// (SlowService) with the saturation throttle, whose pool_inflight sits near
+// its threshold in normal operation: the throttle sheds nothing then,
+// serves 85% of the capacity during the spike and the slowdown, and in the
+// brownout half of what the slowed workers complete, without blowing its
+// fuse. It sheds over half of the recovery's requests, though, and the
+// latency throttle, whose p99 sits near the SLO, sheds in normal operation:
+// such a server needs a target several times what its requests take.
+func TestSlowService(t *testing.T) {
+	for seed := range uint64(5) {
+		rs := run(t, SlowService(seed, Saturation(slo)))
+		if seed == 0 {
+			t.Logf("saturation:\n%s", table(rs))
+		}
+		normal, spike, slow, brownout := rs[0], rs[1], rs[2], rs[3]
+		if normal.Shed > 0 || spike.Served < 0.85*1600 || slow.Served < 0.85*800 || brownout.Served < 0.5*48/0.45 || brownout.Blown > 0 {
+			t.Errorf("seed %d:\n%s", seed, table(rs))
+		}
+	}
+}
+
+// TestTransient checks that the saturation throttle lets the traffic
+// through again after a transient slowdown (Transient), for several seeds:
+// it sheds nothing before, serves 85% of what the slowed workers complete
+// during it (800 per second), where its steps are Slow, and once the
+// service time is restored, serves 90% of the requests within the SLO, and
+// ends unlimited. The latency throttle doesn't recover here: the server's
+// p99 sits near the SLO even unloaded (see TestSlowService), so the limit
+// it cut to in the slowdown has too little headroom to grow by, and it
+// sheds most of the minute that follows, which a target several times what
+// requests take would avoid.
+func TestTransient(t *testing.T) {
+	for seed := range uint64(5) {
+		cfg := Transient(seed, Saturation(slo))
+		last := math.NaN()
+		cfg.Trace = func(_ time.Duration, rep overload.Report) { last = rep.Limit }
+		rs := run(t, cfg)
+		if seed == 0 {
+			t.Logf("saturation:\n%s", table(rs))
+		}
+		normal, slow, restored := rs[0], rs[1], rs[2]
+		if normal.Shed > 0 || slow.Served < 0.85*800 {
+			t.Errorf("seed %d: normal %+v, slowdown %+v, want nothing shed, then 85%% of 800 served", seed, normal, slow)
+		}
+		if restored.Good < 0.9*restored.Offered || restored.Settled > slo || !math.IsInf(last, 1) {
+			t.Errorf("seed %d: restored: %+v, last limit %v, want 90%% served within the SLO, unlimited at the end", seed, restored, last)
+		}
+	}
+}
+
+// table formats results as a Markdown table, for the tests' logs.
+func table(results []Result) string {
+	var b strings.Builder
+	b.WriteString("| phase | offered/s | shed/s | served/s | good/s | timed out/s | p50 | p99 | p99 after 2s | median limit/s | blown |\n")
+	b.WriteString("|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|\n")
+	for _, r := range results {
+		limit, blown, p50, p99, settled := "-", "-", "-", "-", "-"
+		if r.Served > 0 {
+			p50, p99 = r.P50.Round(time.Millisecond).String(), r.P99.Round(time.Millisecond).String()
+		}
+		if r.Settled > 0 {
+			settled = r.Settled.Round(time.Millisecond).String()
+		}
+		if !math.IsNaN(r.Limit) {
+			limit = "unlimited"
+			if !math.IsInf(r.Limit, 1) {
+				limit = fmt.Sprintf("%.0f", r.Limit)
+			}
+			blown = fmt.Sprintf("%.0f%%", 100*r.Blown)
+		}
+		fmt.Fprintf(&b, "| %s | %.0f | %.0f | %.0f | %.0f | %.0f | %s | %s | %s | %s | %s |\n",
+			r.Phase, r.Offered, r.Shed, r.Served, r.Good, r.TimedOut, p50, p99, settled, limit, blown)
+	}
+	return b.String()
+}

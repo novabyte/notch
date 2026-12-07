@@ -14,7 +14,8 @@ tasks:
         cmds:
         - go test -race ./...
         - go test -run Allocations ./...
-        desc: 'Run the tests with the race detector, then the allocation tests without it.'
+        - go test ./x/overload/internal/sim/
+        desc: 'Run the tests with the race detector, then the allocation tests and the overload simulation without it.'
 
     bench:
         cmds:
