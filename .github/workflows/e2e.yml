@@ -1,0 +1,98 @@
+# Copyright 2026 Chris Molozian, and Notch Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+name: 'E2E'
+
+on:
+    pull_request:
+    push:
+        branches:
+        - 'main'
+    schedule:
+    -   cron: '0 6 * * 1'
+    workflow_dispatch:
+
+permissions:
+    contents: 'read'
+
+# A push to a pull request cancels its runs in progress. Every push to main
+# runs to the end, in a group of its own.
+concurrency:
+    group: "${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}"
+    cancel-in-progress: "${{ github.event_name == 'pull_request' }}"
+
+jobs:
+    e2e:
+        name: 'e2e (${{ matrix.suite }}, ${{ matrix.images }} images)'
+        runs-on: 'ubuntu-latest'
+        timeout-minutes: 20
+        # The latest images run weekly and on demand, to show changes in the
+        # servers before the pinned images move, without failing the run.
+        continue-on-error: "${{ matrix.images == 'latest' }}"
+        strategy:
+            fail-fast: false
+            matrix:
+                suite:
+                - 'scrape'
+                images: "${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '[\"pinned\", \"latest\"]' || '[\"pinned\"]') }}"
+        env:
+            SUITE: '${{ matrix.suite }}'
+            NOTCH_E2E_ARTIFACTS: '${{ github.workspace }}/e2e-artifacts'
+            # Empty, compose.yaml's pinned images apply. Prometheus 2 stays
+            # at its last release.
+            PROMETHEUS_V3_IMAGE: "${{ matrix.images == 'latest' && 'prom/prometheus:latest' || '' }}"
+        steps:
+        -   uses: 'actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803' # v6.1.0
+        -   uses: 'actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16' # v6.5.0
+            with:
+                cache: false
+                go-version-file: 'go.mod'
+        # As in the CI workflow. The latest images' jobs can start from the
+        # pinned images' cache.
+        -   name: 'Locate the Go caches'
+            id: 'go'
+            run: |
+                {
+                    echo "version=$(go env GOVERSION)"
+                    echo "build=$(go env GOCACHE)"
+                    echo "modules=$(go env GOMODCACHE)"
+                } >> "$GITHUB_OUTPUT"
+        -   uses: 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9' # v6.1.0
+            with:
+                path: |
+                    ${{ steps.go.outputs.build }}
+                    ${{ steps.go.outputs.modules }}
+                key: "go-e2e-${{ runner.os }}-${{ steps.go.outputs.version }}-${{ matrix.suite }}-${{ matrix.images }}-${{ hashFiles('**/go.mod', '**/go.sum', '**/*.go') }}"
+                restore-keys: |
+                    go-e2e-${{ runner.os }}-${{ steps.go.outputs.version }}-${{ matrix.suite }}-${{ matrix.images }}-
+                    go-e2e-${{ runner.os }}-${{ steps.go.outputs.version }}-${{ matrix.suite }}-
+        -   name: 'Pull the images'
+            run: |
+                for attempt in 1 2 3; do
+                    docker compose -f "internal/e2e/$SUITE/compose.yaml" pull && exit 0
+                    sleep $((attempt * 15))
+                done
+                exit 1
+        -   name: 'Start the servers'
+            run: 'docker compose -f "internal/e2e/$SUITE/compose.yaml" up -d --wait --wait-timeout 120'
+        -   name: 'Run the suite'
+            run: 'go -C internal/e2e test -count=1 -v "./$SUITE/"'
+            env:
+                NOTCH_E2E: '1'
+        -   name: 'Dump the server logs'
+            if: 'failure()'
+            run: |
+                mkdir -p "$NOTCH_E2E_ARTIFACTS"
+                docker compose -f "internal/e2e/$SUITE/compose.yaml" logs --no-color | tee "$NOTCH_E2E_ARTIFACTS/compose.log"
+        -   name: 'Upload the artifacts'
+            if: 'failure()'
+            uses: 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9' # v7.0.2
+            with:
+                name: 'e2e-${{ matrix.suite }}-${{ matrix.images }}'
+                path: |
+                    ${{ env.NOTCH_E2E_ARTIFACTS }}
+                if-no-files-found: 'ignore'
+                retention-days: 7
+        -   name: 'Stop the servers'
+            if: 'always()'
+            run: 'docker compose -f "internal/e2e/$SUITE/compose.yaml" down -v'

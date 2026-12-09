@@ -1,0 +1,114 @@
+# Copyright 2026 Chris Molozian, and Notch Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+# Five Prometheus servers scrape the handlers the test in this directory
+# serves on host.docker.internal:18080, and two promtool loops lint its text
+# output and post the results back to it. The Prometheus 3 servers have the
+# openmetrics2 feature flag, which only changes how they parse OpenMetrics
+# 2.0, so only the jobs that ask for it use it; promtool can't lint 2.0.
+
+name: 'notch-e2e-scrape'
+
+x-prometheus: &prometheus
+    extra_hosts:
+    - 'host.docker.internal:host-gateway'
+    tmpfs:
+    - '/prometheus:mode=1777'
+    volumes:
+    - '.:/etc/e2e:ro'
+    healthcheck:
+        test:
+        - 'CMD'
+        - 'wget'
+        - '-q'
+        - '-O'
+        - '/dev/null'
+        - 'http://localhost:9090/-/ready'
+        interval: '1s'
+        timeout: '5s'
+        retries: 60
+
+x-promtool: &promtool
+    extra_hosts:
+    - 'host.docker.internal:host-gateway'
+    # The loop would run as PID 1, which ignores SIGTERM, so docker compose
+    # down would wait for it to time out.
+    init: true
+    entrypoint:
+    - '/bin/sh'
+    - '-c'
+    - |
+        while true; do
+            for handler in main utf8 edge; do
+                url="http://host.docker.internal:18080/lint/$$handler"
+                if wget -q -T 5 -O /tmp/metrics --header 'Accept: text/plain;version=0.0.4' "$$url" 2> /dev/null; then
+                    promtool check metrics < /tmp/metrics > /tmp/result 2>&1
+                    echo "exit $$?" >> /tmp/result
+                    wget -q -T 5 -O /dev/null --post-file /tmp/result "$$url/$$PROMTOOL"
+                fi
+            done
+            sleep 1
+        done
+
+services:
+    v3:
+        <<: *prometheus
+        image: '${PROMETHEUS_V3_IMAGE:-prom/prometheus:v3.17.0}'
+        command:
+        - '--config.file=/etc/e2e/v3.yml'
+        - '--storage.tsdb.path=/prometheus'
+        - '--enable-feature=exemplar-storage,openmetrics2'
+        ports:
+        - '127.0.0.1:19090:9090'
+
+    v3-ct:
+        <<: *prometheus
+        image: '${PROMETHEUS_V3_IMAGE:-prom/prometheus:v3.17.0}'
+        command:
+        - '--config.file=/etc/e2e/v3-ct.yml'
+        - '--storage.tsdb.path=/prometheus'
+        - '--enable-feature=exemplar-storage,created-timestamp-zero-ingestion,openmetrics2'
+        ports:
+        - '127.0.0.1:19091:9090'
+
+    v3-st:
+        <<: *prometheus
+        image: '${PROMETHEUS_V3_IMAGE:-prom/prometheus:v3.17.0}'
+        command:
+        - '--config.file=/etc/e2e/v3-st.yml'
+        - '--storage.tsdb.path=/prometheus'
+        - '--enable-feature=exemplar-storage,st-storage,use-start-timestamps,promql-experimental-functions,openmetrics2'
+        ports:
+        - '127.0.0.1:19092:9090'
+
+    v2:
+        <<: *prometheus
+        image: '${PROMETHEUS_V2_IMAGE:-prom/prometheus:v2.55.1}'
+        command:
+        - '--config.file=/etc/e2e/v2.yml'
+        - '--storage.tsdb.path=/prometheus'
+        - '--enable-feature=exemplar-storage'
+        ports:
+        - '127.0.0.1:19093:9090'
+
+    v2-nh:
+        <<: *prometheus
+        image: '${PROMETHEUS_V2_IMAGE:-prom/prometheus:v2.55.1}'
+        command:
+        - '--config.file=/etc/e2e/v2-nh.yml'
+        - '--storage.tsdb.path=/prometheus'
+        - '--enable-feature=exemplar-storage,native-histograms'
+        ports:
+        - '127.0.0.1:19094:9090'
+
+    promtool-v3:
+        <<: *promtool
+        image: '${PROMETHEUS_V3_IMAGE:-prom/prometheus:v3.17.0}'
+        environment:
+            PROMTOOL: 'v3'
+
+    promtool-v2:
+        <<: *promtool
+        image: '${PROMETHEUS_V2_IMAGE:-prom/prometheus:v2.55.1}'
+        environment:
+            PROMTOOL: 'v2'

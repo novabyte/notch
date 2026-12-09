@@ -1,0 +1,62 @@
+# Copyright 2026 Chris Molozian, and Notch Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+# Each job's metrics_path is its name, which selects the handler in
+# scrape_test.go.
+
+global:
+    scrape_interval: '1s'
+    scrape_timeout: '1s'
+
+scrape_configs:
+-   job_name: 'v2-default'
+    metrics_path: '/v2-default'
+    static_configs: &targets
+    -   targets:
+        - 'host.docker.internal:18080'
+-   job_name: 'v2-proto'
+    metrics_path: '/v2-proto'
+    static_configs: *targets
+    scrape_protocols:
+    - 'PrometheusProto'
+-   job_name: 'v2-om1'
+    metrics_path: '/v2-om1'
+    static_configs: *targets
+    scrape_protocols:
+    - 'OpenMetricsText1.0.0'
+-   job_name: 'v2-om001'
+    metrics_path: '/v2-om001'
+    static_configs: *targets
+    scrape_protocols:
+    - 'OpenMetricsText0.0.1'
+-   job_name: 'v2-text004'
+    metrics_path: '/v2-text004'
+    static_configs: *targets
+    scrape_protocols:
+    - 'PrometheusText0.0.4'
+-   job_name: 'v2-created'
+    metrics_path: '/v2-created'
+    static_configs: *targets
+-   job_name: 'v2-noom'
+    metrics_path: '/v2-noom'
+    static_configs: *targets
+-   job_name: 'v2-utf8'
+    metrics_path: '/v2-utf8'
+    static_configs: *targets
+-   job_name: 'v2-utf8-noom'
+    metrics_path: '/v2-utf8-noom'
+    static_configs: *targets
+-   job_name: 'v2-utf8-proto'
+    metrics_path: '/v2-utf8-proto'
+    static_configs: *targets
+    scrape_protocols:
+    - 'PrometheusProto'
+-   job_name: 'v2-edge'
+    metrics_path: '/v2-edge'
+    static_configs: *targets
+-   job_name: 'v2-edge-noom'
+    metrics_path: '/v2-edge-noom'
+    static_configs: *targets
+-   job_name: 'v2-edge-utf8'
+    metrics_path: '/v2-edge-utf8'
+    static_configs: *targets

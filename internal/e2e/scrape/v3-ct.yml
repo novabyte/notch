@@ -1,0 +1,45 @@
+# Copyright 2026 Chris Molozian, and Notch Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+# Each job's metrics_path is its name, which selects the handler in
+# scrape_test.go.
+
+global:
+    scrape_interval: '1s'
+    scrape_timeout: '1s'
+
+scrape_configs:
+-   job_name: 'ct-default'
+    metrics_path: '/ct-default'
+    static_configs: &targets
+    -   targets:
+        - 'host.docker.internal:18080'
+-   job_name: 'ct-native'
+    metrics_path: '/ct-native'
+    static_configs: *targets
+    scrape_native_histograms: true
+-   job_name: 'ct-om-created'
+    metrics_path: '/ct-om-created'
+    static_configs: *targets
+    scrape_protocols:
+    - 'OpenMetricsText1.0.0'
+-   job_name: 'ct-om'
+    metrics_path: '/ct-om'
+    static_configs: *targets
+    scrape_protocols:
+    - 'OpenMetricsText1.0.0'
+-   job_name: 'ct-text'
+    metrics_path: '/ct-text'
+    static_configs: *targets
+    scrape_protocols:
+    - 'PrometheusText0.0.4'
+-   job_name: 'ct-utf8-created'
+    metrics_path: '/ct-utf8-created'
+    static_configs: *targets
+    scrape_protocols:
+    - 'OpenMetricsText1.0.0'
+-   job_name: 'ct-om2'
+    metrics_path: '/ct-om2'
+    static_configs: *targets
+    scrape_protocols:
+    - 'OpenMetricsText2.0.0'

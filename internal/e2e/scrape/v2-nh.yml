@@ -1,0 +1,37 @@
+# Copyright 2026 Chris Molozian, and Notch Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+# Each job's metrics_path is its name, which selects the handler in
+# scrape_test.go.
+
+global:
+    scrape_interval: '1s'
+    scrape_timeout: '1s'
+
+scrape_configs:
+-   job_name: 'v2nh-default'
+    metrics_path: '/v2nh-default'
+    static_configs: &targets
+    -   targets:
+        - 'host.docker.internal:18080'
+-   job_name: 'v2nh-classic'
+    metrics_path: '/v2nh-classic'
+    static_configs: *targets
+    scrape_classic_histograms: true
+-   job_name: 'v2nh-noom'
+    metrics_path: '/v2nh-noom'
+    static_configs: *targets
+-   job_name: 'v2nh-om1'
+    metrics_path: '/v2nh-om1'
+    static_configs: *targets
+    scrape_protocols:
+    - 'OpenMetricsText1.0.0'
+-   job_name: 'v2nh-utf8'
+    metrics_path: '/v2nh-utf8'
+    static_configs: *targets
+-   job_name: 'v2nh-edge'
+    metrics_path: '/v2nh-edge'
+    static_configs: *targets
+-   job_name: 'v2nh-edge-utf8'
+    metrics_path: '/v2nh-edge-utf8'
+    static_configs: *targets

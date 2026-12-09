@@ -54,15 +54,54 @@ tasks:
         - GOOS=linux go vet ./...
         - GOOS=darwin go vet ./...
         - GOOS=windows go vet ./...
+        - GOOS=linux go -C internal/e2e vet ./...
         - GOOS=linux "{{.STATICCHECK}}" ./...
         - GOOS=darwin "{{.STATICCHECK}}" ./...
         - GOOS=windows "{{.STATICCHECK}}" ./...
+        - cd internal/e2e && GOOS=linux "{{.STATICCHECK}}" ./...
         - 'test -z "$(gofmt -l .)" || { echo "Run gofmt -w on:"; gofmt -l .; exit 1; }'
         - go mod tidy -diff
         - go -C internal/e2e mod tidy -diff
-        desc: 'Vet and staticcheck the module for Linux, macOS and Windows, and check gofmt and go mod tidy in the module and the tools module.'
+        desc: 'Vet and staticcheck the module for Linux, macOS and Windows and the end-to-end tests for Linux, and check gofmt and go mod tidy in both modules.'
+
+    e2e:
+        vars:
+            SUITES: '{{.SUITE | default "scrape"}}'
+        cmds:
+        - |
+            status=0
+            compose=''
+            trap 'if [ -n "$compose" ]; then docker compose -f "$compose" down -v; fi' EXIT
+            for suite in {{.SUITES}}; do
+                compose="internal/e2e/$suite/compose.yaml"
+                failed=0
+                if docker compose -f "$compose" up -d --wait --wait-timeout 120; then
+                    NOTCH_E2E=1 go -C internal/e2e test -count=1 -v "./$suite/" || failed=1
+                else
+                    failed=1
+                fi
+                if [ "$failed" -ne 0 ]; then
+                    docker compose -f "$compose" logs --no-color
+                    status=1
+                fi
+                docker compose -f "$compose" down -v
+                compose=''
+            done
+            exit "$status"
+        desc: 'Run the end-to-end suites against the servers their compose.yaml starts in Docker, and stop them even on failure (SUITE=scrape for one).'
 
     vulncheck:
         cmds:
         - go tool -modfile=internal/e2e/go.mod govulncheck ./...
-        desc: 'Check the module and the standard library it uses for known vulnerabilities (govulncheck).'
+        # The end-to-end tests are checked as test binaries, since
+        # govulncheck -test skips what a package's own test files import.
+        - |
+            dir="$(mktemp -d)"
+            status=0
+            go -C internal/e2e test -c -o "$dir/" ./... || status=1
+            for bin in "$dir"/*; do
+                go tool -modfile=internal/e2e/go.mod govulncheck -mode=binary "$bin" || status=1
+            done
+            rm -rf "$dir"
+            exit "$status"
+        desc: 'Check the module, the end-to-end tests and the standard library they use for known vulnerabilities (govulncheck).'

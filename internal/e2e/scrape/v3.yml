@@ -1,0 +1,217 @@
+# Copyright 2026 Chris Molozian, and Notch Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+# Each job's metrics_path is its name, which selects the handler in
+# scrape_test.go.
+
+global:
+    scrape_interval: '1s'
+    scrape_timeout: '1s'
+
+scrape_configs:
+-   job_name: 'v3-default'
+    metrics_path: '/v3-default'
+    static_configs: &targets
+    -   targets:
+        - 'host.docker.internal:18080'
+-   job_name: 'v3-proto'
+    metrics_path: '/v3-proto'
+    static_configs: *targets
+    scrape_protocols:
+    - 'PrometheusProto'
+-   job_name: 'v3-om1'
+    metrics_path: '/v3-om1'
+    static_configs: *targets
+    scrape_protocols:
+    - 'OpenMetricsText1.0.0'
+-   job_name: 'v3-om001'
+    metrics_path: '/v3-om001'
+    static_configs: *targets
+    scrape_protocols:
+    - 'OpenMetricsText0.0.1'
+-   job_name: 'v3-text1'
+    metrics_path: '/v3-text1'
+    static_configs: *targets
+    scrape_protocols:
+    - 'PrometheusText1.0.0'
+-   job_name: 'v3-text004'
+    metrics_path: '/v3-text004'
+    static_configs: *targets
+    scrape_protocols:
+    - 'PrometheusText0.0.4'
+-   job_name: 'v3-native'
+    metrics_path: '/v3-native'
+    static_configs: *targets
+    scrape_native_histograms: true
+-   job_name: 'v3-native-classic'
+    metrics_path: '/v3-native-classic'
+    static_configs: *targets
+    scrape_native_histograms: true
+    always_scrape_classic_histograms: true
+-   job_name: 'v3-created'
+    metrics_path: '/v3-created'
+    static_configs: *targets
+-   job_name: 'v3-noom'
+    metrics_path: '/v3-noom'
+    static_configs: *targets
+-   job_name: 'v3-noom-native'
+    metrics_path: '/v3-noom-native'
+    static_configs: *targets
+    scrape_native_histograms: true
+-   job_name: 'v3-nhcb'
+    metrics_path: '/v3-nhcb'
+    static_configs: *targets
+    convert_classic_histograms_to_nhcb: true
+-   job_name: 'v3-utf8'
+    metrics_path: '/v3-utf8'
+    static_configs: *targets
+-   job_name: 'v3-utf8-noom'
+    metrics_path: '/v3-utf8-noom'
+    static_configs: *targets
+-   job_name: 'v3-utf8-native'
+    metrics_path: '/v3-utf8-native'
+    static_configs: *targets
+    scrape_native_histograms: true
+-   job_name: 'v3-utf8-text004'
+    metrics_path: '/v3-utf8-text004'
+    static_configs: *targets
+    scrape_protocols:
+    - 'PrometheusText0.0.4'
+-   job_name: 'v3-utf8-legacy'
+    metrics_path: '/v3-utf8-legacy'
+    static_configs: *targets
+    metric_name_validation_scheme: 'legacy'
+-   job_name: 'v3-utf8-dots'
+    metrics_path: '/v3-utf8-dots'
+    static_configs: *targets
+    metric_name_escaping_scheme: 'dots'
+-   job_name: 'v3-utf8-values'
+    metrics_path: '/v3-utf8-values'
+    static_configs: *targets
+    metric_name_escaping_scheme: 'values'
+-   job_name: 'v3-utf8-nhcb'
+    metrics_path: '/v3-utf8-nhcb'
+    static_configs: *targets
+    convert_classic_histograms_to_nhcb: true
+-   job_name: 'v3-edge'
+    metrics_path: '/v3-edge'
+    static_configs: *targets
+-   job_name: 'v3-edge-text'
+    metrics_path: '/v3-edge-text'
+    static_configs: *targets
+    scrape_protocols:
+    - 'PrometheusText0.0.4'
+-   job_name: 'v3-edge-proto'
+    metrics_path: '/v3-edge-proto'
+    static_configs: *targets
+    scrape_protocols:
+    - 'PrometheusProto'
+-   job_name: 'v3-edge-native'
+    metrics_path: '/v3-edge-native'
+    static_configs: *targets
+    scrape_native_histograms: true
+-   job_name: 'v3-edge-nhcb'
+    metrics_path: '/v3-edge-nhcb'
+    static_configs: *targets
+    convert_classic_histograms_to_nhcb: true
+-   job_name: 'v3-edge-utf8'
+    metrics_path: '/v3-edge-utf8'
+    static_configs: *targets
+-   job_name: 'v3-edge-utf8-native'
+    metrics_path: '/v3-edge-utf8-native'
+    static_configs: *targets
+    scrape_native_histograms: true
+-   job_name: 'om2'
+    metrics_path: '/om2'
+    static_configs: *targets
+    scrape_protocols:
+    - 'OpenMetricsText2.0.0'
+    - 'OpenMetricsText2.0.0-rc'
+    - 'OpenMetricsText1.0.0'
+-   job_name: 'om2-rc'
+    metrics_path: '/om2-rc'
+    static_configs: *targets
+    scrape_protocols:
+    - 'OpenMetricsText2.0.0-rc'
+-   job_name: 'om2-off'
+    metrics_path: '/om2-off'
+    static_configs: *targets
+    scrape_protocols:
+    - 'OpenMetricsText2.0.0'
+    - 'OpenMetricsText1.0.0'
+-   job_name: 'om2-native'
+    metrics_path: '/om2-native'
+    static_configs: *targets
+    scrape_native_histograms: true
+    scrape_protocols:
+    - 'OpenMetricsText2.0.0'
+    - 'PrometheusProto'
+-   job_name: 'om2-native-classic'
+    metrics_path: '/om2-native-classic'
+    static_configs: *targets
+    scrape_native_histograms: true
+    always_scrape_classic_histograms: true
+    scrape_protocols:
+    - 'OpenMetricsText2.0.0'
+-   job_name: 'om2-nhcb'
+    metrics_path: '/om2-nhcb'
+    static_configs: *targets
+    convert_classic_histograms_to_nhcb: true
+    scrape_protocols:
+    - 'OpenMetricsText2.0.0'
+-   job_name: 'om2-utf8'
+    metrics_path: '/om2-utf8'
+    static_configs: *targets
+    scrape_protocols:
+    - 'OpenMetricsText2.0.0'
+-   job_name: 'om2-utf8-rc'
+    metrics_path: '/om2-utf8-rc'
+    static_configs: *targets
+    scrape_protocols:
+    - 'OpenMetricsText2.0.0-rc'
+-   job_name: 'om2-utf8-native'
+    metrics_path: '/om2-utf8-native'
+    static_configs: *targets
+    scrape_native_histograms: true
+    scrape_protocols:
+    - 'OpenMetricsText2.0.0'
+-   job_name: 'om2-utf8-legacy'
+    metrics_path: '/om2-utf8-legacy'
+    static_configs: *targets
+    metric_name_validation_scheme: 'legacy'
+    scrape_protocols:
+    - 'OpenMetricsText2.0.0'
+-   job_name: 'om2-utf8-dots'
+    metrics_path: '/om2-utf8-dots'
+    static_configs: *targets
+    metric_name_escaping_scheme: 'dots'
+    scrape_protocols:
+    - 'OpenMetricsText2.0.0'
+-   job_name: 'om2-utf8-values'
+    metrics_path: '/om2-utf8-values'
+    static_configs: *targets
+    metric_name_escaping_scheme: 'values'
+    scrape_protocols:
+    - 'OpenMetricsText2.0.0'
+-   job_name: 'om2-edge'
+    metrics_path: '/om2-edge'
+    static_configs: *targets
+    scrape_protocols:
+    - 'OpenMetricsText2.0.0'
+-   job_name: 'om2-edge-native'
+    metrics_path: '/om2-edge-native'
+    static_configs: *targets
+    scrape_native_histograms: true
+    scrape_protocols:
+    - 'OpenMetricsText2.0.0'
+-   job_name: 'om2-edge-nhcb'
+    metrics_path: '/om2-edge-nhcb'
+    static_configs: *targets
+    convert_classic_histograms_to_nhcb: true
+    scrape_protocols:
+    - 'OpenMetricsText2.0.0'
+-   job_name: 'om2-edge-utf8'
+    metrics_path: '/om2-edge-utf8'
+    static_configs: *targets
+    scrape_protocols:
+    - 'OpenMetricsText2.0.0'

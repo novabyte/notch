@@ -13,7 +13,8 @@ updates:
             patterns:
             - '*'
 
-# The root module requires nothing; internal/e2e has the development tools.
+# The root module requires nothing; internal/e2e has the end-to-end tests'
+# dependencies and the development tools.
 -   package-ecosystem: 'gomod'
     directories:
     - '/'
@@ -24,3 +25,19 @@ updates:
         go:
             patterns:
             - '*'
+
+# A suite's images in one pull request, whose E2E run tests them. Prometheus 2
+# stays at v2.55.1, its last release.
+-   package-ecosystem: 'docker-compose'
+    directories:
+    - '/internal/e2e/scrape'
+    schedule:
+        interval: 'weekly'
+    groups:
+        images:
+            patterns:
+            - '*'
+    ignore:
+    -   dependency-name: 'prom/prometheus'
+        update-types:
+        - 'version-update:semver-major'
