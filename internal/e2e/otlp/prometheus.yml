@@ -1,0 +1,9 @@
+# Copyright 2026 Chris Molozian, and Notch Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+storage:
+    exemplars:
+        max_exemplars: 100000
+
+otlp:
+    translation_strategy: 'UnderscoreEscapingWithSuffixes'

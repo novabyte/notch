@@ -66,13 +66,16 @@ tasks:
 
     e2e:
         vars:
-            SUITES: '{{.SUITE | default "scrape"}}'
+            SUITES: '{{.SUITE | default "scrape otlp"}}'
         cmds:
         - |
             status=0
             compose=''
             trap 'if [ -n "$compose" ]; then docker compose -f "$compose" down -v; fi' EXIT
             for suite in {{.SUITES}}; do
+                if [ "$suite" = 'otlp' ]; then
+                    rm -rf internal/e2e/otlp/testdata/*.json internal/e2e/otlp/testdata/in
+                fi
                 compose="internal/e2e/$suite/compose.yaml"
                 failed=0
                 if docker compose -f "$compose" up -d --wait --wait-timeout 120; then
@@ -88,7 +91,7 @@ tasks:
                 compose=''
             done
             exit "$status"
-        desc: 'Run the end-to-end suites against the servers their compose.yaml starts in Docker, and stop them even on failure (SUITE=scrape for one).'
+        desc: 'Run the end-to-end suites against the servers their compose.yaml starts in Docker, and stop them even on failure (SUITE=scrape or SUITE=otlp for one).'
 
     vulncheck:
         cmds:

@@ -1,0 +1,89 @@
+# Copyright 2026 Chris Molozian, and Notch Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+extensions:
+    health_check:
+        endpoint: '0.0.0.0:13133'
+    bearertokenauth/server:
+        scheme: 'Bearer'
+        token: 'test-token-not-a-secret'
+
+receivers:
+    otlp:
+        protocols:
+            http:
+                endpoint: '0.0.0.0:4318'
+                include_metadata: true
+    otlp/auth:
+        protocols:
+            http:
+                endpoint: '0.0.0.0:4319'
+                include_metadata: true
+                auth:
+                    authenticator: 'bearertokenauth/server'
+    otlp_json_file:
+        include:
+        - '/out/in/*.jsonl'
+        start_at: 'beginning'
+        poll_interval: '100ms'
+
+# The headers the test checks become attributes of the data points.
+processors:
+    attributes/headers:
+        actions:
+        -   key: 'hdr.x_e2e'
+            from_context: 'metadata.x-e2e'
+            action: 'insert'
+        -   key: 'hdr.user_agent'
+            from_context: 'metadata.user-agent'
+            action: 'insert'
+        -   key: 'hdr.content_type'
+            from_context: 'metadata.content-type'
+            action: 'insert'
+        -   key: 'hdr.content_encoding'
+            from_context: 'metadata.content-encoding'
+            action: 'insert'
+
+exporters:
+    file/main:
+        path: '/out/main.json'
+        flush_interval: '100ms'
+    file/auth:
+        path: '/out/auth.json'
+        flush_interval: '100ms'
+    file/jsonl:
+        path: '/out/jsonl.json'
+        flush_interval: '100ms'
+
+service:
+    extensions:
+    - 'health_check'
+    - 'bearertokenauth/server'
+    pipelines:
+        metrics/main:
+            receivers:
+            - 'otlp'
+            processors:
+            - 'attributes/headers'
+            exporters:
+            - 'file/main'
+        metrics/auth:
+            receivers:
+            - 'otlp/auth'
+            processors:
+            - 'attributes/headers'
+            exporters:
+            - 'file/auth'
+        metrics/jsonl:
+            receivers:
+            - 'otlp_json_file'
+            exporters:
+            - 'file/jsonl'
+    telemetry:
+        metrics:
+            readers:
+            -   pull:
+                    exporter:
+                        prometheus:
+                            host: '0.0.0.0'
+                            port: 8888

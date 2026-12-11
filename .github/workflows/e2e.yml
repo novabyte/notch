@@ -34,6 +34,7 @@ jobs:
             matrix:
                 suite:
                 - 'scrape'
+                - 'otlp'
                 images: "${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '[\"pinned\", \"latest\"]' || '[\"pinned\"]') }}"
         env:
             SUITE: '${{ matrix.suite }}'
@@ -41,6 +42,7 @@ jobs:
             # Empty, compose.yaml's pinned images apply. Prometheus 2 stays
             # at its last release.
             PROMETHEUS_V3_IMAGE: "${{ matrix.images == 'latest' && 'prom/prometheus:latest' || '' }}"
+            COLLECTOR_IMAGE: "${{ matrix.images == 'latest' && 'otel/opentelemetry-collector-contrib:latest' || '' }}"
         steps:
         -   uses: 'actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803' # v6.1.0
         -   uses: 'actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16' # v6.5.0
@@ -73,6 +75,9 @@ jobs:
                     sleep $((attempt * 15))
                 done
                 exit 1
+        -   name: "Remove the Collector's files of earlier runs"
+            if: "matrix.suite == 'otlp'"
+            run: 'rm -rf internal/e2e/otlp/testdata/*.json internal/e2e/otlp/testdata/in'
         -   name: 'Start the servers'
             run: 'docker compose -f "internal/e2e/$SUITE/compose.yaml" up -d --wait --wait-timeout 120'
         -   name: 'Run the suite'
@@ -91,6 +96,7 @@ jobs:
                 name: 'e2e-${{ matrix.suite }}-${{ matrix.images }}'
                 path: |
                     ${{ env.NOTCH_E2E_ARTIFACTS }}
+                    ${{ matrix.suite == 'otlp' && 'internal/e2e/otlp/testdata/' || '' }}
                 if-no-files-found: 'ignore'
                 retention-days: 7
         -   name: 'Stop the servers'
