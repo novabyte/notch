@@ -1,0 +1,38 @@
+// Copyright 2026 Chris Molozian, and Notch Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+// Each job's metrics_path is its name, which selects its expectations in
+// the jobs table of interop_test.go. alloy asks for OpenMetrics first,
+// Alloy's default, and alloy-proto for the protobuf format, with native
+// histograms.
+
+prometheus.scrape "alloy" {
+	targets         = [{"__address__" = "host.docker.internal:18090"}]
+	forward_to      = [prometheus.remote_write.victoriametrics.receiver]
+	job_name        = "alloy"
+	metrics_path    = "/alloy"
+	scrape_interval = "1s"
+	scrape_timeout  = "1s"
+}
+
+prometheus.scrape "alloy_proto" {
+	targets                  = [{"__address__" = "host.docker.internal:18090"}]
+	forward_to               = [prometheus.remote_write.victoriametrics.receiver]
+	job_name                 = "alloy-proto"
+	metrics_path             = "/alloy-proto"
+	scrape_interval          = "1s"
+	scrape_timeout           = "1s"
+	scrape_native_histograms = true
+	scrape_protocols         = ["PrometheusProto", "OpenMetricsText1.0.0", "PrometheusText0.0.4"]
+}
+
+prometheus.remote_write "victoriametrics" {
+	endpoint {
+		url                    = "http://victoriametrics:8428/api/v1/write"
+		send_native_histograms = true
+
+		queue_config {
+			batch_send_deadline = "500ms"
+		}
+	}
+}

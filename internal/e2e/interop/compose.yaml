@@ -1,0 +1,74 @@
+# Copyright 2026 Chris Molozian, and Notch Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+# Three scrapers other than Prometheus scrape the registry the test in this
+# directory serves on host.docker.internal:18090, and all of them store what
+# they scrape in VictoriaMetrics, which the test queries: VictoriaMetrics'
+# own scraper (vmagent's code), Grafana Alloy through remote write, and the
+# OpenTelemetry Collector's prometheus receiver through its
+# prometheus_remote_write exporter.
+
+name: 'notch-e2e-interop'
+
+services:
+    victoriametrics:
+        image: '${VICTORIAMETRICS_IMAGE:-victoriametrics/victoria-metrics:v1.158.0}'
+        extra_hosts:
+        - 'host.docker.internal:host-gateway'
+        command:
+        - '-storageDataPath=/storage'
+        - '-promscrape.config=/etc/e2e/victoriametrics.yml'
+        # Fresh samples are visible to queries at once, and answers aren't
+        # cached between the test's polls.
+        - '-search.latencyOffset=0s'
+        - '-search.disableCache'
+        ports:
+        - '127.0.0.1:19120:8428'
+        volumes:
+        - './victoriametrics.yml:/etc/e2e/victoriametrics.yml:ro'
+        tmpfs:
+        - '/storage:mode=1777'
+        healthcheck:
+            test:
+            - 'CMD'
+            - 'wget'
+            - '-q'
+            - '-O'
+            - '/dev/null'
+            - 'http://127.0.0.1:8428/health'
+            interval: '1s'
+            timeout: '5s'
+            retries: 60
+
+    alloy:
+        image: '${ALLOY_IMAGE:-grafana/alloy:v1.23.0}'
+        extra_hosts:
+        - 'host.docker.internal:host-gateway'
+        command:
+        - 'run'
+        - '/etc/alloy/config.alloy'
+        - '--server.http.listen-addr=0.0.0.0:12345'
+        - '--storage.path=/var/lib/alloy/data'
+        ports:
+        - '127.0.0.1:19121:12345'
+        volumes:
+        - './config.alloy:/etc/alloy/config.alloy:ro'
+        tmpfs:
+        - '/var/lib/alloy/data'
+        depends_on:
+            victoriametrics:
+                condition: 'service_healthy'
+
+    collector:
+        image: '${COLLECTOR_IMAGE:-otel/opentelemetry-collector-contrib:0.167.0}'
+        extra_hosts:
+        - 'host.docker.internal:host-gateway'
+        command:
+        - '--config=/etc/otelcol/collector.yaml'
+        ports:
+        - '127.0.0.1:19122:8888'
+        volumes:
+        - './collector.yaml:/etc/otelcol/collector.yaml:ro'
+        depends_on:
+            victoriametrics:
+                condition: 'service_healthy'

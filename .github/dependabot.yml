@@ -32,6 +32,7 @@ updates:
     directories:
     - '/internal/e2e/scrape'
     - '/internal/e2e/otlp'
+    - '/internal/e2e/interop'
     schedule:
         interval: 'weekly'
     groups:

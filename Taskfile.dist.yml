@@ -66,7 +66,7 @@ tasks:
 
     e2e:
         vars:
-            SUITES: '{{.SUITE | default "scrape otlp"}}'
+            SUITES: '{{.SUITE | default "scrape otlp interop"}}'
         cmds:
         - |
             status=0
@@ -91,7 +91,7 @@ tasks:
                 compose=''
             done
             exit "$status"
-        desc: 'Run the end-to-end suites against the servers their compose.yaml starts in Docker, and stop them even on failure (SUITE=scrape or SUITE=otlp for one).'
+        desc: 'Run the end-to-end suites against the servers their compose.yaml starts in Docker, and stop them even on failure (SUITE=scrape, SUITE=otlp or SUITE=interop for one).'
 
     vulncheck:
         cmds:

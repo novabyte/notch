@@ -1,0 +1,54 @@
+# Copyright 2026 Chris Molozian, and Notch Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+# Each job's metrics_path is its name, which selects its expectations in
+# the jobs table of interop_test.go. otel asks for OpenMetrics first, the
+# receiver's default, and otel-proto for the protobuf format, with native
+# histograms, which the receiver turns into exponential histograms. The
+# prometheus_remote_write exporter turns the receiver's OpenTelemetry names
+# back into Prometheus ones, and its resource into job and instance labels.
+# An otlp_http exporter to VictoriaMetrics' OTLP endpoint keeps the names
+# too, but stores every resource attribute (service.name, server.port, ...)
+# and the scope as labels, without job and instance.
+
+receivers:
+    prometheus:
+        config:
+            global:
+                scrape_interval: '1s'
+                scrape_timeout: '1s'
+            scrape_configs:
+            -   job_name: 'otel'
+                metrics_path: '/otel'
+                static_configs: &targets
+                -   targets:
+                    - 'host.docker.internal:18090'
+            -   job_name: 'otel-proto'
+                metrics_path: '/otel-proto'
+                static_configs: *targets
+                scrape_native_histograms: true
+                scrape_protocols:
+                - 'PrometheusProto'
+                - 'OpenMetricsText1.0.0'
+                - 'PrometheusText0.0.4'
+
+exporters:
+    prometheus_remote_write:
+        http:
+            endpoint: 'http://victoriametrics:8428/api/v1/write'
+
+service:
+    pipelines:
+        metrics:
+            receivers:
+            - 'prometheus'
+            exporters:
+            - 'prometheus_remote_write'
+    telemetry:
+        metrics:
+            readers:
+            -   pull:
+                    exporter:
+                        prometheus:
+                            host: '0.0.0.0'
+                            port: 8888

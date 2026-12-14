@@ -1,0 +1,16 @@
+# Copyright 2026 Chris Molozian, and Notch Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+# VictoriaMetrics' own scraper. Each job's metrics_path is its name, which
+# selects its expectations in the jobs table of interop_test.go.
+
+global:
+    scrape_interval: '1s'
+    scrape_timeout: '1s'
+
+scrape_configs:
+-   job_name: 'vm'
+    metrics_path: '/vm'
+    static_configs:
+    -   targets:
+        - 'host.docker.internal:18090'
