@@ -73,6 +73,9 @@ jobs:
         -   name: 'Overload simulation'
             if: "runner.os != 'Windows'"
             run: 'go test ./x/overload/internal/sim/'
+        -   name: 'ConnectRPC end-to-end tests'
+            if: "runner.os == 'Linux'"
+            run: 'go -C internal/e2e test -count=1 ./rpc/'
 
     lint:
         name: 'lint'
