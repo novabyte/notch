@@ -44,6 +44,9 @@ tasks:
                     esac
                 done
             done
+        # The differential test against the Prometheus Go client, whose
+        # inputs take long to minimize.
+        - go -C internal/e2e test -run '^$' -fuzz '^FuzzDifferential$' -fuzztime '{{.FUZZTIME}}' -fuzzminimizetime 5s ./diff/
         desc: 'Run each fuzz test for FUZZTIME (default 1m), for example task fuzz FUZZTIME=10m.'
 
     lint:
@@ -66,7 +69,7 @@ tasks:
 
     e2e:
         vars:
-            SUITES: '{{.SUITE | default "scrape otlp interop rpc"}}'
+            SUITES: '{{.SUITE | default "scrape otlp interop rpc diff"}}'
         cmds:
         - |
             status=0
@@ -95,7 +98,7 @@ tasks:
                 compose=''
             done
             exit "$status"
-        desc: 'Run the end-to-end suites against the servers their compose.yaml starts in Docker, and stop them even on failure, and those without servers (SUITE=scrape, SUITE=otlp, SUITE=interop or SUITE=rpc for one).'
+        desc: 'Run the end-to-end suites against the servers their compose.yaml starts in Docker, and stop them even on failure, and those without servers (SUITE=scrape, SUITE=otlp, SUITE=interop, SUITE=rpc or SUITE=diff for one).'
 
     vulncheck:
         cmds:

@@ -76,6 +76,9 @@ jobs:
         -   name: 'ConnectRPC end-to-end tests'
             if: "runner.os == 'Linux'"
             run: 'go -C internal/e2e test -count=1 ./rpc/'
+        -   name: 'Differential tests against the Prometheus Go client'
+            if: "runner.os == 'Linux'"
+            run: 'go -C internal/e2e test -count=1 ./diff/'
 
     lint:
         name: 'lint'
