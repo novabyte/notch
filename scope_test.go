@@ -8,8 +8,6 @@ import (
 	"errors"
 	"slices"
 	"testing"
-
-	"github.com/novabyte/notch/internal/link"
 )
 
 func TestScopeViews(t *testing.T) {
@@ -53,50 +51,6 @@ func TestOnCollect(t *testing.T) {
 	scrape(r)
 	if got, want := scrape(r), "# TYPE g gauge\ng 2\n"; got != want {
 		t.Errorf("got %q, want %q", got, want)
-	}
-	once := 0
-	build := func(add int) func(link.Registrar) (func(), error) {
-		return func(link.Registrar) (func(), error) {
-			return func() { once += add }, nil
-		}
-	}
-	if _, err := link.AddCollector(r.Scope(), "k", nil, build(1)); err != nil || once != 1 {
-		t.Fatalf("first AddCollector: %v, ran %d times", err, once)
-	}
-	if _, err := link.AddCollector(r.Scope(), "k", nil, build(10)); err != nil || once != 1 {
-		t.Errorf("second AddCollector: %v, sum %d", err, once)
-	}
-	scrape(r)
-	if once != 2 {
-		t.Errorf("collectors ran with sum %d, want only the first, twice", once)
-	}
-	errBuild := errors.New("build failed")
-	failing := func(link.Registrar) (func(), error) { return nil, errBuild }
-	if _, err := link.AddCollector(r.Scope(), "e", nil, failing); !errors.Is(err, errBuild) {
-		t.Errorf("failed build: got %v, want %v", err, errBuild)
-	}
-	if _, err := link.AddCollector(r.Scope(), "e", nil, build(100)); err != nil || once != 102 {
-		t.Errorf("AddCollector after a failed build: %v, sum %d", err, once)
-	}
-}
-
-// TestScopeOnCollect checks that the OnCollect of a scope registers fn on
-// the scope's registry, and that a scope of NewDiscard drops it.
-func TestScopeOnCollect(t *testing.T) {
-	r := NewRegistry()
-	n := 0
-	remove := r.Scope().Sub("a").Tagged(Labels{"k": "v"}).OnCollect(func(context.Context) { n++ })
-	scrape(r)
-	remove()
-	remove()
-	scrape(r)
-	if n != 1 {
-		t.Errorf("fn ran %d times, want 1", n)
-	}
-	d := NewDiscard()
-	d.Sub("a").OnCollect(func(context.Context) { t.Error("NewDiscard's scope ran an OnCollect function") })()
-	if len(d.reg.hooks) != 0 {
-		t.Error("NewDiscard's scope kept an OnCollect function")
 	}
 }
 

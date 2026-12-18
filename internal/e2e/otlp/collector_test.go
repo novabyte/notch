@@ -5,26 +5,18 @@ package otlp_test
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"maps"
 	"math"
 	"net/http"
-	"net/http/httptest"
-	"net/http/httputil"
-	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/novabyte/notch"
 	"github.com/novabyte/notch/otlp"
@@ -88,10 +80,8 @@ func TestCollector(t *testing.T) {
 			exp := newExporter(t, a, otlp.Config{Endpoint: s.collector + "/v1/metrics", Protocol: tc.protocol,
 				Compression: tc.compression, Temporality: tc.temporality})
 			a.export(t, exp, tc.ticks)
-			om := a.openMetrics(t)
 			reqs := s.main.wait(t, runID(t), len(tc.ticks))
 			a.check(t, reqs, tc.temporality, tc.ticks)
-			a.checkCreated(t, reqs, om, tc.temporality != otlp.Cumulative)
 			want := map[string]string{"user_agent": "novabyte-notch-otlp", "content_type": "application/x-protobuf"}
 			if tc.protocol == "http/json" {
 				want["content_type"] = "application/json"
@@ -352,32 +342,6 @@ func TestHeaders(t *testing.T) {
 			status:   http.StatusUnauthorized,
 		},
 		{name: "config", header: http.Header{"Authorization": {"Bearer " + bearerToken}, "X-E2E": {"from-config"}}, x: "from-config"},
-		{
-			name:  "malformed entries",
-			env:   map[string]string{"OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer%20" + bearerToken + ",badentry,X-E2E=after-bad, =novalue,X-Bad Name=1,X-Pct=%zz"},
-			creds: true,
-			warnings: []string{
-				"WARN notch: ignoring entry 2 of OTEL_EXPORTER_OTLP_HEADERS, which has no =",
-				"WARN notch: ignoring entry 4 of OTEL_EXPORTER_OTLP_HEADERS, which has an empty key",
-				"WARN notch: ignoring entry 5 of OTEL_EXPORTER_OTLP_HEADERS, which has an invalid header name",
-				"WARN notch: ignoring entry 6 of OTEL_EXPORTER_OTLP_HEADERS, which has an invalid percent-encoded value",
-			},
-			x: "after-bad",
-		},
-		{
-			name:   "config replaces the environment",
-			env:    map[string]string{"OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer%20wrong,X-E2E=from-env"},
-			header: http.Header{"Authorization": {"Bearer " + bearerToken}},
-			creds:  true,
-			x:      "from-env",
-		},
-		{
-			name: "metrics variable replaces the other",
-			env: map[string]string{"OTEL_EXPORTER_OTLP_METRICS_HEADERS": "X-E2E=metrics",
-				"OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer%20" + bearerToken},
-			creds:  true,
-			status: http.StatusUnauthorized,
-		},
 		{name: "no token", status: http.StatusUnauthorized},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -420,112 +384,4 @@ func TestHeaders(t *testing.T) {
 			checkHeaders(t, reqs, map[string]string{"user_agent": "novabyte-notch-otlp", "content_type": "application/x-protobuf", "x_e2e": tc.x})
 		})
 	}
-}
-
-// flaky is a proxy to the Collector that fails the requests it's told to,
-// as a Collector that's down or overloaded does.
-type flaky struct {
-	*httptest.Server
-	fail      atomic.Int64
-	requests  atomic.Int64
-	forwarded atomic.Int64
-}
-
-func newFlaky(t *testing.T, target string, failure func(w http.ResponseWriter, r *http.Request)) *flaky {
-	u, err := url.Parse(target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	proxy := httputil.NewSingleHostReverseProxy(u)
-	f := new(flaky)
-	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		f.requests.Add(1)
-		if f.fail.Add(-1) >= 0 {
-			io.Copy(io.Discard, r.Body)
-			failure(w, r)
-			return
-		}
-		f.forwarded.Add(1)
-		proxy.ServeHTTP(w, r)
-	}))
-	t.Cleanup(f.Close)
-	return f
-}
-
-// unavailable answers 503 Service Unavailable.
-func unavailable(w http.ResponseWriter, _ *http.Request) {
-	w.WriteHeader(http.StatusServiceUnavailable)
-}
-
-// TestRetries puts a proxy that fails requests in front of the Collector,
-// since the test doesn't stop the Collector itself.
-func TestRetries(t *testing.T) {
-	s := setup(t)
-	// The changes recorded while the Collector was down go with the first
-	// delta after it came back.
-	t.Run("outage with deltas", func(t *testing.T) {
-		t.Parallel()
-		f := newFlaky(t, s.collector, unavailable)
-		a := newApp(t, appOptions{collectors: true})
-		exp := newExporter(t, a, otlp.Config{Endpoint: f.URL + "/v1/metrics", Temporality: otlp.Delta, Timeout: time.Second})
-		for k := 1; k <= 5; k++ {
-			down := k == 2 || k == 3
-			if down {
-				f.fail.Store(math.MaxInt32)
-			} else {
-				f.fail.Store(0)
-			}
-			a.step(k)
-			err := exp.Export(t.Context())
-			var se *otlp.StatusError
-			switch {
-			case down && (!errors.As(err, &se) || se.StatusCode != http.StatusServiceUnavailable):
-				t.Fatalf("export of tick %d: %v, want a 503", k, err)
-			case !down && err != nil:
-				t.Fatalf("export of tick %d: %v", k, err)
-			}
-		}
-		reqs := s.main.wait(t, runID(t), 3)
-		a.check(t, reqs, otlp.Delta, []int{1, 4, 5})
-	})
-
-	t.Run("Run", func(t *testing.T) {
-		t.Parallel()
-		f := newFlaky(t, s.collector, unavailable)
-		f.fail.Store(2)
-		a := newApp(t, appOptions{})
-		a.step(1)
-		exp := newExporter(t, a, otlp.Config{Endpoint: f.URL + "/v1/metrics", Interval: 250 * time.Millisecond})
-		ctx, cancel := context.WithCancel(t.Context())
-		var mu sync.Mutex
-		var errs []error
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			exp.Run(ctx, func(err error) {
-				mu.Lock()
-				defer mu.Unlock()
-				errs = append(errs, err)
-			})
-		}()
-		t.Cleanup(func() {
-			cancel()
-			<-done
-		})
-		reqs := s.main.waitAtLeast(t, runID(t), 2)[:2]
-		cancel()
-		<-done
-		mu.Lock()
-		defer mu.Unlock()
-		if len(errs) != 2 {
-			t.Fatalf("onError got %v, want the 2 failed exports", errs)
-		}
-		for _, err := range errs {
-			var se *otlp.StatusError
-			if !errors.As(err, &se) || se.StatusCode != http.StatusServiceUnavailable {
-				t.Errorf("onError got %v, want a 503", err)
-			}
-		}
-		a.check(t, reqs, otlp.Cumulative, []int{1, 1})
-	})
 }

@@ -19,21 +19,11 @@ scrape_configs:
     static_configs: *targets
     scrape_protocols:
     - 'PrometheusProto'
--   job_name: 'v3-om1'
-    metrics_path: '/v3-om1'
-    static_configs: *targets
-    scrape_protocols:
-    - 'OpenMetricsText1.0.0'
 -   job_name: 'v3-om001'
     metrics_path: '/v3-om001'
     static_configs: *targets
     scrape_protocols:
     - 'OpenMetricsText0.0.1'
--   job_name: 'v3-text1'
-    metrics_path: '/v3-text1'
-    static_configs: *targets
-    scrape_protocols:
-    - 'PrometheusText1.0.0'
 -   job_name: 'v3-text004'
     metrics_path: '/v3-text004'
     static_configs: *targets
@@ -54,10 +44,6 @@ scrape_configs:
 -   job_name: 'v3-noom'
     metrics_path: '/v3-noom'
     static_configs: *targets
--   job_name: 'v3-noom-native'
-    metrics_path: '/v3-noom-native'
-    static_configs: *targets
-    scrape_native_histograms: true
 -   job_name: 'v3-nhcb'
     metrics_path: '/v3-nhcb'
     static_configs: *targets

@@ -6,6 +6,7 @@ package notch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -33,10 +34,7 @@ func TestUnitValidation(t *testing.T) {
 		{"temperature_kelvin:avg", gaugeOf("temperature_kelvin:avg"), "kelvin:avg", true},
 		{"rate_1", gaugeOf("rate_1"), "1", true},
 		{"x_seconds_total gauge", gaugeOf("x_seconds_total"), "seconds", false},
-		{"x_s", gaugeOf("x_s"), "s/", false},
-		{"x_µs", gaugeOf("x_s"), "µs", false},
-		{"x_ s", gaugeOf("x_s"), " s", false},
-		{"cpu_seconds_total", func(r *Registry, u string) error {
+		{"cpu_seconds", func(r *Registry, u string) error {
 			return errOf(r.Scope().Counter("cpu_seconds_total", "", WithUnit(u)))
 		}, "seconds", true},
 		{"cpu_seconds_total unit total", func(r *Registry, u string) error {
@@ -97,6 +95,15 @@ func TestUnitValidation(t *testing.T) {
 	_, err := NewRegistry().Scope().Counter("cpu_total", "", WithUnit("seconds"))
 	if want := `notch: invalid: metric name "cpu_total" must end in _seconds_total for the unit "seconds"`; err == nil || err.Error() != want {
 		t.Errorf("got error %v, want %s", err, want)
+	}
+
+	// A unit with a character other than a letter, a digit, '_' or ':' is
+	// invalid even when the name ends with it.
+	for name, unit := range map[string]string{"x_s/": "s/", "x_µs": "µs", "x_ s": " s", "x_s.x": "s.x"} {
+		err := checkUnit(name, unit, kindGauge)
+		if want := fmt.Sprintf("notch: invalid: unit %q (%q)", unit, name); err == nil || err.Error() != want {
+			t.Errorf("checkUnit(%q, %q) = %v, want %s", name, unit, err, want)
+		}
 	}
 }
 

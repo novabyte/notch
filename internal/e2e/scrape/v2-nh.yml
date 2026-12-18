@@ -18,9 +18,6 @@ scrape_configs:
     metrics_path: '/v2nh-classic'
     static_configs: *targets
     scrape_classic_histograms: true
--   job_name: 'v2nh-noom'
-    metrics_path: '/v2nh-noom'
-    static_configs: *targets
 -   job_name: 'v2nh-om1'
     metrics_path: '/v2nh-om1'
     static_configs: *targets

@@ -404,15 +404,14 @@ func parseProtoExemplar(s string, r *Registry) (x link.Exemplar, err error) {
 	tb, err1 := hex.DecodeString(trace)
 	sb, err2 := hex.DecodeString(span)
 	v, err3 := strconv.ParseFloat(value, 64)
-	var sec, ns int64
-	_, err4 := fmt.Sscanf(ts, "%d.%d", &sec, &ns)
+	at, err4 := parseProtoTime(ts)
 	if err := errors.Join(err1, err2, err3, err4); err != nil {
 		return x, fmt.Errorf("exemplar %q: %w", s, err)
 	}
 	copy(x.TraceID[:], tb)
 	copy(x.SpanID[:], sb)
 	x.Value, x.Uint = v, uint64(v)
-	x.Time = time.Duration(sec*1e9 + ns - r.startUnixNano)
+	x.Time = time.Duration(at - r.startUnixNano)
 	return x, nil
 }
 

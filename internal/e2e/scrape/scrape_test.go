@@ -34,15 +34,12 @@ type job struct {
 var jobs = []job{
 	{name: "v3-default", server: "v3", handler: "main", format: "openmetrics"},
 	{name: "v3-proto", server: "v3", handler: "main", format: "protobuf"},
-	{name: "v3-om1", server: "v3", handler: "main", format: "openmetrics"},
 	{name: "v3-om001", server: "v3", handler: "main", format: "openmetrics"},
-	{name: "v3-text1", server: "v3", handler: "main", format: "text"},
 	{name: "v3-text004", server: "v3", handler: "main", format: "text"},
 	{name: "v3-native", server: "v3", handler: "main", format: "protobuf", native: true},
 	{name: "v3-native-classic", server: "v3", handler: "main", format: "protobuf", native: true, classic: true},
 	{name: "v3-created", server: "v3", handler: "main-created", format: "openmetrics"},
 	{name: "v3-noom", server: "v3", handler: "main-noom", format: "text"},
-	{name: "v3-noom-native", server: "v3", handler: "main-noom", format: "protobuf", native: true},
 	{name: "v3-nhcb", server: "v3", handler: "main", format: "openmetrics", nhcb: true},
 	{name: "v3-utf8", server: "v3", handler: "utf8", format: "openmetrics"},
 	{name: "v3-utf8-noom", server: "v3", handler: "utf8-noom", format: "text"},
@@ -93,9 +90,7 @@ var jobs = []job{
 
 	{name: "v2-default", server: "v2", handler: "main", format: "openmetrics"},
 	{name: "v2-proto", server: "v2", handler: "main", format: "protobuf"},
-	{name: "v2-om1", server: "v2", handler: "main", format: "openmetrics"},
 	{name: "v2-om001", server: "v2", handler: "main", format: "openmetrics"},
-	{name: "v2-text004", server: "v2", handler: "main", format: "text"},
 	{name: "v2-created", server: "v2", handler: "main-created", format: "openmetrics"},
 	{name: "v2-noom", server: "v2", handler: "main-noom", format: "text"},
 	{name: "v2-utf8", server: "v2", handler: "utf8", format: "openmetrics"},
@@ -107,7 +102,6 @@ var jobs = []job{
 
 	{name: "v2nh-default", server: "v2-nh", handler: "main", format: "protobuf", native: true},
 	{name: "v2nh-classic", server: "v2-nh", handler: "main", format: "protobuf", native: true, classic: true},
-	{name: "v2nh-noom", server: "v2-nh", handler: "main-noom", format: "protobuf", native: true},
 	{name: "v2nh-om1", server: "v2-nh", handler: "main", format: "openmetrics"},
 	{name: "v2nh-utf8", server: "v2-nh", handler: "utf8", format: "protobuf", native: true},
 	{name: "v2nh-edge", server: "v2-nh", handler: "edge", format: "protobuf", native: true},

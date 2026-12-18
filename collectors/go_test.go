@@ -343,12 +343,12 @@ func benchmarkGo(b *testing.B, registers ...func(*notch.Scope) error) {
 	b.ReportMetric(float64(len(buf)), "bytes")
 }
 
-// seriesCounter counts the families and series link.Collect reads.
+// seriesCounter counts the series link.Collect reads.
 type seriesCounter struct {
-	families, series int
+	series int
 }
 
-func (c *seriesCounter) Family(*link.Family) { c.families++ }
+func (c *seriesCounter) Family(*link.Family) {}
 
 func (c *seriesCounter) Series(*link.Series) { c.series++ }
 

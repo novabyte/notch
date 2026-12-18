@@ -529,8 +529,11 @@ func (w *readerFromWriter) ReadFrom(r io.Reader) (int64, error) {
 }
 
 // TestServerReadFrom checks that the writer a handler gets copies through
-// the original's ReadFrom if it has one, and records the implicit 200 of a
-// copy only if it copied something.
+// the original's ReadFrom if it has one, exactly once, also for a reader
+// with WriteTo, which io.CopyBuffer would use rather than ReadFrom. That a
+// copy of nothing records no implicit 200 is TestServerWriter's "ReadFrom
+// of nothing": here, a handler that returns without a status records 200
+// anyway.
 func TestServerReadFrom(t *testing.T) {
 	reg := notch.NewRegistry()
 	s := notch.Must(NewServer(reg.Scope()))

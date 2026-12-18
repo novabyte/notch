@@ -501,7 +501,10 @@ func TestAcceptsGzip(t *testing.T) {
 		{[]string{"*, gzip;q=0"}, false},
 		{[]string{"identity"}, false},
 		{[]string{"\tgzip ; q=1."}, true},
+		{[]string{"gzip;level=1"}, true},
 		{[]string{"gzip;level=9;q=0"}, false},
+		{[]string{"gzip;Q=0"}, false},
+		{[]string{"*;foo=bar"}, true},
 		{[]string{"gzip;q=0.5;q=0"}, true},
 		{[]string{"*;q=0", "gzip;q=0.5"}, true},
 		{[]string{`br;x="a,b", gzip`}, true},
@@ -812,11 +815,6 @@ func TestParseMediaRange(t *testing.T) {
 	} {
 		if before, after := cutAt(c.in, ';'); before != c.before || after != c.after {
 			t.Errorf("cutAt(%q) = %q, %q, want %q, %q", c.in, before, after, c.before, c.after)
-		}
-	}
-	for in, want := range map[string]bool{"gzip;level=1": true, "gzip;level=1;q=0": false, "gzip;Q=0": false, "*;foo=bar": true} {
-		if got := acceptsGzip([]string{in}); got != want {
-			t.Errorf("acceptsGzip(%q) = %v, want %v", in, got, want)
 		}
 	}
 }

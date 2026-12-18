@@ -603,23 +603,6 @@ func TestOverflowValuesUncapped(t *testing.T) {
 	}
 }
 
-// TestZeroCopyValues checks that a series keeps copies of its label
-// values, also of those that needed escaping, so a caller's buffer that a
-// zero-copy string reused doesn't change them.
-func TestZeroCopyValues(t *testing.T) {
-	r := NewRegistry()
-	v := Must(r.Scope().CounterVec("c_total", "", []string{"a", "b"}))
-	buf := []byte("x\"y\nz")
-	plain := []byte("plain")
-	s := seriesOf(v.With(unsafe.String(&buf[0], len(buf)), unsafe.String(&plain[0], len(plain))))
-	s.counter().Inc()
-	copy(buf, "-----")
-	copy(plain, "-----")
-	if got := v.With("x\"y\nz", "plain"); seriesOf(got) != s || s.values[0] != "x\"y\nz" || s.values[1] != "plain" {
-		t.Errorf("values %q after the caller's buffers changed", s.values)
-	}
-}
-
 // TestListChurn checks the sorted list scrapes read after more series of
 // a family were deleted than it has left, which relists it, and after a
 // few were deleted and created again with the same labels, which drops

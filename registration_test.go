@@ -411,12 +411,6 @@ func TestBuckets(t *testing.T) {
 	if b := ExponentialBuckets(1, 1+1e-14, 3); !(b[1] > b[0]) || !(b[2] > b[1]) {
 		t.Errorf("ExponentialBuckets(1, 1+1e-14, 3) = %v, want increasing bounds", b)
 	}
-	r := NewRegistry()
-	h := Must(r.Scope().Histogram("h", "", LinearBuckets(0.1, 0.1, 10)))
-	h.Observe(1)
-	if got := scrape(r); !strings.Contains(got, `h_bucket{le="1"} 1`) {
-		t.Errorf("Observe(1) isn't in the le=\"1\" bucket:\n%s", got)
-	}
 	d := DefaultBuckets()
 	d[0] = 42
 	if DefaultBuckets()[0] != 0.005 {

@@ -297,19 +297,7 @@ func decodeProtoExemplar(b []byte) string {
 		switch f.num {
 		case pbExemplarLabel:
 			pbWant(f, wire.Bytes, "Exemplar")
-			var name, v string
-			pbFields(f.data, nil, func(l pbField) {
-				pbWant(l, wire.Bytes, "LabelPair")
-				switch l.num {
-				case pbLabelName:
-					name = string(l.data)
-				case pbLabelValue:
-					v = string(l.data)
-				default:
-					pbFailf("LabelPair: unexpected field %d", l.num)
-				}
-			})
-			labels = append(labels, name+"="+v)
+			labels = append(labels, decodeLabelPair(f.data))
 		case pbExemplarValue:
 			pbWant(f, wire.Fixed64, "Exemplar")
 			value = fmt.Sprint(math.Float64frombits(f.v))

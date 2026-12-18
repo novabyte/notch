@@ -181,30 +181,36 @@ func decodeFamily(b []byte) pbFamily {
 	return f
 }
 
+// decodeLabelPair decodes a LabelPair, which must have both its name and
+// its value, as name=value.
+func decodeLabelPair(b []byte) string {
+	var name, value string
+	n := 0
+	pbFields(b, nil, func(l pbField) {
+		pbWant(l, wire.Bytes, "LabelPair")
+		n++
+		switch l.num {
+		case pbLabelName:
+			name = string(l.data)
+		case pbLabelValue:
+			value = string(l.data)
+		default:
+			pbFailf("LabelPair: unexpected field %d", l.num)
+		}
+	})
+	if n != 2 {
+		pbFailf("LabelPair with %d fields", n)
+	}
+	return name + "=" + value
+}
+
 func decodeMetric(b []byte, typ uint64) pbMetric {
 	m := pbMetric{created: "-"}
 	pbFields(b, map[int]bool{pbMetricLabel: true}, func(fd pbField) {
 		pbWant(fd, wire.Bytes, "Metric")
 		switch {
 		case fd.num == pbMetricLabel:
-			var name, value string
-			n := 0
-			pbFields(fd.data, nil, func(l pbField) {
-				pbWant(l, wire.Bytes, "LabelPair")
-				n++
-				switch l.num {
-				case pbLabelName:
-					name = string(l.data)
-				case pbLabelValue:
-					value = string(l.data)
-				default:
-					pbFailf("LabelPair: unexpected field %d", l.num)
-				}
-			})
-			if n != 2 {
-				pbFailf("LabelPair with %d fields", n)
-			}
-			m.labels = append(m.labels, name+"="+value)
+			m.labels = append(m.labels, decodeLabelPair(fd.data))
 		case fd.num == pbMetricGauge && typ == pbGauge:
 			m.kind = "gauge"
 			n := 0

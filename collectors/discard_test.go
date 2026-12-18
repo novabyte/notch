@@ -48,4 +48,7 @@ func TestDiscard(t *testing.T) {
 	}
 	db.Close()
 	waitFreed(t, freed, "NewDiscard's scope kept the pool reachable")
+	// The scope stays reachable, or the check couldn't tell its registry
+	// from a freed one.
+	runtime.KeepAlive(d)
 }

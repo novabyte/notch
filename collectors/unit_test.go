@@ -35,25 +35,6 @@ func TestUnitOf(t *testing.T) {
 	}
 }
 
-// unitVisitor records the kind and unit of each family.
-type unitVisitor struct {
-	units map[string]familyUnit
-}
-
-type familyUnit struct {
-	kind link.Kind
-	unit string
-}
-
-func (v *unitVisitor) Family(f *link.Family) {
-	if v.units == nil {
-		v.units = make(map[string]familyUnit)
-	}
-	v.units[f.Name] = familyUnit{f.Kind, f.Unit}
-}
-
-func (v *unitVisitor) Series(*link.Series) {}
-
 // TestCollectorConflict checks that a collector one of whose metrics
 // conflicts with a metric already registered returns an ErrConflict and
 // registers none of them: a metric with constant labels (go_info has the

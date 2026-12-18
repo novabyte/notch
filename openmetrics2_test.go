@@ -6,7 +6,6 @@ package notch
 import (
 	"fmt"
 	"math"
-	"strings"
 	"testing"
 )
 
@@ -16,26 +15,62 @@ func scrapeOpenMetrics2(r *Registry) string {
 
 // TestAppendOpenMetrics2 scrapes the registry of TestAppendOpenMetrics in
 // OpenMetrics 2.0: counters keep their names and have their start times
-// inline, without _created samples, and histograms are one line.
+// inline, without _created samples, but for counter funcs, whose start
+// isn't known, and histograms are one line.
 func TestAppendOpenMetrics2(t *testing.T) {
 	r := openMetricsTestRegistry(t)
 	Must(r.Scope().Counter("exemplars_total", "", WithExemplars())).AddWithExemplar(2, testTrace(0x0a, true))
+	want := `# TYPE busy_seconds_total counter
+# UNIT busy_seconds_total seconds
+# HELP busy_seconds_total Busy.
+busy_seconds_total 3.0 st@1700000002.0
+# TYPE capped_total counter
+capped_total{k="__overflow__"} 2 st@1700000003.000000007
+capped_total{k="a"} 1 st@1700000003.000000007
+# TYPE disk_free_bytes gauge
+# UNIT disk_free_bytes bytes
+disk_free_bytes 1.099511627776e+12
+# TYPE exemplars_total counter
+exemplars_total 2 st@1700000003.000000007 # {trace_id="0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",span_id="1a1a1a1a1a1a1a1a"} 2 1700000003.000000007
+# TYPE inflight gauge
+inflight -7
+# TYPE myapp_requests_total counter
+# HELP myapp_requests_total Requests \"handled\".
+myapp_requests_total{service="api",code=""} 1 st@1700000001.5
+myapp_requests_total{service="api",code="error"} 1 st@1700000001.5
+myapp_requests_total{service="api",code="ok"} 3 st@1700000000.0
+# TYPE only_inf histogram
+only_inf {count:1,sum:2.0,bucket:[+Inf:1]} st@1700000003.000000007
+# TYPE rpc_seconds histogram
+# UNIT rpc_seconds seconds
+# HELP rpc_seconds RPC latency.
+rpc_seconds{zone="eu",method="Get"} {count:3,sum:NaN,bucket:[-0.5:0,0.0:0,0.25:1,1.0:1,100000.0:1,1e+06:1,+Inf:3]} st@1700000003.000000007
+# TYPE special gauge
+special{v="-inf"} -Inf
+special{v="big"} 1e+21
+special{v="inf"} +Inf
+special{v="nan"} NaN
+special{v="tiny"} 1e-07
+special{v="whole"} 2.0
+special{v="zero"} 0.0
+# TYPE striped_total counter
+striped_total 5 st@1700000002.0
+# TYPE temperature gauge
+# HELP temperature Line one\nback\\slash \"quoted\" ` + "\uFFFD" + `
+temperature -1.5
+# TYPE ticks_total counter
+# HELP ticks_total Ticks.
+ticks_total 4.0
+# TYPE up gauge
+up 1.0
+# EOF
+`
 	got := scrapeOpenMetrics2(r)
+	if got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
 	if err := checkOpenMetrics2(got); err != nil {
 		t.Error(err)
-	}
-	for _, want := range []string{
-		`# TYPE myapp_requests_total counter`,
-		`myapp_requests_total{service="api",code="ok"} 3 st@1700000000.0`,
-		`rpc_seconds{zone="eu",method="Get"} {count:3,sum:NaN,bucket:[-0.5:0,0.0:0,0.25:1,1.0:1,100000.0:1,1e+06:1,+Inf:3]} st@1700000003.000000007`,
-		`exemplars_total 2 st@1700000003.000000007 # {trace_id="0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",span_id="1a1a1a1a1a1a1a1a"} 2 1700000003.000000007`,
-	} {
-		if !strings.Contains(got, "\n"+want+"\n") {
-			t.Errorf("no line %s in:\n%s", want, got)
-		}
-	}
-	if strings.Contains(got, "_created") {
-		t.Errorf("_created samples in:\n%s", got)
 	}
 	if got := scrapeOpenMetrics2(NewRegistry()); got != "# EOF\n" {
 		t.Errorf("empty registry: %q", got)

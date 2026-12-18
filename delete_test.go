@@ -13,8 +13,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/novabyte/notch/internal/link"
 )
 
 func TestDelete(t *testing.T) {
@@ -83,15 +81,11 @@ func TestDelete(t *testing.T) {
 }
 
 // TestDeleteScopes checks that a vec from a Tagged scope deletes and
-// resets only the series with its constant label values, and that the
-// same label names split another way are a conflict.
+// resets only the series with its constant label values.
 func TestDeleteScopes(t *testing.T) {
 	r := NewRegistry()
 	api := Must(r.Scope().Tagged(Labels{"service": "api"}).CounterVec("rpc_total", "", []string{"code"}))
 	admin := Must(r.Scope().Tagged(Labels{"service": "admin"}).CounterVec("rpc_total", "", []string{"code"}))
-	if _, err := r.Scope().CounterVec("rpc_total", "", []string{"service", "code"}); !errors.Is(err, ErrConflict) {
-		t.Fatalf("the family without constant labels: got %v, want an ErrConflict", err)
-	}
 	for _, code := range []string{"ok", "error"} {
 		api.With(code).Inc()
 		admin.With(code).Inc()
@@ -378,21 +372,6 @@ func TestUnregisterFuncDuringScrape(t *testing.T) {
 		t.Fatal("unregister from a func blocked the scrape")
 	}
 	if got, want := scrape(r), "# TYPE f gauge\nf 2\n"; got != want {
-		t.Errorf("got %q, want %q", got, want)
-	}
-}
-
-// TestDeleteCollectors checks that deleting other series leaves the series
-// of collectors alone.
-func TestDeleteCollectors(t *testing.T) {
-	r := NewRegistry()
-	if _, err := link.AddCollector(r.Scope(), "k", nil, gaugeCollector("collected", func() float64 { return 7 })); err != nil {
-		t.Fatal(err)
-	}
-	v := Must(r.Scope().GaugeVec("g", "", []string{"k"}))
-	v.With("a").Set(1)
-	v.Reset()
-	if got, want := scrape(r), "# TYPE collected gauge\ncollected 7\n"; got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
 }

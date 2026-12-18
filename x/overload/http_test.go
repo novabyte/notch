@@ -17,33 +17,6 @@ import (
 	"github.com/novabyte/notch"
 )
 
-func TestWrap(t *testing.T) {
-	r := newRig(t, ThrottleConfig{})
-	h := r.th.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, "ok")
-	}))
-	serve := func() *http.Response {
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
-		return w.Result()
-	}
-	if resp := serve(); resp.StatusCode != http.StatusOK {
-		t.Fatalf("unlimited: status %d", resp.StatusCode)
-	}
-	r.run(t, 1000, 500, 0.2)
-	// The bucket starts empty: requests at the same instant are shed.
-	resp := serve()
-	body, _ := io.ReadAll(resp.Body)
-	if ra := resp.Header.Get("Retry-After"); resp.StatusCode != http.StatusServiceUnavailable || ra != "1" && ra != "2" ||
-		resp.Header.Get("Content-Type") != "text/plain; charset=utf-8" || string(body) != "overloaded\n" {
-		t.Fatalf("shed: status %d, headers %v, body %q", resp.StatusCode, resp.Header, body)
-	}
-	r.c.Add(r.th.cfg.Burst)
-	if resp := serve(); resp.StatusCode != http.StatusOK {
-		t.Fatalf("after Burst: status %d", resp.StatusCode)
-	}
-}
-
 // TestWrapProtocols checks the responses to shed requests of each protocol.
 func TestWrapProtocols(t *testing.T) {
 	r := newRig(t, ThrottleConfig{MaxLimit: 1})

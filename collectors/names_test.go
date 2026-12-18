@@ -168,22 +168,22 @@ func TestOTLPNames(t *testing.T) {
 		return t.Errorf
 	}
 
-	var v unitVisitor
+	var v familyVisitor
 	link.Collect(context.Background(), r, &v, new(link.Family), new(link.Series))
-	delete(v.units, "test_requests_total")
+	delete(v.families, "test_requests_total")
 	for _, name := range []string{"cgroup_pressure_io_stalled_seconds_total", "go_sql_wait_count_total", "go_build_info", "notch_series_expired_total", "go_info"} {
-		if _, ok := v.units[name]; !ok {
+		if _, ok := v.families[name]; !ok {
 			t.Fatalf("no family %s", name)
 		}
 	}
-	for name, f := range v.units {
-		if f.unit != "" && f.unit != "seconds" && f.unit != "bytes" {
-			t.Fatalf("%s has the unit %q, which otlpName doesn't know", name, f.unit)
+	for name, f := range v.families {
+		if f.Unit != "" && f.Unit != "seconds" && f.Unit != "bytes" {
+			t.Fatalf("%s has the unit %q, which otlpName doesn't know", name, f.Unit)
 		}
-		if got := otlpNameUTF8(name, f.kind, f.unit); got != name {
+		if got := otlpNameUTF8(name, f.Kind, f.Unit); got != name {
 			report(name)("%s arrives over OTLP as %s with NoUTF8EscapingWithSuffixes", name, got)
 		}
-		got := otlpName(name, f.kind, f.unit)
+		got := otlpName(name, f.Kind, f.Unit)
 		if w, ok := want[name]; ok {
 			if got != w {
 				report(name)("%s arrives over OTLP as %s, want %s", name, got, w)

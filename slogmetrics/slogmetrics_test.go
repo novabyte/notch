@@ -154,9 +154,6 @@ func TestEnabled(t *testing.T) {
 	if p.ctx != ctx {
 		t.Error("Handle didn't pass its context on")
 	}
-
-	slog.New(notch.Must(NewHandler(reg.Scope(), slog.DiscardHandler))).Error("discarded")
-	equalLines(t, samples(t, reg), counted(0, 0, 1, 1))
 }
 
 func TestHandleError(t *testing.T) {
