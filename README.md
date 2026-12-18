@@ -24,29 +24,41 @@ Notch was created and is maintained by Chris Molozian ([@novabyte](https://githu
 * **Overload protection** - The experimental `x/overload` package, outside the module's compatibility promise, sheds load from an HTTP, gRPC or ConnectRPC server when heuristics it reads from the server's metrics show overload, such as its latency or the time requests wait for its workers, with a token bucket whose limit it adapts several times a second, fair shares per client and priorities, and answers the requests it sheds in their own protocol, without depending on gRPC or ConnectRPC and without allocating per request.
 * **Test helpers** - The `notchtest` package reads a registry's samples in tests and compares its output with expected text, with a line diff on mismatch.
 
-Have a look at the package documentation for the reference, and at [`example_test.go`](example_test.go), [`collectors/example_test.go`](collectors/example_test.go), [`otlp/example_test.go`](otlp/example_test.go), [`httpmetrics/example_test.go`](httpmetrics/example_test.go), [`slogmetrics/example_test.go`](slogmetrics/example_test.go), [`x/overload/example_test.go`](x/overload/example_test.go) and [`notchtest/example_test.go`](notchtest/example_test.go) for runnable examples.
+Have a look at the [package documentation](https://pkg.go.dev/github.com/novabyte/notch) for the reference, and at [`example_test.go`](example_test.go), [`collectors/example_test.go`](collectors/example_test.go), [`otlp/example_test.go`](otlp/example_test.go), [`httpmetrics/example_test.go`](httpmetrics/example_test.go), [`slogmetrics/example_test.go`](slogmetrics/example_test.go), [`x/overload/example_test.go`](x/overload/example_test.go) and [`notchtest/example_test.go`](notchtest/example_test.go) for runnable examples.
 
 ## Getting Started
 
 Notch requires Go 1.26 or later.
 
-```go
-reg := notch.NewRegistry()
-if err := collectors.RegisterGo(reg.Scope()); err != nil {
-    return err
-}
+1. Add Notch to your module.
 
-api := reg.Scope().Sub("myapp").Tagged(notch.Labels{"service": "api"})
-requests := notch.Must(api.CounterVec("requests_total", "Requests handled, by code.", []string{"code"}))
-latency := notch.Must(api.Histogram("request_duration_seconds", "Request latency.", notch.DefaultBuckets()))
+   ```sh
+   go get github.com/novabyte/notch
+   ```
 
-http.Handle("GET /metrics", reg.Handler())
+2. Create a registry, register the collectors you want, create metrics on a scope of it, and serve it:
 
-start := time.Now()
-// Handle a request.
-latency.ObserveSince(start)
-requests.With("ok").Inc()
-```
+   ```go
+   reg := notch.NewRegistry()
+   if err := collectors.RegisterGo(reg.Scope()); err != nil {
+       return err
+   }
+
+   api := reg.Scope().Sub("myapp").Tagged(notch.Labels{"service": "api"})
+   requests := notch.Must(api.CounterVec("requests_total", "Requests handled, by code.", []string{"code"}))
+   latency := notch.Must(api.Histogram("request_duration_seconds", "Request latency.", notch.DefaultBuckets()))
+
+   http.Handle("GET /metrics", reg.Handler())
+
+   start := time.Now()
+   // Handle a request.
+   latency.ObserveSince(start)
+   requests.With("ok").Inc()
+   ```
+
+## Versioning
+
+Notch's first releases are v0.9.x, so it can run in production before its API is frozen at v1.0.0. Until then, a minor release may change the API, as Go allows for v0 modules; [CHANGELOG.md](CHANGELOG.md) lists each breaking change. The `x/overload` package and OpenMetrics 2.0 output are experimental and outside that promise: they may change in any release.
 
 ## Contribute
 
