@@ -12,10 +12,11 @@ import (
 )
 
 // Values receives the values of the series of a CounterVecFunc or
-// GaugeVecFunc while its function runs, at the start of a scrape. It's
-// only valid during that call: Set called before or after it does nothing
-// and returns false. Set may be called from several goroutines during the
-// call.
+// GaugeVecFunc at the start of a scrape. The function borrows Values
+// only for the duration of the call. It may call Set from several
+// goroutines but must wait for them to finish before returning. Do not
+// retain Values: a later scrape may reuse it, so a late Set could write
+// to that scrape.
 type Values struct {
 	vf *vecFunc
 }
@@ -24,8 +25,8 @@ type Values struct {
 // labelValues, creating the series if needed, and reports whether it did.
 // It returns false if the number of values is wrong, if the family's
 // series with those label values belongs to another func, such as one
-// unregistered while it ran whose series aren't deleted yet, or if it's
-// called outside the call of its func. Set doesn't allocate for a series
+// unregistered while it ran whose series aren't deleted yet, or if the
+// func isn't running. Set doesn't allocate for a series
 // that already exists, so neither does a scrape whose function sets the
 // same series as the last one.
 func (v *Values) Set(value float64, labelValues ...string) bool {
@@ -97,18 +98,15 @@ func (c *funcCell) load() float64 {
 
 // collect runs the func, then deletes the series it didn't set.
 func (vf *vecFunc) collect() {
-	vf.run()
-	// An unregistration that found mu held left the series to run, but may
-	// have closed the func after run checked.
-	if vf.closed.Load() && vf.mu.TryLock() {
-		vf.deleteAll()
-		vf.mu.Unlock()
-	}
-}
-
-func (vf *vecFunc) run() {
 	vf.mu.Lock()
-	defer vf.mu.Unlock()
+	defer func() {
+		// Check closed after unlocking so we can't miss an unregister
+		// that found mu held, even if fn panics.
+		vf.mu.Unlock()
+		if vf.closed.Load() {
+			vf.tryDeleteAll()
+		}
+	}()
 	if vf.closed.Load() {
 		vf.deleteAll()
 		return
@@ -144,6 +142,13 @@ func (vf *vecFunc) deleteAll() {
 	}
 }
 
+func (vf *vecFunc) tryDeleteAll() {
+	if vf.mu.TryLock() {
+		vf.deleteAll()
+		vf.mu.Unlock()
+	}
+}
+
 // unregister removes the func from the registry, then deletes its series,
 // or leaves them to the scrape running fn, if one is.
 func (vf *vecFunc) unregister(remove func()) {
@@ -153,10 +158,7 @@ func (vf *vecFunc) unregister(remove func()) {
 	if remove != nil {
 		remove()
 	}
-	if vf.mu.TryLock() {
-		vf.deleteAll()
-		vf.mu.Unlock()
-	}
+	vf.tryDeleteAll()
 	r := vf.v.fam.reg
 	r.mu.Lock()
 	defer r.mu.Unlock()

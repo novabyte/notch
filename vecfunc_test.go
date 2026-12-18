@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -189,14 +188,43 @@ func TestVecFuncUnregisterDuringScrape(t *testing.T) {
 	}
 }
 
-// TestVecFuncSetOutsideCall checks that a Values kept past the call of its
-// func does nothing, also while scrapes run the func on other goroutines,
-// and that the func may call Set from several goroutines.
-func TestVecFuncSetOutsideCall(t *testing.T) {
+func TestVecFuncUnregisterDuringPanic(t *testing.T) {
 	r := NewRegistry()
-	var kept atomic.Pointer[Values]
+	s := r.Scope()
+	boom := errors.New("vec func panic")
+	var unregister func()
+	unregister = Must(s.GaugeVecFunc("g", "", []string{"a"}, func(v *Values) {
+		if !v.Set(1, "x") {
+			t.Fatal("original Set failed")
+		}
+		unregister()
+		Must(s.GaugeVecFunc("g", "", []string{"a"}, func(v *Values) {
+			if !v.Set(2, "x") {
+				t.Error("replacement couldn't set the same labels")
+			}
+		}))
+		panic(boom)
+	}))
+	func() {
+		defer func() {
+			if got := recover(); got != boom {
+				t.Fatalf("recovered %v, want %v", got, boom)
+			}
+		}()
+		scrape(r)
+	}()
+	if got, want := scrape(r), "# TYPE g gauge\ng{a=\"x\"} 2\n"; got != want {
+		t.Errorf("after panic, got %q, want %q", got, want)
+	}
+}
+
+// Set may run concurrently within a call. Between calls the running
+// guard rejects writes, but a later call can reuse the same Values.
+func TestVecFuncConcurrentSetAndIdleGuard(t *testing.T) {
+	r := NewRegistry()
+	var kept *Values
 	_, err := r.Scope().GaugeVecFunc("g", "", []string{"k"}, func(v *Values) {
-		kept.Store(v)
+		kept = v
 		var wg sync.WaitGroup
 		for i := range 4 {
 			wg.Go(func() { v.Set(float64(i), strconv.Itoa(i)) })
@@ -210,29 +238,12 @@ func TestVecFuncSetOutsideCall(t *testing.T) {
 	if got := scrape(r); got != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
-	if kept.Load().Set(9, "late") || kept.Load().Set(9, "0") {
-		t.Error("Set after the func's call reported success")
+	if kept.Set(9, "late") || kept.Set(9, "0") {
+		t.Error("Set between calls reported success")
 	}
 	if got := scrape(r); got != want {
 		t.Errorf("after a Set outside the call, got:\n%s\nwant:\n%s", got, want)
 	}
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		for i := 0; ; i++ {
-			select {
-			case <-stop:
-				return
-			default:
-				kept.Load().Set(1, strconv.Itoa(i%100))
-			}
-		}
-	})
-	for range 200 {
-		scrape(r)
-	}
-	close(stop)
-	wg.Wait()
 }
 
 // TestVecFuncConflictAfterUnregister checks that unregistering one of a
