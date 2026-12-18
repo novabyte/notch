@@ -37,8 +37,15 @@ var echoTypes = [][]string{
 // echoType returns the Content-Type header value of the response to a
 // request whose Content-Type values are ct, the first t: one of echoTypes,
 // or for another codec, the request's own value, resliced so that a
-// handler that adds to it can't change the request's.
+// handler that adds to it can't change the request's. Clients send the
+// types in lower case, so it looks for an exact match before one that
+// ignores case.
 func echoType(ct []string, t string) []string {
+	for _, e := range echoTypes {
+		if e[0] == t {
+			return e
+		}
+	}
 	for _, e := range echoTypes {
 		if strings.EqualFold(e[0], t) {
 			return e
@@ -49,6 +56,9 @@ func echoType(ct []string, t string) []string {
 
 // hasPrefixFold reports whether s starts with prefix, ignoring case.
 func hasPrefixFold(s, prefix string) bool {
+	if strings.HasPrefix(s, prefix) {
+		return true
+	}
 	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
 }
 

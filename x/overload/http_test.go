@@ -145,6 +145,7 @@ func TestWrapHeaders(t *testing.T) {
 		{"gRPC, another codec", "POST", http.Header{"Content-Type": {"application/grpc+msgpack", "application/grpc"}}, "application/grpc+msgpack", false},
 		{"gRPC-Web", "POST", http.Header{"Content-Type": {"application/GRPC-Web-Text"}}, "application/grpc-web-text", true},
 		{"Connect streaming", "POST", http.Header{"Content-Type": {"application/connect+json"}}, "application/connect+json", true},
+		{"Connect streaming, mixed case", "POST", http.Header{"Content-Type": {"Application/Connect+Proto"}}, "application/connect+proto", true},
 	} {
 		req := httptest.NewRequest(c.method, "/greet.v1.GreetService/Greet", nil)
 		if c.header != nil {

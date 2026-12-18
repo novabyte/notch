@@ -59,9 +59,9 @@ func WithoutCompression() HandlerOption {
 // values, and stores each as a series of its own otherwise, so they're off
 // by default, as in the Prometheus Go client. Counter funcs never get one,
 // since when their values started counting isn't known, and neither do
-// the counters of collectors.RegisterCgroup, for the same reason. The
-// protobuf format carries created timestamps and OpenMetrics 2.0 start
-// times without the option, with the same exceptions.
+// the counters of collectors.RegisterCgroup and collectors.RegisterDB, for
+// the same reason. The protobuf format carries created timestamps and
+// OpenMetrics 2.0 start times without the option, with the same exceptions.
 func WithCreatedSamples() HandlerOption {
 	return func(o *handlerOptions) { o.created = true }
 }

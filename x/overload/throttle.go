@@ -124,8 +124,8 @@ type ThrottleConfig struct {
 }
 
 // ServerHeuristics returns heuristics of overload of a Go HTTP server
-// instrumented with httpmetrics, collectors.RegisterGo and
-// collectors.RegisterGoRuntimeMetrics, whose metrics they read:
+// instrumented with httpmetrics and collectors.RegisterGoRuntimeMetrics,
+// whose metrics they read:
 //
 //   - http_p99: the 99th percentile of the latency of the requests completed
 //     since its last value (http_server_request_duration_seconds), from at
@@ -598,7 +598,7 @@ func (th *Throttle) Admit(req Request) bool {
 		th.admitted[p].inc()
 		return true
 	}
-	t := th.lim.since(th.now())
+	t := th.elapsed()
 	if t-th.lim.stepped.Load() > th.openAfter {
 		th.admitted[p].inc()
 		return true
@@ -619,6 +619,16 @@ func (th *Throttle) Admit(req Request) bool {
 	}
 	th.shed[p][reason].inc()
 	return th.cfg.DryRun
+}
+
+// elapsed returns the time since the bucket's base, in nanoseconds. On the
+// default clock it reads only the monotonic clock, which costs less than the
+// wall clock time.Now reads too.
+func (th *Throttle) elapsed() int64 {
+	if th.cfg.Now == nil {
+		return int64(time.Since(th.lim.base))
+	}
+	return th.lim.since(th.now())
 }
 
 // Limit returns the requests per second the throttle admits, +Inf while it
