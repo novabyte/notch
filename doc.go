@@ -166,7 +166,10 @@
 // counter foo_total is the family foo, and WithCreatedSamples adds the time
 // each counter and histogram series was created. OpenMetrics 2.0 writes
 // each series on one line, with the start times of counters and histograms
-// inline and a histogram's buckets as one value.
+// inline and a histogram's buckets as one value. Scrapes write into pooled
+// buffers of up to 16 MiB; a registry whose output needs a larger one keeps
+// a buffer of the output's size, plus an eighth, between scrapes, until an
+// output fits the pool again.
 //
 // Registry.OnCollect, and Scope.OnCollect for code given a scope, run a
 // function before each scrape, with the scrape's context, such as one that

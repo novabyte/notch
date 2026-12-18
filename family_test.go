@@ -631,3 +631,62 @@ func TestListChurn(t *testing.T) {
 		t.Errorf("after deleting a series and creating it again, got:\n%s", got)
 	}
 }
+
+// TestListGrowth checks that a family tracks the series it gains between
+// two listings, however many, also after it lost one, so its next listing
+// merges them in rather than reading its index, and that creating and
+// deleting series without listings keeps the changes short.
+func TestListGrowth(t *testing.T) {
+	r := NewRegistry()
+	v := Must(r.Scope().CounterVec("c_total", "", []string{"k"}))
+	f := v.v.fam
+	tracked := func(want int, what string) {
+		t.Helper()
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		p := f.changes.Load()
+		if p == &relistAll {
+			t.Errorf("%s: the next listing reads the index, want %d series tracked", what, want)
+			return
+		}
+		n := 0
+		if p != nil {
+			n = len(*p)
+		}
+		if n != want {
+			t.Errorf("%s: %d series tracked, want %d", what, n, want)
+		}
+	}
+	for i := range 1000 {
+		v.With(strconv.Itoa(i))
+	}
+	tracked(1000, "a new family of 1,000 series")
+	checkList(t, f)
+	for i := range 3000 {
+		v.With("a" + strconv.Itoa(i))
+	}
+	tracked(3000, "3,000 series added to 1,000")
+	checkList(t, f)
+	v.Delete("0")
+	for i := range 2000 {
+		v.With("b" + strconv.Itoa(i))
+	}
+	tracked(2001, "2,000 series added after a deletion")
+	checkList(t, f)
+	for i := range 10000 {
+		k := "c" + strconv.Itoa(i)
+		v.With(k).Inc()
+		v.Delete(k)
+	}
+	f.mu.Lock()
+	if p := f.changes.Load(); p == &relistAll || p != nil && len(*p) > 8 {
+		t.Errorf("10,000 series created and deleted: the next listing reads the index or more than 8 series are tracked")
+	}
+	f.mu.Unlock()
+	if !checkList(t, f) {
+		t.Fatal("the family changed while nothing else ran")
+	}
+	if got := strings.Count(scrape(r), "c_total{"); got != 5999 {
+		t.Errorf("the scrape has %d series, want 5,999", got)
+	}
+}

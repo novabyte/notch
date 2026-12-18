@@ -89,6 +89,8 @@ func TestSoak(t *testing.T) {
 		Must(r.Scope().Tagged(Labels{"t": "a"}).CounterVec("churn_total", "", []string{"k"}, churnOpts...)),
 		Must(r.Scope().Tagged(Labels{"t": "b"}).CounterVec("churn_total", "", []string{"k"}, churnOpts...)),
 	}
+	// grown_total only grows, but for resets, faster than scrapes list it.
+	grown := Must(r.Scope().CounterVec("grown_total", "", []string{"k"}))
 	var funcCalls atomic.Int64
 	if _, err := r.Scope().GaugeFunc("func", "", func() float64 { return float64(funcCalls.Add(1)) }); err != nil {
 		t.Fatal(err)
@@ -315,11 +317,41 @@ func TestSoak(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 		}
 	})
-	// Structural checks of the families with an idle timeout, and of the
-	// lists scrapes read.
+	// A grower adds series to grown_total up to 4,096, then resets it, and
+	// counts the listings that took a list of 64 or more of its changes:
+	// once a listing read it after a reset, nothing unlinks its series, so
+	// the list grows without being scanned (see track).
+	var bigMerges atomic.Int64
+	wg.Go(func() {
+		f := grown.v.fam
+		for !failed() {
+			var big *[]*series
+			for i := 0; i < 4096 && !failed(); i++ {
+				grown.With(keys[i]).Inc()
+				if i%64 == 0 {
+					f.mu.Lock()
+					p := f.changes.Load()
+					if big != nil && p != big {
+						bigMerges.Add(1)
+						big = nil
+					}
+					if p != nil && p != &relistAll && len(*p) >= 64 {
+						big = p
+					}
+					f.mu.Unlock()
+				}
+				if i%256 == 255 {
+					time.Sleep(time.Millisecond)
+				}
+			}
+			grown.Reset()
+		}
+	})
+	// Structural checks of the families with an idle timeout and of
+	// grown_total, and of the lists scrapes read.
 	wg.Go(func() {
 		for !failed() {
-			for _, f := range []*family{idle.v.fam, held.v.fam, idleHist.v.fam, churns[0].v.fam, depth.v.fam, native.reset.v.fam} {
+			for _, f := range []*family{idle.v.fam, held.v.fam, idleHist.v.fam, churns[0].v.fam, depth.v.fam, native.reset.v.fam, grown.v.fam} {
 				soakCheckFamily(t, f)
 				checkList(t, f)
 			}
@@ -418,6 +450,7 @@ func TestSoak(t *testing.T) {
 		{"soak_vecfunc funcs registered again", func() bool { return vecFuncs.registrations.Load() > 0 }},
 		{"soak_unscraped_total swept by lookups", func() bool { return unscraped.fam.expired.Load() > 0 }},
 		{"soak_unscraped_total series brought back", func() bool { return unscraped.comebacks.Load() > 0 }},
+		{"grown_total listings that merged 64 or more new series", func() bool { return bigMerges.Load() > 0 }},
 	}
 	missing := func() []string {
 		var names []string
@@ -502,7 +535,8 @@ func TestSoak(t *testing.T) {
 	soakCheckFamily(t, churns[0].v.fam)
 	soakCheckFamily(t, depth.v.fam)
 	soakCheckFamily(t, native.reset.v.fam)
-	t.Logf("%v: %d writes, %d observations, %d scrapes, %d held series brought back, %d series deleted, %d overflow lookups, %d idle_total series expired, %d collectors built", d, writes.Load(), observations.Load(), funcCalls.Load(), comebacks.Load(), deletions.Load(), exact.v.fam.overflows.Load(), idle.v.fam.expired.Load(), collectors.Load())
+	soakCheckFamily(t, grown.v.fam)
+	t.Logf("%v: %d writes, %d observations, %d scrapes, %d held series brought back, %d series deleted, %d overflow lookups, %d idle_total series expired, %d collectors built, %d grown_total listings merging 64 or more series", d, writes.Load(), observations.Load(), funcCalls.Load(), comebacks.Load(), deletions.Load(), exact.v.fam.overflows.Load(), idle.v.fam.expired.Load(), collectors.Load(), bigMerges.Load())
 }
 
 // soakRands returns a function that returns a source of random inputs

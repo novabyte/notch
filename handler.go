@@ -108,8 +108,10 @@ func WithOpenMetrics2() HandlerOption {
 // WithOpenMetrics2), gzip-compressed when the request's Accept-Encoding
 // allows it (see WithoutCompression). The protobuf format and OpenMetrics
 // 2.0 carry native histograms (see WithNativeBuckets). Buffers and
-// compressors are pooled across requests, and a registry whose output is
-// too large for the pool keeps a buffer of its own for it. A HEAD request
+// compressors are pooled across requests. The pool keeps buffers of up to
+// 16 MiB; a registry whose last output plus an eighth is larger keeps a
+// buffer of that size between scrapes, uncompressed even when responses
+// are gzip-compressed, until an output fits the pool again. A HEAD request
 // gets the headers a GET would get, but without Content-Length, since it
 // doesn't scrape: OnCollect functions and collectors don't run for it. A
 // request whose context is done before its scrape starts, while it waits

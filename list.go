@@ -15,9 +15,10 @@ var relistAll []*series
 // track adds s, linked but not listed, or listed but unlinked, to the
 // changes for the next listing. A full list first drops the series that
 // were linked and unlinked again, or the other way around, so it doesn't
-// keep series a churning family deleted, and once it holds as many series
-// as the index, the listing reads the index instead. The caller holds
-// f.mu.
+// keep series a churning family deleted; it has none unless a series was
+// unlinked since the last listing, so it's scanned only then. Once it
+// holds as many series as the index, the listing reads the index instead.
+// The caller holds f.mu.
 func (f *family) track(s *series) {
 	if f.reg.discard {
 		return
@@ -29,7 +30,7 @@ func (f *family) track(s *series) {
 	case p == nil:
 		f.changes.Store(&[]*series{s})
 		return
-	case len(*p) == cap(*p):
+	case len(*p) == cap(*p) && f.unlinked:
 		*p = slices.DeleteFunc(*p, (*series).settled)
 	}
 	if len(*p) >= f.index.n {
@@ -57,6 +58,7 @@ func (f *family) list() []*series {
 	}
 	f.mu.Lock()
 	p := f.changes.Swap(nil)
+	f.unlinked = false
 	f.mu.Unlock()
 	if p == &relistAll {
 		f.listAll()
@@ -139,6 +141,7 @@ func (f *family) listAll() {
 	f.sorted = f.sorted[:0]
 	f.mu.Lock()
 	f.changes.Store(nil)
+	f.unlinked = false
 	f.index.each(func(s *series) {
 		f.sorted = append(f.sorted, s)
 	})

@@ -197,6 +197,9 @@ type family struct {
 	// mayHide is set once a series of the family was created hidden, so
 	// that scrapes check flagHidden only in such families.
 	mayHide atomic.Bool
+	// unlinked is set once a series was unlinked since the last listing
+	// (see track). It's guarded by mu.
+	unlinked bool
 	// expired counts the series sweep removed.
 	expired atomic.Uint64
 
@@ -465,6 +468,7 @@ func (f *family) link(s *series) {
 func (f *family) unlink(s *series) {
 	f.index.remove(s)
 	s.set(flagLinked, false)
+	f.unlinked = true
 	if !s.is(flagOverflow) {
 		f.live.Add(-1)
 	}

@@ -451,6 +451,47 @@ func BenchmarkVecWith(b *testing.B) {
 		}
 	})
 
+	// Lookups of the 64 procedures in a family of 10,000 other series,
+	// while another goroutine creates and deletes series of it, which takes
+	// the family's lock and changes its index (churn/s is that goroutine's
+	// rate).
+	vc := Must(r.Scope().CounterVec("churn_total", "", []string{"procedure", "code"}))
+	for i := range n {
+		vc.With(fmt.Sprintf("/svc/Background%d", i), "200")
+	}
+	for _, p := range procedures {
+		vc.With(p, "ok")
+	}
+	churn := make([]string, 1024)
+	for i := range churn {
+		churn[i] = fmt.Sprintf("/svc/Churn%d", i)
+	}
+	b.Run("HitParallelChurn", func(b *testing.B) {
+		var stop atomic.Bool
+		var churned atomic.Int64
+		done := make(chan struct{})
+		start := time.Now()
+		go func() {
+			defer close(done)
+			for i := 0; !stop.Load(); i++ {
+				k := churn[i%len(churn)]
+				vc.With(k, "500").Inc()
+				vc.Delete(k, "500")
+				churned.Add(1)
+			}
+		}()
+		b.RunParallel(func(pb *testing.PB) {
+			i := rand.IntN(64)
+			for pb.Next() {
+				vc.With(procedures[i&63], "ok").Inc()
+				i++
+			}
+		})
+		stop.Store(true)
+		<-done
+		b.ReportMetric(float64(churned.Load())/time.Since(start).Seconds(), "churn/s")
+	})
+
 	// The Vecs of a scope from NewDiscard return their one series after
 	// the lookup misses.
 	vd := Must(NewDiscard().Tagged(Labels{"service": "api"}).CounterVec("rpc_total", "", []string{"procedure", "code"}))
@@ -461,6 +502,33 @@ func BenchmarkVecWith(b *testing.B) {
 			i++
 		}
 	})
+}
+
+// BenchmarkVecCreate creates series with 3 labels in a family that isn't
+// scraped, as a server may create its series before its first scrape. The
+// family grows to 100,000 series, then the benchmark starts over with a
+// new one.
+func BenchmarkVecCreate(b *testing.B) {
+	const n = 100_000
+	methods := []string{"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT", "QUERY"}
+	values := make([][3]string, n)
+	for i := range values {
+		values[i] = [3]string{fmt.Sprintf("/api/v1/item/%d", i/100), methods[(i/10)%10], strconv.Itoa(200 + i%10)}
+	}
+	var v *CounterVec
+	i := n
+	b.ReportAllocs()
+	for b.Loop() {
+		if i == n {
+			b.StopTimer()
+			v = Must(NewRegistry().Scope().CounterVec("requests_total", "", []string{"path", "method", "code"}))
+			i = 0
+			b.StartTimer()
+		}
+		x := values[i]
+		v.With(x[0], x[1], x[2]).Inc()
+		i++
+	}
 }
 
 // BenchmarkSweepHuge sweeps a family of a million series with an idle

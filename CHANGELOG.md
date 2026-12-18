@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Creating hundreds of thousands of series in a family before its first scrape no longer pauses for several milliseconds each time the family's list of new series fills up.
+
 ## [0.9.0] - 2026-12-18
 
 The first preview release. It requires Go 1.26 or later and has no dependencies outside the standard library. The `x/overload` package and OpenMetrics 2.0 output are experimental and may change in any release.
