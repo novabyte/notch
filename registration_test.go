@@ -11,6 +11,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -410,6 +411,14 @@ func TestBuckets(t *testing.T) {
 	// Rounding never merges bounds (FuzzBuckets' seeds check more cases).
 	if b := ExponentialBuckets(1, 1+1e-14, 3); !(b[1] > b[0]) || !(b[2] > b[1]) {
 		t.Errorf("ExponentialBuckets(1, 1+1e-14, 3) = %v, want increasing bounds", b)
+	}
+	// A duration's bound is the decimal value of its seconds: 1118ms is
+	// 1.118, which Duration.Seconds misses.
+	for ms := int64(1); ms <= 100_000; ms++ {
+		want, _ := strconv.ParseFloat(strconv.FormatInt(ms, 10)+"e-3", 64)
+		if got := DurationBuckets(time.Duration(ms) * time.Millisecond)[0]; got != want {
+			t.Fatalf("DurationBuckets(%dms) = %v, want %v", ms, got, want)
+		}
 	}
 	d := DefaultBuckets()
 	d[0] = 42

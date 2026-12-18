@@ -845,16 +845,20 @@ func startNativeSoak(t *testing.T, r *Registry, clock *atomic.Int64, wg *sync.Wa
 	// A scraper in the protobuf format: decodeProto checks that every
 	// histogram's buckets add up to its count, and native_seconds' counts
 	// never go down, nor native_reset_seconds' but with a later start,
-	// which is never after the clock's time. A series of
-	// native_reset_seconds with more buckets than its cap, at a schema
-	// above the lowest, was due a reset, which the scrape did after it
-	// read the series, so the next scrape has a later start.
+	// which is never after the clock's time. A read finds a series of
+	// native_reset_seconds over its cap, at a schema above the lowest, when
+	// it was due a reset, which the read does after it reads the series, or
+	// when observations took it past its cap while the read held it, which
+	// the next read resets (see WithNativeReset). Either way, two reads in a
+	// row over the cap at the same schema and start mean the second was due
+	// and reset it, so the read after them has a later start.
 	wg.Go(func() {
 		prev := make(map[string]uint64)
 		type period struct {
-			count uint64
-			start int64
-			due   bool
+			count          uint64
+			start          int64
+			schema         int32
+			due, confirmed bool
 		}
 		prevReset := make(map[string]period)
 		var buf []byte
@@ -880,20 +884,22 @@ func startNativeSoak(t *testing.T, r *Registry, clock *atomic.Int64, wg *sync.Wa
 					for _, m := range f.metrics {
 						k := f.name + "{" + strings.Join(m.labels, ",") + "}"
 						p := prevReset[k]
-						cur := period{m.hist.count, protoTime(t, m.created), f.name == "native_reset_seconds" && pbBuckets(m.hist) > resetMax && m.hist.schema > minSchema}
+						cur := period{count: m.hist.count, start: protoTime(t, m.created), schema: m.hist.schema}
+						cur.due = f.name == "native_reset_seconds" && pbBuckets(m.hist) > resetMax && m.hist.schema > minSchema
 						switch {
 						case cur.start > now:
 							t.Errorf("%s started at %d, after the clock's %d", k, cur.start, now)
 						case cur.start < p.start || cur.start == p.start && cur.count < p.count:
 							t.Errorf("%s counted %d since %d, then %d since %d", k, p.count, p.start, cur.count, cur.start)
-						case cur.start == p.start && p.due:
-							t.Errorf("%s had more than %d buckets, but the scrape that read them didn't reset it", k, resetMax)
+						case cur.start == p.start && p.confirmed:
+							t.Errorf("%s was read over its cap of %d buckets at schema %d twice since %d, but the second read didn't reset it", k, resetMax, p.schema, p.start)
 						case cur.start > p.start && p.start != 0:
 							ns.resets.Add(1)
 						}
 						if cur.due {
 							ns.scrapeResets.Add(1)
 						}
+						cur.confirmed = cur.due && p.due && cur.start == p.start && cur.schema == p.schema
 						prevReset[k] = cur
 					}
 				}

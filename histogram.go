@@ -231,11 +231,13 @@ func roundBounds(bounds []float64, end int) {
 	}
 }
 
-// DurationBuckets returns bounds in seconds for durations.
+// DurationBuckets returns bounds in seconds for durations, each the float64
+// nearest to it, so 1118ms gives 1.118, not 1.1179999999999999.
 func DurationBuckets(ds ...time.Duration) []float64 {
 	bounds := make([]float64, len(ds))
 	for i, d := range ds {
-		bounds[i] = d.Seconds()
+		// One correctly rounded division, which Duration.Seconds isn't.
+		bounds[i] = float64(d) / 1e9
 	}
 	return bounds
 }
