@@ -793,6 +793,8 @@ func TestStartTimes(t *testing.T) {
 	funcs := map[string]bool{"fn_total{}": true, "fnv_total{k=a}": true}
 	// The asynchronous counters, which LowMemory keeps cumulative.
 	async := map[string]bool{"fn_total{}": true, "fnv_total{k=a}": true, "st_total{}": true, "col_total{}": true, "colf_total{}": true, "colv_total{k=a}": true}
+	// Delta exports send the exemplars recorded before they started.
+	tick(r)
 	regStart, _ := link.Clock(r)
 	for _, tc := range []struct {
 		name        string

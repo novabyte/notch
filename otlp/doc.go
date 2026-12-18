@@ -78,7 +78,9 @@
 // changes again. A value lower than the one last sent is a reset, sent as
 // it is. A NaN, such as a counter func may return, is sent as it is, and
 // the next delta counts from the value before it. Exemplars go with the
-// first successful export after they were recorded. AppendRequest and
+// first successful export that started after they were recorded; on
+// Windows, whose clock moves on only every few milliseconds, one recorded
+// as an export starts may go with the next. AppendRequest and
 // AppendJSON show what Export would send, but later deltas don't count
 // from them.
 //

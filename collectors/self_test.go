@@ -4,11 +4,13 @@
 package collectors
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/novabyte/notch"
+	"github.com/novabyte/notch/internal/link"
 )
 
 // selfSamples returns the samples of the self metrics in a scrape, but
@@ -23,8 +25,23 @@ func selfSamples(out string) string {
 	return b.String()
 }
 
+// tick waits until the clock of r moves on. Windows' clock moves on only
+// every few milliseconds.
+func tick(r *notch.Registry) {
+	_, start := link.Clock(r)
+	for {
+		if _, now := link.Clock(r); now > start {
+			return
+		}
+		time.Sleep(100 * time.Microsecond)
+	}
+}
+
 func TestSelfCollector(t *testing.T) {
 	r := notch.NewRegistry()
+	// Scrapes are timed on the registry's clock, so each one lasts until
+	// it moves on.
+	r.OnCollect(func(context.Context) { tick(r) })
 	capped := notch.Must(r.Scope().CounterVec("capped_total", "", []string{"k"}, notch.WithMaxSeries(1)))
 	idle := notch.Must(r.Scope().GaugeVec("idle", "", []string{"k"}, notch.WithIdleTimeout(time.Nanosecond)))
 	plain := notch.Must(r.Scope().Tagged(notch.Labels{"t": "1"}).CounterVec("plain_total", "", []string{"k"}))

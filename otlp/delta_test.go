@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -38,6 +39,19 @@ func newDeltaTest(t *testing.T, r *notch.Registry, async bool) *deltaTest {
 	json := newEncoder(nil, modulePath, "", time.Unix(0, 0))
 	json.deltas = newDeltas(async)
 	return &deltaTest{t: t, r: r, e: e, json: json, cumul: newEncoder(nil, modulePath, "", time.Unix(0, 0))}
+}
+
+// tick waits until the clock of r moves on, so an encoding that starts
+// next starts after what was recorded before the call. Windows' clock
+// moves on only every few milliseconds.
+func tick(r *notch.Registry) {
+	_, start := link.Clock(r)
+	for {
+		if _, now := link.Clock(r); now > start {
+			return
+		}
+		time.Sleep(100 * time.Microsecond)
+	}
 }
 
 // points returns the points of a request by metric name and attributes,
@@ -111,8 +125,8 @@ func (d *deltaTest) starts() map[string]uint64 {
 
 // check compares the points with want, each a value and a start time,
 // such as "int 5 @1s", "count=1 sum=0.5 buckets=[1 0] @123" (a start
-// time in nanoseconds that isn't whole seconds) or "exp count=1 ..." (see
-// renderExponential), and their time with now, in seconds.
+// time in nanoseconds) or "exp count=1 ..." (see renderExponential), and
+// their time with now, in seconds.
 func (d *deltaTest) check(got map[string]point, now int64, want map[string]string) {
 	d.t.Helper()
 	for k, w := range want {
@@ -128,12 +142,23 @@ func (d *deltaTest) check(got map[string]point, now int64, want map[string]strin
 		if strings.HasPrefix(w, "exp ") {
 			v = "exp " + p.renderExponential()
 		}
+		i := strings.LastIndex(w, " @")
+		if i < 0 {
+			d.t.Fatalf("%s: want %q has no start time", k, w)
+		}
+		start, err := strconv.ParseUint(strings.TrimSuffix(w[i+2:], "s"), 10, 64)
+		if err != nil {
+			d.t.Fatalf("%s: want %q: %v", k, w, err)
+		}
+		if strings.HasSuffix(w, "s") {
+			start *= uint64(time.Second)
+		}
 		at := fmt.Sprint(p.start)
 		if p.start%uint64(time.Second) == 0 {
 			at = fmt.Sprintf("%ds", p.start/uint64(time.Second))
 		}
-		if s := v + " @" + at; s != w || p.time != uint64(now)*uint64(time.Second) {
-			d.t.Errorf("%s: got %s until %d, want %s until %d", k, s, p.time, w, now)
+		if v != w[:i] || p.start != start || p.time != uint64(now)*uint64(time.Second) {
+			d.t.Errorf("%s: got %s @%s until %d, want %s until %d", k, v, at, p.time, w, now)
 		}
 	}
 	for k := range got {
@@ -461,6 +486,39 @@ func TestDeltaDeleted(t *testing.T) {
 	})
 }
 
+// TestDeltaDeletedSameTime checks TestDeltaDeleted's cases with the series
+// deleted and created again at the same time on the registry's clock, as
+// on Windows, whose clock moves on only every few milliseconds, so the two
+// series have the same link.Series.Created.
+func TestDeltaDeletedSameTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := notch.NewRegistry()
+		// A series created at once would start at 0, the encoders'
+		// epoch, where a delta can't start. In the bubble, the clock moves
+		// on only when the test sleeps.
+		time.Sleep(time.Millisecond)
+		cv := notch.Must(r.Scope().CounterVec("c_total", "", []string{"k"}))
+		d := newDeltaTest(t, r, true)
+		cv.With("a").Add(5)
+		start := d.starts()["c_total{k=a}"]
+		d.export(1)
+
+		cv.With("a").Add(1)
+		d.encode(2, true)
+		if !cv.Delete("a") {
+			t.Fatal("not deleted")
+		}
+		cv.With("a").Add(2)
+		if again := d.starts()["c_total{k=a}"]; again != start {
+			t.Fatalf("created again at %d, want the first series' time, %d", again, start)
+		}
+		want := map[string]string{"c_total{k=a}": fmt.Sprintf("int 2 @%d", start)}
+		d.check(d.encode(3, false), 3, want)
+		d.commit()
+		d.check(d.export(4), 4, want)
+	})
+}
+
 // TestDeltaStates checks that a series idle expiry dropped keeps its state
 // while it may come back, and that the state of a series dropped or
 // deleted goes once the garbage collector frees it, in any encoding, and
@@ -594,6 +652,7 @@ func TestExportDelta(t *testing.T) {
 				rc.mu.Lock()
 				rc.status, rc.body = step.status, []byte(step.body)
 				rc.mu.Unlock()
+				tick(r)
 				checkExportErr(t, e.Export(t.Context()), step.want)
 				reqs, _ := rc.requests(t)
 				if len(reqs) != i+1 {

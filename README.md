@@ -1,7 +1,7 @@
 Notch
 ===
 
-Notch up counters, gauges, and histograms in Go, and read them as Prometheus, OpenTelemetry, or OpenMetrics.
+> Notch up counters, gauges, and histograms in Go, and read them as Prometheus, OpenTelemetry, or OpenMetrics.
 
 It has no dependencies outside the standard library, and recording a value or scraping doesn't allocate.
 

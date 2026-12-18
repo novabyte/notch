@@ -31,20 +31,26 @@ func mapMemory(t *testing.T, size int) {
 }
 
 // highestFd returns the highest descriptor the system's directory of the
-// process's descriptors lists.
+// process's descriptors lists. It reads only the names: on macOS 26, Go
+// 1.26 fails to stat the entry of a kqueue descriptor (go.dev/issue/80143).
 func highestFd(t *testing.T) int {
 	t.Helper()
 	dir := "/dev/fd"
 	if runtime.GOOS == "linux" {
 		dir = "/proc/self/fd"
 	}
-	entries, err := os.ReadDir(dir)
+	f, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, err := f.Readdirnames(-1)
+	f.Close()
 	if err != nil {
 		t.Fatal(err)
 	}
 	highest := 0
-	for _, e := range entries {
-		if fd, err := strconv.Atoi(e.Name()); err == nil {
+	for _, name := range names {
+		if fd, err := strconv.Atoi(name); err == nil {
 			highest = max(highest, fd)
 		}
 	}

@@ -150,11 +150,14 @@ var (
 	// samples.
 	Clock func(reg any) (start time.Time, elapsed time.Duration)
 
-	// Live returns a function that reports whether the series ref, a
-	// Series.Ref, is still in memory, without keeping it there. A series
-	// that idle expiry dropped may come back with its values until the
-	// garbage collector frees it.
-	Live func(ref any) func() bool
+	// Weak returns a function that returns ref, a Series.Ref, while the
+	// series is in memory, and nil once the garbage collector freed it,
+	// without keeping it there. A series that idle expiry dropped may come
+	// back with its values until then. The Refs of a series are equal, so
+	// the function also tells whether a Series.Ref is the same series,
+	// which Series.Created doesn't on a clock that moves on only every few
+	// milliseconds, as on Windows.
+	Weak func(ref any) func() any
 
 	// ReadStats fills st with the counts reg, a *notch.Registry, keeps
 	// about itself, reusing st.Families. The first call makes reg count
@@ -262,7 +265,7 @@ type Series struct {
 	// classic buckets their values are in. It keeps its capacity like
 	// Counts, and is empty for other series.
 	Exemplars []Exemplar
-	// Ref identifies the series for Live. Holding it keeps the series in
+	// Ref identifies the series for Weak. Holding it keeps the series in
 	// memory.
 	Ref any
 }

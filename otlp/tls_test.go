@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -216,30 +217,30 @@ func TestTLSEnvWarnings(t *testing.T) {
 		{
 			name:     "missing file",
 			env:      map[string]string{"OTEL_EXPORTER_OTLP_CERTIFICATE": missing},
-			warnings: []string{`notch: ignoring OTEL_EXPORTER_OTLP_CERTIFICATE="` + missing + `", open `},
+			warnings: []string{"notch: ignoring OTEL_EXPORTER_OTLP_CERTIFICATE=" + strconv.Quote(missing) + ", open "},
 		},
 		{
 			name:     "no PEM",
 			env:      map[string]string{"OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE": files.garbage, "OTEL_EXPORTER_OTLP_CERTIFICATE": files.server},
-			warnings: []string{`notch: ignoring OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE="` + files.garbage + `", want a file of PEM certificates`},
+			warnings: []string{"notch: ignoring OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE=" + strconv.Quote(files.garbage) + ", want a file of PEM certificates"},
 			roots:    true,
 		},
 		{
 			name:     "client certificate without its key",
 			env:      map[string]string{"OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE": files.clientCert},
-			warnings: []string{`notch: ignoring OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE="` + files.clientCert + `", which needs a client key`},
+			warnings: []string{"notch: ignoring OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE=" + strconv.Quote(files.clientCert) + ", which needs a client key"},
 		},
 		{
 			name:     "client key without its certificate",
 			env:      map[string]string{"OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY": files.clientKey, "OTEL_EXPORTER_OTLP_CERTIFICATE": files.server},
-			warnings: []string{`notch: ignoring OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY="` + files.clientKey + `", which needs a client certificate`},
+			warnings: []string{"notch: ignoring OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY=" + strconv.Quote(files.clientKey) + ", which needs a client certificate"},
 			roots:    true,
 		},
 		{
 			name: "key that isn't one",
 			env:  map[string]string{"OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE": files.clientCert, "OTEL_EXPORTER_OTLP_CLIENT_KEY": files.server},
 			warnings: []string{
-				`notch: ignoring OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE="` + files.clientCert + `" and OTEL_EXPORTER_OTLP_CLIENT_KEY="` + files.server + `", tls: `,
+				"notch: ignoring OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE=" + strconv.Quote(files.clientCert) + " and OTEL_EXPORTER_OTLP_CLIENT_KEY=" + strconv.Quote(files.server) + ", tls: ",
 			},
 		},
 		{

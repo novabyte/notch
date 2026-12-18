@@ -81,7 +81,7 @@ func (c *states) end() {
 		return
 	}
 	for k, st := range c.series {
-		if st.gen != c.gen && (st.delta == nil || !st.delta.live()) {
+		if st.gen != c.gen && (st.delta == nil || st.delta.ref() == nil) {
 			delete(c.series, k)
 		}
 	}

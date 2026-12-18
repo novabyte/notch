@@ -9,6 +9,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/novabyte/notch"
@@ -130,6 +131,7 @@ func TestDeltaExemplars(t *testing.T) {
 
 	c.AddWithExemplar(1, traceContext(0x11, false))
 	h.ObserveWithExemplar(0.5, traceContext(0x22, false))
+	tick(r)
 	if got := exemplars(d.export(1)); got != "c_total{}11 h{}22" {
 		t.Errorf("first export: %q", got)
 	}
@@ -137,6 +139,7 @@ func TestDeltaExemplars(t *testing.T) {
 		t.Errorf("export without new exemplars: %q", got)
 	}
 	h.ObserveWithExemplar(2, traceContext(0x33, false))
+	tick(r)
 	if got := exemplars(d.encode(3, false)); got != "h{}33" {
 		t.Errorf("request: %q", got)
 	}
@@ -146,6 +149,7 @@ func TestDeltaExemplars(t *testing.T) {
 	}
 	d.discard()
 	c.AddWithExemplar(2, traceContext(0x44, false))
+	tick(r)
 	if got := exemplars(d.export(4)); got != "c_total{}44 h{}33" {
 		t.Errorf("export after a failed one: %q", got)
 	}
@@ -157,4 +161,45 @@ func TestDeltaExemplars(t *testing.T) {
 	if got := exemplars(d.points(b)); got != "c_total{}44 h{}22 h{}33" {
 		t.Errorf("cumulative: %q", got)
 	}
+}
+
+// TestDeltaExemplarsSameTime checks that with delta temporality an
+// exemplar recorded at the time an export starts on the registry's clock,
+// as on Windows, whose clock moves on only every few milliseconds, goes
+// with the next export, whether it was recorded before the export or
+// after.
+func TestDeltaExemplarsSameTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := notch.NewRegistry()
+		c := notch.Must(r.Scope().Counter("c_total", "", notch.WithExemplars()))
+		d := newDeltaTest(t, r, false)
+		traces := func(points map[string]point) string {
+			var s []string
+			for _, x := range points["c_total{}"].exemplars {
+				s = append(s, x[:2])
+			}
+			return strings.Join(s, " ")
+		}
+
+		// In the bubble, the clock moves on only when the test sleeps.
+		c.AddWithExemplar(1, traceContext(0x11, false))
+		if got := traces(d.export(1)); got != "" {
+			t.Errorf("export at the time of the exemplar: %q, want it in the next", got)
+		}
+		time.Sleep(time.Millisecond)
+		if got := traces(d.export(2)); got != "11" {
+			t.Errorf("next export: %q, want 11", got)
+		}
+		c.AddWithExemplar(1, traceContext(0x22, false))
+		if got := traces(d.export(3)); got != "" {
+			t.Errorf("export at the time of the exemplar: %q, want it in the next", got)
+		}
+		time.Sleep(time.Millisecond)
+		if got := traces(d.export(4)); got != "22" {
+			t.Errorf("next export: %q, want 22", got)
+		}
+		if got := traces(d.export(5)); got != "" {
+			t.Errorf("export without new exemplars: %q", got)
+		}
+	})
 }

@@ -52,9 +52,14 @@ func init() {
 		r := reg.(*Registry)
 		return time.Unix(0, r.startUnixNano), time.Duration(r.now())
 	}
-	link.Live = func(ref any) func() bool {
+	link.Weak = func(ref any) func() any {
 		w := weak.Make(ref.(*series))
-		return func() bool { return w.Value() != nil }
+		return func() any {
+			if s := w.Value(); s != nil {
+				return s
+			}
+			return nil
+		}
 	}
 	link.ReadStats = func(reg any, st *link.Stats) {
 		reg.(*Registry).readStats(st)
