@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/novabyte/notch"
-	"github.com/novabyte/notch/internal/link"
 )
 
 // ThrottleConfig configures a Throttle. The zero value of a field picks its
@@ -469,7 +468,7 @@ func NewThrottle(scope *notch.Scope, cfg ThrottleConfig) (*Throttle, error) {
 	th.setLimit(th.now(), cfg.InitialLimit)
 	th.hints.Store(newRetryHints(cfg.Interval))
 	var err error
-	reg, _ := link.RegistryOf(scope).(*notch.Registry)
+	reg := registryOf(scope)
 	if reg == nil {
 		return nil, fmt.Errorf("%w: zero scope", notch.ErrInvalid)
 	}

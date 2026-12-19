@@ -882,7 +882,7 @@ func TestObserverNamed(t *testing.T) {
 		name string
 		want bool
 	}{{"queue_length", true}, {"latency_seconds", true}, {"latency", false}, {"queue_length_total", false}, {"other", false}} {
-		if got := o.wants(c.name); got != c.want {
+		if got := o.reader.wants(c.name); got != c.want {
 			t.Errorf("wants(%q) = %v, want %v", c.name, got, c.want)
 		}
 	}
@@ -890,6 +890,36 @@ func TestObserverNamed(t *testing.T) {
 	f := notch.Must(newObserver(reg, Heuristic{Name: "f", Signal: Func(func() (float64, bool) { calls++; return 2, true }), Threshold: 1}))
 	if rs := f.Observe(time.Now()); !rs[0].Hot || rs[0].Unresolved || calls != 1 || queue.Load() != 3 {
 		t.Errorf("%+v, %d calls, want hot after one call, and no scrape of the registry", rs, calls)
+	}
+}
+
+// A histogram-only selector must not invoke a collector whose name just
+// looks like the stem of a histogram sample. A scalar signal compiled
+// later (as throughput is) can share the selector and read that sample.
+func TestObserverSampleNames(t *testing.T) {
+	reg := notch.NewRegistry(notch.WithUTF8Names())
+	var calls atomic.Int64
+	notch.Must(reg.Scope().GaugeFunc("other", "", func() float64 { return float64(calls.Add(1)) }))
+	h := notch.Must(reg.Scope().Histogram("rpc.wait", "", []float64{1}, notch.WithNativeBuckets(0, 0)))
+	o := notch.Must(newObserver(reg,
+		Heuristic{Name: "missing", Signal: Mean("other_sum")},
+		Heuristic{Name: "misfit", Signal: Quantile("rpc_wait_count", 0.9)},
+		Heuristic{Name: "mean", Signal: Mean("rpc_wait")},
+	))
+	throughput := notch.Must(o.compile(Rate("rpc_wait_count")))
+	now := time.Unix(0, 0)
+	o.Observe(now)
+	o.eval(throughput)
+	h.Observe(0.25)
+	rs := o.Observe(now.Add(time.Second))
+	if calls.Load() != 0 || !rs[0].Unresolved || !rs[1].Unresolved || !rs[2].Valid || rs[2].Value != 0.25 {
+		t.Fatalf("unrelated calls: %d, readings: %+v", calls.Load(), rs)
+	}
+	if v, ok := o.eval(throughput); !ok || v != 1 {
+		t.Errorf("throughput = %v, %v, want 1", v, ok)
+	}
+	if c := o.nodes[2].sel.cur; c.native || len(c.counts) != 0 {
+		t.Error("mean merged buckets it does not use")
 	}
 }
 

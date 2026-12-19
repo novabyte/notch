@@ -158,22 +158,29 @@ func BenchmarkWrapAdmit(b *testing.B) {
 // 50 series: with the default classic buckets, with native buckets too,
 // whose quantile it reads from them, and with the request and response
 // size histograms of 50 series each that httpmetrics records too, which the
-// observation doesn't read. Each series counts observations between the
+// observation doesn't read. NativeMean replaces the latency quantile
+// with a mean. Each series counts observations between the
 // observations, so that the quantiles have values.
 func BenchmarkObserve(b *testing.B) {
 	for _, c := range []struct {
 		name   string
 		opts   []notch.Option
 		unread bool
+		mean   bool
 	}{
-		{"Classic", nil, false},
-		{"Native", []notch.Option{notch.WithNativeBuckets(0, 0)}, false},
-		{"Unread", nil, true},
+		{"Classic", nil, false, false},
+		{"Native", []notch.Option{notch.WithNativeBuckets(0, 0)}, false, false},
+		{"NativeMean", []notch.Option{notch.WithNativeBuckets(0, 0)}, false, true},
+		{"Unread", nil, true, false},
 	} {
 		b.Run(c.name, func(b *testing.B) {
 			reg, observe := benchServer(b, c.opts, c.unread)
 			observe()
-			o := notch.Must(newObserver(reg, ServerHeuristics(time.Second)...))
+			hs := ServerHeuristics(time.Second)
+			if c.mean {
+				hs[0].Signal = Mean("http_server_request_duration_seconds")
+			}
+			o := notch.Must(newObserver(reg, hs...))
 			now := time.Now()
 			o.Observe(now)
 			b.ReportAllocs()
