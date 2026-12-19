@@ -312,17 +312,26 @@ func TestHandler(t *testing.T) {
 				t.Errorf("without the option, Accept %q: Content-Type %q", accept, ct)
 			}
 		}
-		// With UTF-8 names, it has them quoted unless the scraper names
-		// another scheme.
+		// With UTF-8 names, an absent or unknown scheme gets quoted names.
+		const (
+			quoted = "# TYPE \"a.b_total\" counter\n# HELP \"a.b_total\" Count.\n{\"a.b_total\"} 2 st@1700000000.0\n# EOF\n"
+			under  = "# TYPE a_b_total counter\n# HELP a_b_total Count.\na_b_total 2 st@1700000000.0\n# EOF\n"
+			om2    = "application/openmetrics-text; version=2.0.0; charset=utf-8; escaping="
+			rc     = "application/openmetrics-text; version=2.0.0-rc; charset=utf-8; escaping="
+		)
 		for _, tc := range []struct {
 			accept, contentType, body string
 		}{
-			{acceptPrometheusOM2, "application/openmetrics-text; version=2.0.0; charset=utf-8; escaping=allow-utf-8",
-				"# TYPE \"a.b_total\" counter\n# HELP \"a.b_total\" Count.\n{\"a.b_total\"} 2 st@1700000000.0\n# EOF\n"},
-			{"application/openmetrics-text;version=2.0.0-rc", "application/openmetrics-text; version=2.0.0-rc; charset=utf-8; escaping=allow-utf-8",
-				"# TYPE \"a.b_total\" counter\n# HELP \"a.b_total\" Count.\n{\"a.b_total\"} 2 st@1700000000.0\n# EOF\n"},
-			{acceptPrometheusOM2Underscores, "application/openmetrics-text; version=2.0.0; charset=utf-8; escaping=underscores",
-				"# TYPE a_b_total counter\n# HELP a_b_total Count.\na_b_total 2 st@1700000000.0\n# EOF\n"},
+			{acceptPrometheusOM2, om2 + "allow-utf-8", quoted},
+			{"application/openmetrics-text;version=2.0.0", om2 + "allow-utf-8", quoted},
+			{"application/openmetrics-text;version=2.0.0;escaping=bogus", om2 + "allow-utf-8", quoted},
+			{acceptPrometheusOM2Underscores, om2 + "underscores", under},
+			{"application/openmetrics-text;version=2.0.0;escaping=underscores", om2 + "underscores", under},
+			{"application/openmetrics-text;version=2.0.0-rc", rc + "allow-utf-8", quoted},
+			{"application/openmetrics-text;version=2.0.0-rc;escaping=values", rc + "values",
+				"# TYPE U__a_2e_b__total counter\n# HELP U__a_2e_b__total Count.\nU__a_2e_b__total 2 st@1700000000.0\n# EOF\n"},
+			{"application/openmetrics-text;version=2.0.0-rc;escaping=dots", rc + "dots",
+				"# TYPE a_dot_b__total counter\n# HELP a_dot_b__total Count.\na_dot_b__total 2 st@1700000000.0\n# EOF\n"},
 		} {
 			rec := serve(ru.Handler(WithOpenMetrics2()), http.MethodGet, tc.accept, "")
 			if ct, got := rec.Header().Get("Content-Type"), rec.Body.String(); ct != tc.contentType || got != tc.body {
@@ -430,28 +439,6 @@ func TestNegotiate(t *testing.T) {
 				t.Errorf("negotiateParams(%q, %t, %t) = %v, %q, want %v, %q", tc.accept, o[0], o[1], f, params, tc.want[i], tc.params[tc.want[i]])
 			}
 		}
-	}
-
-	// With UTF-8 names, an entry for 2.0 without a known scheme gets quoted
-	// names, and the response names the version it asked for.
-	for _, tc := range []struct {
-		params string
-		esc    escaping
-		ct     string
-	}{
-		{"version=2.0.0", escapeNone, "application/openmetrics-text; version=2.0.0; charset=utf-8; escaping=allow-utf-8"},
-		{"version=2.0.0;escaping=bogus", escapeNone, "application/openmetrics-text; version=2.0.0; charset=utf-8; escaping=allow-utf-8"},
-		{"version=2.0.0;escaping=underscores", escapeUnderscores, "application/openmetrics-text; version=2.0.0; charset=utf-8; escaping=underscores"},
-		{"version=2.0.0-rc;escaping=values", escapeValues, "application/openmetrics-text; version=2.0.0-rc; charset=utf-8; escaping=values"},
-		{"version=2.0.0-rc;escaping=dots", escapeDots, "application/openmetrics-text; version=2.0.0-rc; charset=utf-8; escaping=dots"},
-	} {
-		if esc, ct := negotiateNames(om2, tc.params); esc != tc.esc || ct != tc.ct {
-			t.Errorf("negotiateNames(OpenMetrics 2.0, %q) = %v, %q, want %v, %q", tc.params, esc, ct, tc.esc, tc.ct)
-		}
-	}
-	// OpenMetrics 1.0 keeps the default.
-	if esc, _ := negotiateNames(om, "version=1.0.0"); esc != escapeUnderscores {
-		t.Errorf("negotiateNames(OpenMetrics 1.0, version=1.0.0) = %v", esc)
 	}
 }
 

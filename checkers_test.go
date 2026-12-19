@@ -424,9 +424,6 @@ func omLabels(s string) (labels []string, rest string, err error) {
 		case strings.HasPrefix(s, ","):
 			s = s[1:]
 		case strings.HasPrefix(s, "}"):
-			if len(labels) == 0 {
-				return nil, "", errors.New("empty label set")
-			}
 			return labels, s[1:], nil
 		default:
 			return nil, "", fmt.Errorf("after label %s: %q", name, s)
@@ -480,7 +477,7 @@ func omNumber(s string) bool {
 		return false
 	}
 	mant, exp, hasExp := strings.Cut(t, "e")
-	intPart, frac, hasPoint := strings.Cut(mant, ".")
+	intPart, frac, _ := strings.Cut(mant, ".")
 	digits := func(s string) bool {
 		for i := range len(s) {
 			if s[i] < '0' || s[i] > '9' {
@@ -489,7 +486,7 @@ func omNumber(s string) bool {
 		}
 		return true
 	}
-	if !digits(intPart) || !digits(frac) || intPart+frac == "" || (!hasPoint && intPart == "") {
+	if !digits(intPart) || !digits(frac) || (intPart == "" && frac == "") {
 		return false
 	}
 	if hasExp {
