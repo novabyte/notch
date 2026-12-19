@@ -78,6 +78,7 @@ func BenchmarkWrapShed(b *testing.B) {
 	}{
 		{"HTTP", http.Header{}, "GET", "/"},
 		{"GRPC", http.Header{"Content-Type": {"application/grpc+proto"}}, "POST", "/greet.v1.GreetService/Greet"},
+		{"GRPCWeb", http.Header{"Content-Type": {"application/grpc-web+proto"}}, "POST", "/greet.v1.GreetService/Greet"},
 		{"ConnectUnary", http.Header{"Content-Type": {"application/proto"}, "Connect-Protocol-Version": {"1"}}, "POST", "/greet.v1.GreetService/Greet"},
 		{"ConnectStream", http.Header{"Content-Type": {"application/connect+proto"}}, "POST", "/greet.v1.GreetService/Greet"},
 	} {

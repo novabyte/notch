@@ -17,10 +17,24 @@ import (
 	"github.com/novabyte/notch"
 )
 
-// TestWrapProtocols checks the responses to shed requests of each protocol.
+// TestWrapProtocols checks shed responses on the wire. In particular gRPC
+// errors are trailers-only: status in the initial headers, no body or
+// subsequent trailers. Use a frozen clock so the bucket stays empty.
 func TestWrapProtocols(t *testing.T) {
-	r := newRig(t, ThrottleConfig{MaxLimit: 1})
-	h := r.th.Wrap(http.NotFoundHandler())
+	for _, major := range []int{1, 2} {
+		t.Run("HTTP"+strconv.Itoa(major), func(t *testing.T) {
+			r := newRig(t, ThrottleConfig{MaxLimit: 1})
+			srv := httptest.NewUnstartedServer(r.th.Wrap(http.NotFoundHandler()))
+			srv.EnableHTTP2 = major == 2
+			srv.StartTLS()
+			defer srv.Close()
+			srv.Client().Timeout = 5 * time.Second
+			checkShedResponses(t, srv, major)
+		})
+	}
+}
+
+func checkShedResponses(t *testing.T, srv *httptest.Server, major int) {
 	endStream := []byte{2, 0, 0, 0, 0}
 	msg := `{"error":{"code":"unavailable","message":"overloaded"}}`
 	binary.BigEndian.PutUint32(endStream[1:], uint32(len(msg)))
@@ -38,6 +52,12 @@ func TestWrapProtocols(t *testing.T) {
 		{"gRPC without a codec", "POST", "/greet.v1.GreetService/Greet",
 			http.Header{"Content-Type": {"application/grpc"}},
 			200, http.Header{"Content-Type": {"application/grpc"}, "Grpc-Status": {"14"}, "Grpc-Message": {"overloaded"}, "Grpc-Retry-Pushback-Ms": {"*"}}, nil},
+		{"gRPC with a parameter", "POST", "/greet.v1.GreetService/Greet",
+			http.Header{"Content-Type": {"application/grpc ; x=1"}},
+			200, http.Header{"Content-Type": {"application/grpc ; x=1"}, "Grpc-Status": {"14"}, "Grpc-Message": {"overloaded"}, "Grpc-Retry-Pushback-Ms": {"*"}}, nil},
+		{"gRPC-Web binary", "POST", "/greet.v1.GreetService/Greet",
+			http.Header{"Content-Type": {"Application/GRPC-Web+Proto"}},
+			200, http.Header{"Content-Type": {"application/grpc-web+proto"}, "Grpc-Status": {"14"}, "Grpc-Message": {"overloaded"}}, nil},
 		{"gRPC-Web", "POST", "/greet.v1.GreetService/Greet",
 			http.Header{"Content-Type": {"application/grpc-web-text"}},
 			200, http.Header{"Content-Type": {"application/grpc-web-text"}, "Grpc-Status": {"14"}, "Grpc-Message": {"overloaded"}}, nil},
@@ -51,23 +71,34 @@ func TestWrapProtocols(t *testing.T) {
 			503, http.Header{"Content-Type": {"application/json"}, "Retry-After": {"*"}}, []byte(`{"code":"unavailable","message":"overloaded"}`)},
 		{"GET without connect=v1", "GET", "/items?xconnect=v1&connect=v10&q=connect%3Dv1", nil,
 			503, http.Header{"Content-Type": {"text/plain; charset=utf-8"}, "Retry-After": {"*"}}, []byte("overloaded\n")},
+		{"not gRPC-Web", "POST", "/upload",
+			http.Header{"Content-Type": {"application/grpc-websocket"}},
+			503, http.Header{"Content-Type": {"text/plain; charset=utf-8"}, "Retry-After": {"*"}}, []byte("overloaded\n")},
 		{"other", "POST", "/upload",
 			http.Header{"Content-Type": {"application/json"}},
 			503, http.Header{"Content-Type": {"text/plain; charset=utf-8"}, "Retry-After": {"*"}}, []byte("overloaded\n")},
 	} {
-		w := httptest.NewRecorder()
-		req := httptest.NewRequest(c.method, c.target, nil)
-		for k, v := range c.header {
-			req.Header[k] = v
+		req, err := http.NewRequestWithContext(t.Context(), c.method, srv.URL+c.target, nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-		h.ServeHTTP(w, req)
-		resp := w.Result()
-		body, _ := io.ReadAll(resp.Body)
+		if c.header != nil {
+			req.Header = c.header
+		}
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.ProtoMajor != major || len(resp.Trailer) != 0 {
+			t.Errorf("%s: %s, trailers %v, read error %v", c.name, resp.Proto, resp.Trailer, err)
+		}
 		if resp.StatusCode != c.status || !bytes.Equal(body, c.body) {
 			t.Errorf("%s: status %d, body %q, want %d, %q", c.name, resp.StatusCode, body, c.status, c.body)
 		}
 		for k, v := range c.want {
-			if got := resp.Header[k]; len(got) != 1 || got[0] != v[0] && v[0] != "*" {
+			if got := resp.Header[k]; len(got) != 1 || got[0] == "" || got[0] != v[0] && v[0] != "*" {
 				t.Errorf("%s: %s = %q, want %q", c.name, k, got, v)
 			}
 		}
@@ -79,7 +110,7 @@ func TestWrapProtocols(t *testing.T) {
 		if ra := resp.Header.Get("Retry-After"); ra != "" && ra != "1" && ra != "2" {
 			t.Errorf("%s: Retry-After = %q, want 1 or 2", c.name, ra)
 		}
-		for _, k := range []string{"Grpc-Status", "Retry-After", "Grpc-Retry-Pushback-Ms"} {
+		for _, k := range []string{"Grpc-Status", "Grpc-Message", "Retry-After", "Grpc-Retry-Pushback-Ms"} {
 			if _, ok := c.want[k]; !ok && resp.Header[k] != nil {
 				t.Errorf("%s: %s = %q, want none", c.name, k, resp.Header[k])
 			}

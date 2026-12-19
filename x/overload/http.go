@@ -62,6 +62,12 @@ func hasPrefixFold(s, prefix string) bool {
 	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
 }
 
+// rpcType matches a media type, with or without a +codec. Don't answer
+// unrelated types such as application/grpc-websocket with an HTTP 200.
+func rpcType(t, base string) bool {
+	return hasPrefixFold(t, base) && (len(t) == len(base) || t[len(base)] == '+')
+}
+
 // endStream returns the Connect protocol's end-of-stream message of msg.
 func endStream(msg string) []byte {
 	b := make([]byte, 5+len(msg))
@@ -106,8 +112,9 @@ func newRetryHints(after time.Duration) *retryHints {
 //     grpc-status 14 (UNAVAILABLE), grpc-message overloaded and
 //     grpc-retry-pushback-ms, which gRPC clients with a retry policy wait
 //     for before they retry;
-//   - gRPC-Web (application/grpc-web...): 200 with no body, grpc-status 14
-//     and grpc-message overloaded;
+//   - gRPC-Web (application/grpc-web or application/grpc-web-text, with
+//     optional +codec): 200 with no body, grpc-status 14 and grpc-message
+//     overloaded;
 //   - Connect streaming (application/connect+...): 200 with one
 //     end-of-stream message whose error is unavailable, overloaded;
 //   - Connect unary (with a Connect-Protocol-Version header, or a GET with
@@ -148,8 +155,9 @@ func newRetryHints(after time.Duration) *retryHints {
 // Install it outside the handlers that record the metrics its heuristics
 // read, such as httpmetrics' Server.Wrap, so that the requests it sheds
 // don't count in them, but inside CORS middleware, since its answers carry
-// no CORS headers of their own. It answers before anything reads the
-// request's body.
+// no CORS headers of their own. For browser clients, expose Grpc-Status
+// and Grpc-Message for gRPC-Web and Retry-After for HTTP and Connect unary.
+// Wrap answers before reading the request body.
 func (th *Throttle) Wrap(next http.Handler) http.Handler {
 	classify := th.cfg.Classify
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -178,20 +186,21 @@ func (th *Throttle) reject(w http.ResponseWriter, r *http.Request) {
 	if len(ct) > 0 {
 		t = ct[0]
 	}
-	const grpc = "application/grpc"
+	media, _, _ := strings.Cut(t, ";")
+	media = strings.TrimSpace(media)
 	switch {
-	case hasPrefixFold(t, "application/grpc-web"):
+	case rpcType(media, "application/grpc-web") || rpcType(media, "application/grpc-web-text"):
 		h["Content-Type"] = echoType(ct, t)
 		h["Grpc-Status"] = statusUnavailable
 		h["Grpc-Message"] = messageOverloaded
 		w.WriteHeader(http.StatusOK)
-	case hasPrefixFold(t, grpc) && (len(t) == len(grpc) || t[len(grpc)] == '+' || t[len(grpc)] == ';'):
+	case rpcType(media, "application/grpc"):
 		h["Content-Type"] = echoType(ct, t)
 		h["Grpc-Status"] = statusUnavailable
 		h["Grpc-Message"] = messageOverloaded
 		h["Grpc-Retry-Pushback-Ms"] = hints.millis[i]
 		w.WriteHeader(http.StatusOK)
-	case hasPrefixFold(t, "application/connect+"):
+	case hasPrefixFold(media, "application/connect+"):
 		h["Content-Type"] = echoType(ct, t)
 		w.WriteHeader(http.StatusOK)
 		w.Write(connectEndStream)
