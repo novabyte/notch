@@ -8,7 +8,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/novabyte/notch"
@@ -78,34 +80,73 @@ var protocols = []struct {
 	{"gRPC-Web", []connect.ClientOption{connect.WithGRPCWeb()}},
 }
 
-// TestShed checks that connect-go's clients read the requests the throttle
-// sheds as unavailable, overloaded, in every protocol.
+// TestShed changes the limit while a stream is open. Only new calls
+// should see unavailable; the original stream should finish normally.
 func TestShed(t *testing.T) {
-	// A throttle that sheds every request.
-	throttle := newThrottle(t, notch.NewRegistry().Scope(), overload.ThrottleConfig{MinLimit: 1e-9, MaxLimit: 1e-9})
-	srv, _ := serve(t, throttle.Wrap)
 	for _, p := range protocols {
-		echo := connect.NewClient[wrapperspb.StringValue, wrapperspb.StringValue](srv.Client(), srv.URL+echoProcedure, p.opts...)
-		_, err := echo.CallUnary(t.Context(), connect.NewRequest(wrapperspb.String("hello")))
-		checkUnavailable(t, p.name+", unary", err)
-
-		stream := connect.NewClient[wrapperspb.StringValue, wrapperspb.StringValue](srv.Client(), srv.URL+streamProcedure, p.opts...)
-		res, err := stream.CallServerStream(t.Context(), connect.NewRequest(wrapperspb.String("hello")))
-		if err == nil {
-			if res.Receive() {
-				t.Errorf("%s, streaming: received %v from a shed stream", p.name, res.Msg())
+		t.Run(p.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			var seconds atomic.Int64
+			scope := notch.NewRegistry().Scope()
+			queue := notch.Must(scope.Gauge("queue_length", ""))
+			throttle := newThrottle(t, scope, overload.ThrottleConfig{
+				Now:        func() time.Time { return time.Unix(seconds.Load(), 0) },
+				Heuristics: []overload.Heuristic{{Name: "queue", Threshold: 1, Signal: overload.Gauge("queue_length")}},
+			})
+			throttle.Step()
+			srv, received := serve(t, throttle.Wrap)
+			echo := connect.NewClient[wrapperspb.StringValue, wrapperspb.StringValue](srv.Client(), srv.URL+echoProcedure, p.opts...)
+			stream := connect.NewClient[wrapperspb.StringValue, wrapperspb.StringValue](srv.Client(), srv.URL+streamProcedure, p.opts...)
+			req := func() *connect.Request[wrapperspb.StringValue] { return connect.NewRequest(wrapperspb.String("hello")) }
+			open, err := stream.CallServerStream(ctx, req())
+			if err != nil {
+				t.Fatal(err)
 			}
-			err = res.Err()
-			res.Close()
-		}
-		checkUnavailable(t, p.name+", streaming", err)
+			defer open.Close()
+			if !open.Receive() || open.Msg().GetValue() != "hello" {
+				t.Fatalf("first message: %v", open.Err())
+			}
+
+			// One admission in one second. The cut starts the bucket empty,
+			// and the frozen clock keeps it empty throughout both calls.
+			queue.Set(2)
+			seconds.Add(1)
+			if r := throttle.Step(); !r.Hot || r.Admitted != 1 || r.Limit != 1 {
+				t.Fatalf("cut: %+v", r)
+			}
+			_, err = echo.CallUnary(ctx, req())
+			checkUnavailable(t, "unary", err)
+			res, err := stream.CallServerStream(ctx, req())
+			if err == nil {
+				if res.Receive() {
+					t.Errorf("received %v from a shed stream", res.Msg())
+				}
+				err = res.Err()
+				res.Close()
+			}
+			checkUnavailable(t, "streaming", err)
+			received <- struct{}{}
+			if !open.Receive() || open.Msg().GetValue() != "hello" || open.Receive() || open.Err() != nil {
+				t.Fatalf("stream interrupted or extra message: %v", open.Err())
+			}
+
+			queue.Set(0)
+			seconds.Add(1)
+			if r := throttle.Step(); r.Hot || r.Shed != 2 || r.Admitted != 0 {
+				t.Fatalf("recovery: %+v", r)
+			}
+			if resp, err := echo.CallUnary(ctx, req()); err != nil || resp.Msg.GetValue() != "hello" {
+				t.Fatalf("unary after recovery: %v, %v", resp, err)
+			}
+		})
 	}
 }
 
 func checkUnavailable(t *testing.T, name string, err error) {
 	t.Helper()
 	var cerr *connect.Error
-	if !errors.As(err, &cerr) || cerr.Code() != connect.CodeUnavailable || cerr.Message() != "overloaded" {
+	if !connect.IsWireError(err) || !errors.As(err, &cerr) || cerr.Code() != connect.CodeUnavailable || cerr.Message() != "overloaded" {
 		t.Errorf("%s: %v, want unavailable: overloaded", name, err)
 	}
 }

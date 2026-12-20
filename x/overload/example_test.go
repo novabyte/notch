@@ -97,18 +97,15 @@ func ExampleThrottle_Wrap() {
 // ExampleSaturationHeuristics records the metrics of a server's pool of
 // workers that SaturationHeuristics reads: the time each request waited for
 // a worker, and the requests waiting for one or holding one. The handler
-// reads the request before it waits, so slow clients hold no worker.
+// reads a bounded request before it waits and releases the worker before
+// writing the response, so slow clients hold no worker.
 func ExampleSaturationHeuristics() {
 	reg := notch.NewRegistry()
 	scope := reg.Scope()
 	wait := notch.Must(scope.Histogram("worker_wait_seconds", "Time requests waited for a worker.", notch.DefaultBuckets()))
 	inPool := notch.Must(scope.IntGauge("worker_requests", "Requests waiting for a worker or holding one."))
 	workers := make(chan struct{}, 16)
-	work := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			return
-		}
+	process := func(r *http.Request, body []byte) (string, bool) {
 		inPool.Inc()
 		defer inPool.Dec()
 		start := time.Now()
@@ -117,10 +114,20 @@ func ExampleSaturationHeuristics() {
 			wait.ObserveSince(start)
 		case <-r.Context().Done():
 			wait.ObserveSince(start)
-			return
+			return "", false
 		}
 		defer func() { <-workers }()
-		fmt.Fprintf(w, "%d bytes\n", len(body))
+		return fmt.Sprintf("%d bytes\n", len(body)), true
+	}
+	work := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+		if err != nil {
+			http.Error(w, "cannot read request", http.StatusBadRequest)
+			return
+		}
+		if reply, ok := process(r, body); ok {
+			io.WriteString(w, reply)
+		}
 	})
 	server := notch.Must(httpmetrics.NewServer(scope))
 	throttle := notch.Must(overload.NewThrottle(scope, overload.ThrottleConfig{

@@ -139,10 +139,58 @@ func TestSlowClients(t *testing.T) {
 	} {
 		rs := run(t, SlowClients(1, c.th, c.share, c.slowFor))
 		during, after := rs[1], rs[2]
+		t.Logf("%s, %s: legitimate shed during %.1f%%, after %.1f%%", c.name, c.describes,
+			100*during.Shed/during.Offered, 100*after.Shed/after.Offered)
+		if c.name == "saturation" && (during.Shed != 0 || after.Shed != 0 || during.Blown != 0 || after.Blown != 0) {
+			t.Errorf("slow clients without queueing should not cause cuts:\n%s", table(rs))
+		}
 		served := min(during.Served/during.Offered, after.Served/after.Offered)
 		if harmed := served < 0.8; harmed != c.harmed || !c.harmed && served < 0.99 {
 			t.Errorf("%s, slow clients %s: %.0f%% of the legitimate requests served during the attack, %.0f%% after it",
 				c.name, c.describes, 100*during.Served/during.Offered, 100*after.Served/after.Offered)
+		}
+	}
+}
+
+// A slow dependency can put the latency and pool time over target even
+// with spare workers. At 200/s and 150ms of service about 30 of 64 are
+// busy. The latency-only throttle cuts; saturation should report Slow
+// without imposing a limit. Check both histogram representations.
+func TestSlowDependency(t *testing.T) {
+	for _, native := range []bool{false, true} {
+		for _, c := range []struct {
+			name string
+			th   *overload.ThrottleConfig
+		}{{"latency", Protection(slo)}, {"saturation", Saturation(slo)}} {
+			cfg := Overload(1, c.th)
+			cfg.Native, cfg.Workers, cfg.Timeout = native, 64, 2*time.Second
+			cfg.Phases = []Phase{
+				{Name: "normal", Duration: 10 * time.Second, Rate: 200, Service: 10 * time.Millisecond},
+				{Name: "dependency", Duration: 30 * time.Second, Rate: 200, Service: 150 * time.Millisecond},
+				{Name: "after", Duration: 20 * time.Second, Rate: 200, Service: 10 * time.Millisecond},
+			}
+			slow, limited := 0, 0
+			cfg.Trace = func(at time.Duration, r overload.Report) {
+				if r.Slow && at > 10*time.Second && at <= 40*time.Second {
+					slow++
+				}
+				if !math.IsInf(r.Limit, 1) {
+					limited++
+				}
+			}
+			rs := run(t, cfg)
+			during, after := rs[1], rs[2]
+			t.Logf("%s, native=%v, slow steps %d, limited steps %d:\n%s", c.name, native, slow, limited, table(rs))
+			if during.P99 <= slo || after.Settled == 0 || after.Settled > slo || after.Good < 0.9*after.Offered {
+				t.Errorf("expected a dependency slowdown followed by recovery")
+			}
+			if c.name == "saturation" {
+				if slow == 0 || limited != 0 || during.Shed != 0 || during.TimedOut != 0 || during.Served < 0.99*during.Offered || after.Shed != 0 {
+					t.Errorf("spare workers: expected Slow steps with no false shedding")
+				}
+			} else if during.Shed == 0 {
+				t.Errorf("latency control should shed when p99 exceeds the target")
+			}
 		}
 	}
 }
@@ -185,7 +233,16 @@ func TestFlood(t *testing.T) {
 		{"heavy client, fair", true, 0, 0.95, false},
 		{"botnet, fair", true, 1000, 0.5, true},
 	} {
-		attack := run(t, Flood(1, Saturation(slo), c.fair, c.bots))[1]
+		rs := run(t, Flood(1, Saturation(slo), c.fair, c.bots))
+		attack, after := rs[1], rs[2]
+		t.Logf("%s: legitimate %.1f/%.1f per second, attacker %.1f/%.1f, after %.1f/%.1f, after limit %v",
+			c.name, attack.Served, attack.Offered, attack.AttackServed, attack.Attack, after.Served, after.Offered, after.Limit)
+		if after.Good < 0.95*after.Offered || after.Settled > slo || !math.IsInf(after.Limit, 1) {
+			t.Errorf("%s: legitimate clients did not recover: %+v", c.name, after)
+		}
+		if attack.Served+attack.AttackServed < 0.8*1600 {
+			t.Errorf("%s: less than 80%% of capacity used: %+v", c.name, attack)
+		}
 		share := attack.Served / attack.Offered
 		if c.atMost && share > c.served || !c.atMost && share < c.served {
 			t.Errorf("%s: %.0f%% of the legitimate requests served during the attack: %+v", c.name, 100*share, attack)
