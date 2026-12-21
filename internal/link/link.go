@@ -123,15 +123,10 @@ var (
 	// last) and the sum of an unstriped *notch.Histogram.
 	LoadHistogram func(h any, counts []uint64, sum float64)
 
-	// Collect reads reg, a *notch.Registry, with the scrape every format
-	// uses: it runs the OnCollect functions with ctx, then, for every
-	// family with at least one series scrapes show, fills f and calls
-	// v.Family, then fills s and calls v.Series for each of those series.
-	// Families are sorted by name and series by labels, as in the text
-	// format. f and s belong to the caller, and s.Counts, s.Positive,
-	// s.Negative and s.Exemplars keep their capacity, so reading doesn't
-	// allocate. It waits for the scrapes before it whatever ctx.
-	Collect func(ctx context.Context, reg any, v Visitor, f *Family, s *Series)
+	// CollectUntil is Collect with an optional stop predicate for exports.
+	// It checks stop between hooks, families and series. Like the visitor,
+	// stop must not scrape the registry.
+	CollectUntil func(ctx context.Context, reg any, v Visitor, f *Family, s *Series, stop func() bool)
 
 	// CollectNamed is Collect for the families whose names want accepts:
 	// it fills f and s, and calls v, only for those families and their
@@ -310,6 +305,14 @@ func Downscale(bs []Bucket) []Bucket {
 		}
 	}
 	return out
+}
+
+// Collect runs the OnCollect functions of reg, a *notch.Registry, with
+// ctx and visits each visible family and its series in scrape order.
+// If ctx expires before collection starts, no hooks or visitor methods
+// run. The caller can reuse f and s, including their slice buffers.
+func Collect(ctx context.Context, reg any, v Visitor, f *Family, s *Series) {
+	CollectUntil(ctx, reg, v, f, s, nil)
 }
 
 // A Visitor receives the families and series Collect reads. The values

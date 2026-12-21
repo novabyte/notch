@@ -689,9 +689,6 @@ func TestCollectorSeriesLive(t *testing.T) {
 	}
 }
 
-// TestCollectContext checks that link.Collect reads the registry whatever
-// its context, which only its OnCollect functions see, and marks the
-// families of funcs.
 func TestCollectContext(t *testing.T) {
 	r := NewRegistry()
 	Must(r.Scope().Counter("c_total", "")).Inc()
@@ -704,7 +701,13 @@ func TestCollectContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	funcs := map[string]bool{}
+	calls := 0
+	r.OnCollect(func(context.Context) { calls++ })
 	link.Collect(ctx, r, funcFlagVisitor{funcs}, new(link.Family), new(link.Series))
+	if calls != 0 || len(funcs) != 0 {
+		t.Fatalf("canceled collection ran %d hooks and visited %v", calls, funcs)
+	}
+	link.Collect(t.Context(), r, funcFlagVisitor{funcs}, new(link.Family), new(link.Series))
 	if want := map[string]bool{"c_total": false, "f_total": true, "g": true}; !maps.Equal(funcs, want) {
 		t.Errorf("read %v, want %v", funcs, want)
 	}

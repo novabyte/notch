@@ -17,7 +17,6 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -69,8 +68,9 @@ type Config struct {
 	// wrapping ErrRequestTooLarge, and with delta temporality the next
 	// export sends its changes. 0, the default, means no limit.
 	MaxRequestSize int
-	// Timeout bounds each export, including its retries. The default is 10
-	// seconds.
+	// Timeout applies once an export gets its turn, including the wait
+	// for the registry and any retries. It defaults to 10 seconds. A
+	// callback already running must cooperate with cancellation.
 	Timeout time.Duration
 	// Interval is the time between the exports of Run. The default is a
 	// minute.
@@ -184,13 +184,32 @@ type Exporter struct {
 	// mu guards enc. sem holds a token while an export runs, which guards
 	// the buffers of the request, and open counts the bodies reading them
 	// that the transport hasn't closed yet.
-	mu   sync.Mutex
+	mu   gate
 	enc  *encoder
-	sem  chan struct{}
+	sem  gate
 	open *atomic.Int32
 	buf  []byte
 	zbuf bytes.Buffer
 	zw   *gzip.Writer
+}
+
+type gate chan struct{}
+
+func (g gate) Lock()   { g <- struct{}{} }
+func (g gate) Unlock() { <-g }
+
+func (g gate) LockContext(ctx context.Context) bool {
+	select {
+	case g <- struct{}{}:
+		return true
+	default:
+	}
+	select {
+	case g <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // NewExporter returns an Exporter of the metrics of reg, configured by cfg
@@ -231,7 +250,8 @@ func newExporter(reg *notch.Registry, cfg Config, env environment) (*Exporter, e
 		json:     s.json,
 		atStart:  cfg.ExportAtStart,
 		maxSize:  cfg.MaxRequestSize,
-		sem:      make(chan struct{}, 1),
+		mu:       make(gate, 1),
+		sem:      make(gate, 1),
 		open:     new(atomic.Int32),
 	}
 	version := moduleVersion()
@@ -420,8 +440,9 @@ func (e *Exporter) AppendJSON(b []byte) []byte {
 // ErrShutdown, and nothing is sent. Errors show the endpoint without its
 // password and the values of its query, which may hold credentials.
 //
-// Exports are serialized: Export waits for one in progress to end, unless
-// ctx is done first, which makes it return an error wrapping ctx's. Export
+// Exports are serialized. If ctx is done while waiting for another
+// export, the encoder or the registry, Export returns an error wrapping
+// ctx.Err() without sending a request or advancing deltas. Export
 // is also how to flush: it sends the latest values when it's called, and
 // returns once the endpoint has answered.
 func (e *Exporter) Export(ctx context.Context) error {
@@ -432,9 +453,9 @@ func (e *Exporter) Export(ctx context.Context) error {
 // Run exports every Config.Interval until ctx is done or Shutdown is
 // called, and passes the error of each failed export to onError, if it
 // isn't nil, and the warning of an endpoint that accepted every data
-// point, as a *PartialSuccessError whose Rejected is 0. Each export, with
-// its retries, ends before the next one is due, an interval after it
-// started. A func or OnCollect function that panics fails the export, and
+// point, as a *PartialSuccessError whose Rejected is 0. The deadline
+// for each export, including retries, is one interval after it starts.
+// A func or OnCollect function that panics fails the export, and
 // Run passes the panic on as an error. With Config.ExportAtStart, Run
 // exports once as it starts too.
 //

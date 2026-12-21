@@ -18,32 +18,28 @@ import (
 // and reports whether it scraped. Scrapes are serialized, and fn must not
 // scrape the registry; list is only valid during the call.
 func (r *Registry) scrapeContext(ctx context.Context, fn func(f *family, list []*series)) bool {
-	return r.scrapeFamilies(ctx, true, nil, fn)
+	return r.scrapeFamilies(ctx, nil, nil, fn)
 }
 
-// scrapeFamilies is the scrape every format goes through: scrapeContext,
-// which waits for its turn whatever ctx unless abandon is set. If want
+// scrapeFamilies is the scrape every format goes through. An export can
+// also stop once the scrape is underway (see link.CollectUntil). If want
 // isn't nil, it calls fn only for the families whose names want accepts,
 // sweeps only them, runs only the hooks that update them and no OnCollect
 // function, and doesn't count as a scrape (see link.CollectNamed).
-func (r *Registry) scrapeFamilies(ctx context.Context, abandon bool, want func(string) bool, fn func(f *family, list []*series)) bool {
+func (r *Registry) scrapeFamilies(ctx context.Context, stop func() bool, want func(string) bool, fn func(f *family, list []*series)) bool {
 	r.mustInit()
-	if !abandon {
-		r.scrapeSlot <- struct{}{}
-	} else {
-		// Done may allocate, so a scrape that doesn't wait doesn't call it.
+	// Done may allocate, so a scrape that doesn't wait doesn't call it.
+	select {
+	case r.scrapeSlot <- struct{}{}:
+	default:
 		select {
 		case r.scrapeSlot <- struct{}{}:
-		default:
-			select {
-			case r.scrapeSlot <- struct{}{}:
-			case <-ctx.Done():
-				return false
-			}
+		case <-ctx.Done():
+			return false
 		}
 	}
 	defer func() { <-r.scrapeSlot }()
-	if abandon && ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return false
 	}
 	if want == nil && r.timeScrapes.Load() {
@@ -54,6 +50,9 @@ func (r *Registry) scrapeFamilies(ctx context.Context, abandon bool, want func(s
 	hooks := r.hooks
 	r.mu.Unlock()
 	for _, h := range hooks {
+		if stop != nil && stop() {
+			return false
+		}
 		switch {
 		case want == nil:
 			h.run(ctx)
@@ -62,6 +61,9 @@ func (r *Registry) scrapeFamilies(ctx context.Context, abandon bool, want func(s
 		}
 	}
 
+	if stop != nil && stop() {
+		return false
+	}
 	r.mu.Lock()
 	r.fams = append(r.fams[:0], r.sorted...)
 	r.mu.Unlock()
@@ -75,6 +77,9 @@ func (r *Registry) scrapeFamilies(ctx context.Context, abandon bool, want func(s
 	}()
 	now := r.now()
 	for _, f := range r.fams {
+		if stop != nil && stop() {
+			return false
+		}
 		if want != nil && !want(f.name) {
 			continue
 		}
@@ -102,26 +107,19 @@ func (r *Registry) scrapeFamilies(ctx context.Context, abandon bool, want func(s
 	return true
 }
 
-// collect scrapes the registry for another format. See link.Collect.
-func (r *Registry) collect(ctx context.Context, v link.Visitor, lf *link.Family, ls *link.Series) {
-	r.scrapeFamilies(ctx, false, nil, func(f *family, list []*series) {
+// collect visits the series selected by link.CollectUntil or link.CollectNamed.
+func (r *Registry) collect(ctx context.Context, stop func() bool, want func(string) bool, v link.Visitor, lf *link.Family, ls *link.Series) {
+	r.scrapeFamilies(ctx, stop, want, func(f *family, list []*series) {
 		f.fill(lf)
 		v.Family(lf)
 		for _, s := range list {
+			if stop != nil && stop() {
+				return
+			}
 			f.fillSeries(ls, s)
-			v.Series(ls)
-		}
-	})
-}
-
-// collectNamed reads the families whose names want accepts. See
-// link.CollectNamed.
-func (r *Registry) collectNamed(want func(string) bool, v link.Visitor, lf *link.Family, ls *link.Series) {
-	r.scrapeFamilies(context.Background(), false, want, func(f *family, list []*series) {
-		f.fill(lf)
-		v.Family(lf)
-		for _, s := range list {
-			f.fillSeries(ls, s)
+			if lf.Func && stop != nil && stop() {
+				return
+			}
 			v.Series(ls)
 		}
 	})

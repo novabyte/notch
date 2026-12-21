@@ -513,6 +513,7 @@ func TestRunRetryAfter(t *testing.T) {
 		errs := make(chan error, 10)
 		go func() { _ = e.Run(ctx, func(err error) { errs <- err }) }()
 		time.Sleep(interval)
+		synctest.Wait()
 		cancel()
 		synctest.Wait()
 		if n := s.requests(); n != 3 || len(errs) != 0 {

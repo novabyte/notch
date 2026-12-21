@@ -173,9 +173,12 @@
 //
 // Registry.OnCollect, and Scope.OnCollect for code given a scope, run a
 // function before each scrape, with the scrape's context, such as one that
-// refreshes gauges from an expensive source. A registry runs one scrape at
-// a time, which reads each series once, but not all of them at the same
-// instant (see Histogram). The collectors package registers metrics about
+// refreshes gauges from an expensive source. Keep callbacks short and
+// honor cancellation: a blocked callback delays every other scrape and
+// export of that registry. WithMaxRequestsInFlight limits the requests
+// waiting or running in one handler. A scrape reads each series once,
+// but not all of them at the same instant (see Histogram).
+// The collectors package registers metrics about
 // the Go runtime, the process and the registry itself, among others, and
 // the otlp package pushes the metrics to an OpenTelemetry Protocol
 // endpoint.

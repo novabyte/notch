@@ -42,11 +42,11 @@ func init() {
 	link.LoadHistogram = func(h any, counts []uint64, sum float64) {
 		h.(*Histogram).load(counts, sum)
 	}
-	link.Collect = func(ctx context.Context, reg any, v link.Visitor, f *link.Family, s *link.Series) {
-		reg.(*Registry).collect(ctx, v, f, s)
+	link.CollectUntil = func(ctx context.Context, reg any, v link.Visitor, f *link.Family, s *link.Series, stop func() bool) {
+		reg.(*Registry).collect(ctx, stop, nil, v, f, s)
 	}
 	link.CollectNamed = func(reg any, want func(string) bool, v link.Visitor, lf *link.Family, ls *link.Series) {
-		reg.(*Registry).collectNamed(want, v, lf, ls)
+		reg.(*Registry).collect(context.Background(), nil, want, v, lf, ls)
 	}
 	link.Clock = func(reg any) (time.Time, time.Duration) {
 		r := reg.(*Registry)

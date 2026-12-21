@@ -43,10 +43,10 @@ func (e *Exporter) export(ctx context.Context, final bool) (warn, err error) {
 	if !final && e.shut.Load() {
 		return nil, ErrShutdown
 	}
-	if !e.acquire(ctx) {
+	if !e.sem.LockContext(ctx) {
 		return nil, fmt.Errorf("notch: otlp: waiting for another export: %w", ctx.Err())
 	}
-	defer func() { <-e.sem }()
+	defer e.sem.Unlock()
 	if !final && e.shut.Load() {
 		return nil, ErrShutdown
 	}
@@ -62,12 +62,12 @@ func (e *Exporter) export(ctx context.Context, final bool) (warn, err error) {
 	if e.open.Load() > 0 {
 		e.buf, e.zbuf, e.open = nil, bytes.Buffer{}, new(atomic.Int32)
 	}
-	points := e.encodeRequest(ctx)
+	points, err := e.encodeRequest(ctx)
+	if err != nil || points == 0 {
+		return nil, err
+	}
 	if e.enc.deltas != nil {
 		defer func() { e.settle(err) }()
-	}
-	if points == 0 {
-		return nil, nil
 	}
 	if e.maxSize > 0 && len(e.buf) > e.maxSize {
 		return nil, fmt.Errorf("%w: %d bytes, more than the limit of %d", ErrRequestTooLarge, len(e.buf), e.maxSize)
@@ -114,36 +114,30 @@ func (e *Exporter) export(ctx context.Context, final bool) (warn, err error) {
 	}
 }
 
-// acquire waits for the export in progress, if any, to end, and reports
-// whether it did before ctx was done. A free exporter is acquired even
-// with ctx done.
-func (e *Exporter) acquire(ctx context.Context) bool {
-	select {
-	case e.sem <- struct{}{}:
-		return true
-	default:
-	}
-	select {
-	case e.sem <- struct{}{}:
-		return true
-	case <-ctx.Done():
-		return false
-	}
-}
-
 // encodeRequest encodes the request of an export into e.buf, and returns
 // its number of data points. The encoding runs the OnCollect functions
 // and the funcs of the registry, which may panic.
-func (e *Exporter) encodeRequest(ctx context.Context) int {
-	e.mu.Lock()
+func (e *Exporter) encodeRequest(ctx context.Context) (points int, err error) {
+	if !e.mu.LockContext(ctx) {
+		return 0, fmt.Errorf("notch: otlp: waiting for encoder: %w", ctx.Err())
+	}
 	defer e.mu.Unlock()
-	var points int
+	// Leave staging to settle only for a complete request. Also clean up
+	// if a callback panics, without recovering the panic.
+	defer func() {
+		if points == 0 && e.enc.deltas != nil {
+			e.enc.deltas.discard()
+		}
+	}()
 	if e.json {
 		e.buf, points = e.enc.encodeJSON(ctx, e.buf[:0], e.reg, time.Now(), true)
 	} else {
 		e.buf, points = e.enc.encode(ctx, e.buf[:0], e.reg, time.Now(), true)
 	}
-	return points
+	if err := ctx.Err(); err != nil {
+		return 0, fmt.Errorf("notch: otlp: encoding request: %w", err)
+	}
+	return points, nil
 }
 
 // settle makes the deltas of an export that ended with err count from its
@@ -167,6 +161,9 @@ func (e *Exporter) send(ctx context.Context, body []byte) (retry bool, delay tim
 		return false, 0, fmt.Errorf("notch: otlp: %w", redactError(err))
 	}
 	req.Header = e.header.Clone()
+	if err := ctx.Err(); err != nil {
+		return false, 0, fmt.Errorf("notch: otlp: sending request: %w", err)
+	}
 	// The transport may read and close a body after the response, and
 	// gets another one for each attempt it makes itself.
 	open := e.open
