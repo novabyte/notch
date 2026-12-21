@@ -55,6 +55,9 @@ func (e *encoder) exemplar(x *link.Exemplar, at uint64) (uint64, bool) {
 // as the Exemplar fields num of a point whose time is at (see exemplar).
 func (e *encoder) appendExemplars(num int, s *link.Series, at uint64) {
 	for i := range s.Exemplars {
+		if e.limit > 0 && e.full(0) {
+			return
+		}
 		x := &s.Exemplars[i]
 		t, ok := e.exemplar(x, at)
 		if !ok {

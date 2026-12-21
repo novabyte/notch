@@ -19,8 +19,8 @@ var ErrShutdown = errors.New("notch: otlp: exporter shut down")
 var ErrRunning = errors.New("notch: otlp: exporter already running")
 
 // ErrRequestTooLarge is wrapped by the error of an export whose request
-// is larger than Config.MaxRequestSize, which says its size and the
-// limit.
+// exceeds Config.MaxRequestSize. The error gives the limit, not the
+// full size, since encoding may stop before the request is complete.
 var ErrRequestTooLarge = errors.New("notch: otlp: request too large")
 
 // A StatusError is an export the endpoint answered with a status other

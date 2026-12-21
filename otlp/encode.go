@@ -106,6 +106,13 @@ type encoder struct {
 
 	b   []byte
 	now uint64
+	// Only exports have a size limit and a cancelable scrape. Cache the
+	// method value passed to CollectUntil so each scrape needn't allocate.
+	limit    int
+	padding  int
+	tooLarge bool
+	ctx      context.Context
+	stop     func() bool
 	// metric and data are the offsets of the content of the open Metric
 	// and of its Gauge, Sum or Histogram, if metric isn't 0.
 	metric, data int
@@ -144,6 +151,7 @@ type encoder struct {
 
 func newEncoder(resource map[string]string, scope, version string, epoch time.Time) *encoder {
 	e := &encoder{epoch: uint64(epoch.UnixNano()), states: newStates()}
+	e.stop = e.stopped
 	var at int
 	e.resource, at = wire.OpenMessage(nil, resourceMetricsResource)
 	for _, k := range slices.Sorted(maps.Keys(resource)) {
@@ -166,6 +174,7 @@ func newEncoder(resource map[string]string, scope, version string, epoch time.Ti
 // export's encoding, whose values commit commits.
 func (e *encoder) begin(b []byte, reg any, now time.Time, stage, keep bool) {
 	e.b, e.now, e.metric, e.points, e.keep = b, uint64(now.UnixNano()), 0, 0, keep
+	e.tooLarge, e.padding = false, 0
 	if keep {
 		e.states.begin()
 	}
@@ -175,12 +184,42 @@ func (e *encoder) begin(b []byte, reg any, now time.Time, stage, keep bool) {
 	}
 }
 
-// end ends an encoding, once link.Collect has read the registry.
+// full checks a lower bound before copying a potentially large field.
+// Four open protobuf messages (resource, scope, metric and data) can
+// each shrink by three bytes on close. Check the exact size at the end.
+func (e *encoder) full(extra int) bool {
+	if e.limit > 0 && len(e.b)-e.padding > e.limit-extra {
+		e.tooLarge = true
+	}
+	return e.tooLarge
+}
+
+func (e *encoder) stopped() bool {
+	return e.ctx.Err() != nil || e.tooLarge || (e.metric != 0 && e.full(0))
+}
+
+// collect stops an export between callbacks. AppendRequest and AppendJSON
+// always read the whole registry. An oversized header matters only if a
+// family has series, so don't skip the hooks or reject an empty registry.
+func (e *encoder) collect(ctx context.Context, reg any, v link.Visitor, stage bool) {
+	if stage {
+		e.ctx = ctx
+		link.CollectUntil(ctx, reg, v, &e.family, &e.series, e.stop)
+	} else {
+		link.Collect(ctx, reg, v, &e.family, &e.series)
+	}
+}
+
+// end releases the scrape's references, even if a callback panicked.
 func (e *encoder) end() {
-	e.series.Ref = nil
-	if e.keep {
+	// Don't evict a warm cache when we never got to read it. Once we
+	// have added states, prune even on failure to bound churn; end keeps
+	// the deltas of live series, including those we didn't reach.
+	aborted := e.tooLarge || (e.ctx != nil && e.ctx.Err() != nil)
+	if e.keep && (!aborted || e.states.seen != 0) {
 		e.states.end()
 	}
+	e.ctx, e.b, e.series.Ref, e.series.LabelValues = nil, nil, nil, nil
 	if e.deltas != nil {
 		e.deltas.end()
 	}
@@ -251,30 +290,46 @@ func (e *encoder) number(s *link.Series) (i int64, d float64, isInt bool) {
 // and the number of data points. See begin for stage.
 func (e *encoder) encode(ctx context.Context, b []byte, reg any, now time.Time, stage bool) ([]byte, int) {
 	e.begin(b, reg, now, stage, true)
+	defer e.end()
+	e.padding = 4 * 3 // see full
+	if e.limit > 0 && len(e.resource) > e.limit {
+		// Avoid copying the header. Family will reject it on the first
+		// non-empty family, before reading its series.
+		e.collect(ctx, reg, e, stage)
+		return b, 0
+	}
 	var rm, sm int
 	e.b, rm = wire.OpenLong(e.b, requestResourceMetrics)
 	e.b = append(e.b, e.resource...)
 	e.b, sm = wire.OpenLong(e.b, resourceMetricsScopeMetrics)
 	e.b = append(e.b, e.scope...)
-	link.Collect(ctx, reg, e, &e.family, &e.series)
-	e.end()
+	e.collect(ctx, reg, e, stage)
+	if e.tooLarge {
+		return b, 0
+	}
 	e.closeMetric()
 	e.b = wire.CloseLong(e.b, sm)
 	e.b = wire.CloseLong(e.b, rm)
-	b, e.b = e.b, nil
-	return b, e.points
+	return e.b, e.points
 }
 
 // Family starts the Metric of f. See link.Visitor.
 func (e *encoder) Family(f *link.Family) {
 	e.closeMetric()
+	if e.limit > 0 && (len(e.resource) > e.limit || e.full(len(f.Name)+len(f.Help))) {
+		e.tooLarge = true
+		return
+	}
 	e.startFamily(f)
 	e.b, e.metric = wire.OpenLong(e.b, scopeMetricsMetrics)
 	e.b = wire.AppendString(e.b, metricName, f.Name)
 	if f.Help != "" {
-		e.b = appendValidString(e.b, metricDescription, f.Help)
+		e.b = wire.AppendString(e.b, metricDescription, f.Help)
 	}
 	if f.Unit != "" {
+		if e.limit > 0 && ucumUnit(f.Unit) == "" && e.full(len(f.Unit)) {
+			return
+		}
 		e.b = appendUnit(e.b, metricUnit, f.Unit)
 	}
 	switch f.Kind {
@@ -290,7 +345,10 @@ func (e *encoder) Family(f *link.Family) {
 			data = metricExponential
 		}
 		e.bounds = e.bounds[:0]
-		if len(f.Bounds) > 0 {
+		if !f.Native && len(f.Bounds) > 0 {
+			if e.full(16 * len(f.Bounds)) {
+				return
+			}
 			e.bounds = wire.AppendTag(e.bounds, histogramExplicitBounds, wire.Bytes)
 			e.bounds = binary.AppendUvarint(e.bounds, uint64(8*len(f.Bounds)))
 			for _, v := range f.Bounds {
@@ -348,9 +406,28 @@ func (e *encoder) times(start uint64) (uint64, uint64) {
 	return start, max(start, e.now)
 }
 
+// attributesTooLarge checks labels before startPoint can copy them into
+// a state key (also used for JSON deltas). Even with one-byte lengths
+// each KeyValue has four tags and four lengths. JSON needs more space.
+func (e *encoder) attributesTooLarge(s *link.Series) bool {
+	n := 0
+	for i, v := range s.LabelValues {
+		if v != "" {
+			n += 8 + len(e.family.LabelNames[i]) + len(v)
+			if e.full(n) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Series appends the data point of s to the open Metric. See
 // link.Visitor.
 func (e *encoder) Series(s *link.Series) {
+	if e.limit > 0 && e.attributesTooLarge(s) {
+		return
+	}
 	st, start, at := e.startPoint(s)
 	var attrs string
 	if st != nil {
@@ -414,6 +491,9 @@ func (e *encoder) appendHistogram(native bool, s *link.Series, start, at uint64,
 	e.b = wire.AppendFixed64(e.b, histogramTime, at)
 	e.b = wire.AppendFixed64(e.b, histogramCount, s.Count)
 	e.b = wire.AppendDouble(e.b, histogramSum, s.Sum)
+	if e.full(8*len(s.Counts) + len(e.bounds)) {
+		return
+	}
 	e.b = wire.AppendTag(e.b, histogramBucketCounts, wire.Bytes)
 	e.b = binary.AppendUvarint(e.b, uint64(8*len(s.Counts)))
 	n := len(e.b)

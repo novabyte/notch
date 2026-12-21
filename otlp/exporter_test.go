@@ -8,7 +8,6 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -513,7 +512,7 @@ func TestExportMaxRequestSize(t *testing.T) {
 	e := mustExporter(t, r, Config{Endpoint: url, Compression: "gzip", Temporality: Delta, MaxRequestSize: 1})
 	size := len(e.AppendRequest(nil))
 	err := e.Export(t.Context())
-	if want := fmt.Sprintf("notch: otlp: request too large: %d bytes, more than the limit of 1", size); !errors.Is(err, ErrRequestTooLarge) || err.Error() != want {
+	if want := "notch: otlp: request too large: exceeds 1-byte limit"; !errors.Is(err, ErrRequestTooLarge) || err.Error() != want {
 		t.Errorf("got %v, want %s", err, want)
 	}
 	if n := rc.count(); n != 0 {
@@ -527,6 +526,126 @@ func TestExportMaxRequestSize(t *testing.T) {
 	reqs, _ := rc.requests(t)
 	if len(reqs) != 1 || reqs[0].metrics[0].points[0].value != "int 6" {
 		t.Errorf("requests %+v, want one with the delta 6", reqs)
+	}
+}
+
+// A failed export must stop before the later func, without committing
+// the counter it already visited or forgetting the one it didn't reach.
+func TestExportAbortedCollection(t *testing.T) {
+	for _, protocol := range []string{"http/protobuf", "http/json"} {
+		t.Run(protocol, func(t *testing.T) {
+			r := notch.NewRegistry()
+			a := notch.Must(r.Scope().Counter("a_total", ""))
+			b := notch.Must(r.Scope().CounterVec("b_total", "", []string{"key"}))
+			z := notch.Must(r.Scope().Counter("z_total", ""))
+			calls := 0
+			if _, err := r.Scope().GaugeFunc("later", "", func() float64 { calls++; return 1 }); err != nil {
+				t.Fatal(err)
+			}
+			rc := new(receiver)
+			e := mustExporter(t, r, Config{Client: &http.Client{Transport: memTransport{rc}}, Protocol: protocol,
+				Compression: "gzip", Temporality: Delta, MaxRequestSize: 2048})
+			a.Add(3)
+			z.Add(4)
+			if err := e.Export(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			a.Add(5)
+			z.Add(6)
+			b.With(strings.Repeat("x", 1<<20)).Inc()
+			if err := e.Export(t.Context()); !errors.Is(err, ErrRequestTooLarge) {
+				t.Fatalf("oversized export: %v", err)
+			}
+			if cap(e.buf) > 4096 || cap(e.enc.states.key) > 4096 || len(e.enc.states.series) != 2 {
+				t.Fatalf("copied oversized label: buffer %d, scratch %d, states %d", cap(e.buf), cap(e.enc.states.key), len(e.enc.states.series))
+			}
+			b.Reset()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			remove, err := r.Scope().GaugeFunc("cancel", "", func() float64 { cancel(); return 1 })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Export(ctx); !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled export: %v", err)
+			}
+			remove()
+			if calls != 1 || rc.count() != 1 || len(e.enc.deltas.staged) != 0 {
+				t.Fatalf("after aborts: %d calls, %d requests, %d staged", calls, rc.count(), len(e.enc.deltas.staged))
+			}
+			a.Inc()
+			z.Inc()
+			if err := e.Export(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			reqs, _ := rc.requests(t)
+			if len(reqs) != 2 || reqs[1].metrics[0].points[0].value != "int 6" || reqs[1].metrics[2].points[0].value != "int 7" {
+				t.Fatalf("requests %+v, want changes since the first export", reqs)
+			}
+		})
+	}
+}
+
+func TestExportSizeStopsWithinFamily(t *testing.T) {
+	for _, protocol := range []string{"http/protobuf", "http/json"} {
+		t.Run(protocol, func(t *testing.T) {
+			r := notch.NewRegistry()
+			v := notch.Must(r.Scope().CounterVec("v_total", "", []string{"key"}))
+			for i := range 500 {
+				v.With(strings.Repeat("x", i+1)).Inc()
+			}
+			rc := new(receiver)
+			e := mustExporter(t, r, Config{Client: &http.Client{Transport: memTransport{rc}}, Protocol: protocol, Temporality: Delta, MaxRequestSize: 1024})
+			if err := e.Export(t.Context()); !errors.Is(err, ErrRequestTooLarge) || rc.count() != 0 {
+				t.Fatalf("export: %v, %d requests", err, rc.count())
+			}
+			if n := len(e.enc.states.series); n == 0 || n > 40 {
+				t.Fatalf("encoded %d states, want only the start of the family", n)
+			}
+			if len(e.AppendJSON(nil)) <= 1024 || len(e.AppendRequest(nil)) <= 1024 {
+				t.Fatal("append unexpectedly limited")
+			}
+		})
+	}
+}
+
+// The input fits but its escaped representation is six times as large.
+// Stop before building either the whole string or the following point.
+func TestExportEscapedSize(t *testing.T) {
+	r := notch.NewRegistry()
+	notch.Must(r.Scope().Gauge("g", strings.Repeat("\x00", 32<<10))).Set(1)
+	rc := new(receiver)
+	e := mustExporter(t, r, Config{Client: &http.Client{Transport: memTransport{rc}}, Protocol: "http/json", MaxRequestSize: 40 << 10})
+	if err := e.Export(t.Context()); !errors.Is(err, ErrRequestTooLarge) || rc.count() != 0 || e.enc.points != 0 {
+		t.Fatalf("oversized description: %v, %d requests, %d points", err, rc.count(), e.enc.points)
+	}
+}
+
+func TestExportSizeBoundary(t *testing.T) {
+	for _, protocol := range []string{"http/protobuf", "http/json"} {
+		t.Run(protocol, func(t *testing.T) {
+			r := notch.NewRegistry()
+			rc := new(receiver)
+			e := mustExporter(t, r, Config{Client: &http.Client{Transport: memTransport{rc}}, Protocol: protocol, MaxRequestSize: 1})
+			if err := e.Export(t.Context()); err != nil {
+				t.Fatalf("empty registry: %v", err)
+			}
+			v := notch.Must(r.Scope().GaugeVec("g", "a\xff\xffb", []string{"key", "absent"}))
+			v.With(strings.Repeat("\x00\u2028", 256), "").Set(1)
+			appendRequest := e.AppendRequest
+			if e.json {
+				appendRequest = e.AppendJSON
+			}
+			size := len(appendRequest(nil))
+			e.maxSize = size - 1
+			if err := e.Export(t.Context()); !errors.Is(err, ErrRequestTooLarge) || rc.count() != 0 {
+				t.Fatalf("one byte over: %v, %d requests", err, rc.count())
+			}
+			e.maxSize = size
+			if err := e.Export(t.Context()); err != nil || rc.count() != 1 {
+				t.Fatalf("exact size: %v, %d requests", err, rc.count())
+			}
+		})
 	}
 }
 

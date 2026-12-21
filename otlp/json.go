@@ -58,27 +58,41 @@ func appendJSONHead(resource map[string]string, scope, version string) []byte {
 // find their states (see encoder.keep).
 func (e *encoder) encodeJSON(ctx context.Context, b []byte, reg any, now time.Time, stage bool) ([]byte, int) {
 	e.begin(b, reg, now, stage, e.deltas != nil)
+	defer e.end()
 	e.jsonNow = strconv.AppendUint(e.jsonNow[:0], e.now, 10)
-	e.b = append(e.b, e.jsonHead...)
-	link.Collect(ctx, reg, (*jsonEncoder)(e), &e.family, &e.series)
-	e.end()
+	if e.limit == 0 || len(e.jsonHead) <= e.limit {
+		e.b = append(e.b, e.jsonHead...)
+	}
+	e.collect(ctx, reg, (*jsonEncoder)(e), stage)
+	if e.tooLarge {
+		return b, 0
+	}
 	(*jsonEncoder)(e).closeMetric()
 	e.b = append(e.b, "]}]}]}"...)
-	b, e.b = e.b, nil
-	return b, e.points
+	return e.b, e.points
 }
 
 // Family starts the Metric of f. See link.Visitor.
 func (j *jsonEncoder) Family(f *link.Family) {
 	j.closeMetric()
+	if j.limit > 0 && (len(j.jsonHead) > j.limit || (*encoder)(j).full(len(f.Name)+len(f.Help))) {
+		j.tooLarge = true
+		return
+	}
 	(*encoder)(j).startFamily(f)
 	j.metric = 1
 	j.b = appendComma(j.b)
 	j.b = append(j.b, `{"name":`...)
-	j.b = appendJSONString(j.b, f.Name)
+	j.b = j.appendString(j.b, f.Name)
+	if j.tooLarge {
+		return
+	}
 	if f.Help != "" {
 		j.b = append(j.b, `,"description":`...)
-		j.b = appendJSONString(j.b, f.Help)
+		j.b = j.appendString(j.b, f.Help)
+		if j.tooLarge {
+			return
+		}
 	}
 	if f.Unit != "" {
 		j.b = append(j.b, `,"unit":"`...)
@@ -86,18 +100,25 @@ func (j *jsonEncoder) Family(f *link.Family) {
 			j.b = append(j.b, u...)
 		} else {
 			j.b = append(j.b, '{')
-			j.b = appendJSONEscaped(j.b, f.Unit)
+			if (*encoder)(j).full(len(f.Unit)) {
+				return
+			}
+			j.b = append(j.b, f.Unit...)
 			j.b = append(j.b, '}')
 		}
 		j.b = append(j.b, '"')
 	}
 	j.jsonNames = j.jsonNames[:0]
 	j.jsonEnds = j.jsonEnds[:0]
-	for _, name := range f.LabelNames {
-		j.jsonNames = append(j.jsonNames, `{"key":`...)
-		j.jsonNames = appendJSONString(j.jsonNames, name)
-		j.jsonNames = append(j.jsonNames, `,"value":{"stringValue":"`...)
-		j.jsonEnds = append(j.jsonEnds, len(j.jsonNames))
+	// With a limit, encode names only for nonempty labels. Even a
+	// name that's never sent could dwarf the request.
+	if j.limit == 0 {
+		for _, name := range f.LabelNames {
+			j.jsonNames = append(j.jsonNames, `{"key":`...)
+			j.jsonNames = appendJSONString(j.jsonNames, name)
+			j.jsonNames = append(j.jsonNames, `,"value":{"stringValue":"`...)
+			j.jsonEnds = append(j.jsonEnds, len(j.jsonNames))
+		}
 	}
 	switch f.Kind {
 	case link.Counter, link.FloatCounter:
@@ -108,9 +129,12 @@ func (j *jsonEncoder) Family(f *link.Family) {
 		j.b = append(j.b, `,"gauge":{"dataPoints":[`...)
 	case link.Histogram:
 		j.bounds = j.bounds[:0]
-		if len(f.Bounds) > 0 {
+		if !f.Native && len(f.Bounds) > 0 {
 			j.bounds = append(j.bounds, `,"explicitBounds":[`...)
 			for i, v := range f.Bounds {
+				if j.limit > 0 && (*encoder)(j).full(len(j.bounds)+4*len(f.Bounds)) {
+					return
+				}
 				if i > 0 {
 					j.bounds = append(j.bounds, ',')
 				}
@@ -149,11 +173,17 @@ func appendComma(b []byte) []byte {
 // link.Visitor.
 func (j *jsonEncoder) Series(s *link.Series) {
 	e := (*encoder)(j)
+	if j.limit > 0 && e.attributesTooLarge(s) {
+		return
+	}
 	_, start, at := e.startPoint(s)
 	f := &j.family
 	j.b = appendComma(j.b)
 	j.b = append(j.b, '{')
 	j.appendAttributes(s.LabelValues)
+	if j.tooLarge {
+		return
+	}
 	if !e.gauge() {
 		j.b = append(j.b, `"startTimeUnixNano":"`...)
 		j.b = strconv.AppendUint(j.b, start, 10)
@@ -176,6 +206,9 @@ func (j *jsonEncoder) Series(s *link.Series) {
 		j.b = appendJSONFloat(j.b, s.Sum)
 		j.b = append(j.b, `,"bucketCounts":[`...)
 		for i, n := range s.Counts {
+			if j.limit > 0 && e.full(len(j.bounds)) {
+				return
+			}
 			if i > 0 {
 				j.b = append(j.b, ',')
 			}
@@ -216,12 +249,24 @@ func (j *jsonEncoder) appendAttributes(values []string) {
 			b = append(b, ',')
 		}
 		n++
-		start := 0
-		if i > 0 {
-			start = ends[i-1]
+		if j.limit > 0 {
+			b = append(b, `{"key":`...)
+			b = j.appendString(b, j.family.LabelNames[i])
+			if j.tooLarge {
+				return
+			}
+			b = append(b, `,"value":{"stringValue":"`...)
+		} else {
+			start := 0
+			if i > 0 {
+				start = ends[i-1]
+			}
+			b = append(b, names[start:ends[i]]...)
 		}
-		b = append(b, names[start:ends[i]]...)
-		b = appendJSONEscaped(b, v)
+		b = j.appendEscaped(b, v)
+		if j.tooLarge {
+			return
+		}
 		b = append(b, `"}}`...)
 	}
 	if n > 0 {
@@ -278,6 +323,9 @@ func appendJSONBuckets(b []byte, field string, bs []link.Bucket) []byte {
 func (j *jsonEncoder) appendExemplars(s *link.Series, at uint64) {
 	n := 0
 	for i := range s.Exemplars {
+		if j.limit > 0 && (*encoder)(j).full(0) {
+			return
+		}
 		x := &s.Exemplars[i]
 		t, ok := (*encoder)(j).exemplar(x, at)
 		if !ok {
@@ -347,6 +395,36 @@ var jsonSafe = func() (safe [utf8.RuneSelf]bool) {
 	}
 	return safe
 }()
+
+func (j *jsonEncoder) appendString(b []byte, s string) []byte {
+	b = append(b, '"')
+	b = j.appendEscaped(b, s)
+	return append(b, '"')
+}
+
+// appendEscaped bounds the expansion of a string (up to six bytes per
+// input byte). Registry strings are valid UTF-8, so splitting at rune
+// boundaries preserves both the encoding and the lower bound len(s).
+func (j *jsonEncoder) appendEscaped(b []byte, s string) []byte {
+	if j.limit > 0 {
+		for {
+			if len(s) > j.limit-len(b) {
+				j.tooLarge = true
+				return b
+			}
+			if len(s) <= 256 {
+				break
+			}
+			n := 256
+			for !utf8.RuneStart(s[n]) {
+				n--
+			}
+			b = appendJSONEscaped(b, s[:n])
+			s = s[n:]
+		}
+	}
+	return appendJSONEscaped(b, s)
+}
 
 // appendJSONString appends s as a JSON string (see appendJSONEscaped).
 func appendJSONString(b []byte, s string) []byte {

@@ -66,7 +66,10 @@ type Config struct {
 	// compression, in bytes, such as the limit of an endpoint. An export
 	// whose request is larger fails without sending it, with an error
 	// wrapping ErrRequestTooLarge, and with delta temporality the next
-	// export sends its changes. 0, the default, means no limit.
+	// successful export sends its changes. Encoding can stop early. This
+	// is not a memory limit: the exporter also keeps per-series state,
+	// scratch space and reusable buffers. It doesn't limit AppendRequest
+	// or AppendJSON. 0, the default, means no limit.
 	MaxRequestSize int
 	// Timeout applies once an export gets its turn, including the wait
 	// for the registry and any retries. It defaults to 10 seconds. A

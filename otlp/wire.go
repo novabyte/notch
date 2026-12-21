@@ -5,37 +5,12 @@ package otlp
 
 import (
 	"encoding/binary"
-	"unicode/utf8"
 
 	"github.com/novabyte/notch/internal/wire"
 )
 
 // maxFieldNumber is the largest protobuf field number.
 const maxFieldNumber = 1<<29 - 1
-
-// appendValidString appends s with each run of invalid UTF-8 replaced by
-// U+FFFD, as strings.ToValidUTF8 does, without allocating.
-func appendValidString(b []byte, num int, s string) []byte {
-	if utf8.ValidString(s) {
-		return wire.AppendString(b, num, s)
-	}
-	b, start := wire.OpenMessage(b, num)
-	invalid := false
-	for len(s) > 0 {
-		r, size := utf8.DecodeRuneInString(s)
-		if r == utf8.RuneError && size == 1 {
-			if !invalid {
-				b = append(b, "\uFFFD"...)
-			}
-			invalid = true
-		} else {
-			b = append(b, s[:size]...)
-			invalid = false
-		}
-		s = s[size:]
-	}
-	return wire.CloseMessage(b, start)
-}
 
 // field is a field of an encoded protobuf message.
 type field struct {

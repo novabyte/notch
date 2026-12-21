@@ -69,9 +69,6 @@ func (e *Exporter) export(ctx context.Context, final bool) (warn, err error) {
 	if e.enc.deltas != nil {
 		defer func() { e.settle(err) }()
 	}
-	if e.maxSize > 0 && len(e.buf) > e.maxSize {
-		return nil, fmt.Errorf("%w: %d bytes, more than the limit of %d", ErrRequestTooLarge, len(e.buf), e.maxSize)
-	}
 	body := e.buf
 	if e.gzip {
 		e.zbuf.Reset()
@@ -124,7 +121,9 @@ func (e *Exporter) encodeRequest(ctx context.Context) (points int, err error) {
 	defer e.mu.Unlock()
 	// Leave staging to settle only for a complete request. Also clean up
 	// if a callback panics, without recovering the panic.
+	e.enc.limit = e.maxSize
 	defer func() {
+		e.enc.limit = 0
 		if points == 0 && e.enc.deltas != nil {
 			e.enc.deltas.discard()
 		}
@@ -136,6 +135,9 @@ func (e *Exporter) encodeRequest(ctx context.Context) (points int, err error) {
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, fmt.Errorf("notch: otlp: encoding request: %w", err)
+	}
+	if e.enc.tooLarge || (points > 0 && e.maxSize > 0 && len(e.buf) > e.maxSize) {
+		return 0, fmt.Errorf("%w: exceeds %d-byte limit", ErrRequestTooLarge, e.maxSize)
 	}
 	return points, nil
 }

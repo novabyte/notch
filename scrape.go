@@ -139,7 +139,7 @@ func (f *family) fill(lf *link.Family) {
 		lf.Kind = link.Histogram
 	}
 	lf.Name = f.name
-	lf.Help = f.help
+	lf.Help = f.validHelp
 	lf.Unit = f.unit
 	lf.LabelNames = f.labelNames
 	lf.Bounds = f.bounds

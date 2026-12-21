@@ -29,6 +29,13 @@
 // has its state: the encoded attributes of a series with labels, and with
 // delta temporality its last values.
 //
+// Export, Run and Shutdown stop collecting if the export context expires
+// or the uncompressed request exceeds Config.MaxRequestSize. They send
+// no partial request and don't advance deltas. Cancellation is cooperative:
+// a callback already running must return before collection can stop.
+// The size limit applies to the request, not all memory used by a scrape.
+// AppendRequest and AppendJSON always append the complete request.
+//
 // # Metrics
 //
 // Metrics keep their Prometheus names, units and labels, so Prometheus
