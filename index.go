@@ -90,11 +90,15 @@ func (x *index) remove(s *series) {
 	}
 }
 
-// compact drops the removed slots once they're a quarter of the table,
-// into a table at most a quarter full, which shrinks it if most series
-// were removed. The caller holds the family's lock.
+// compact rebuilds a table with more than a quarter removed slots or
+// at most an eighth live slots. The caller holds the family's lock.
 func (x *index) compact() {
-	if t := x.table.Load(); t != nil && 4*(x.used-x.n) > len(t.slots) {
+	t := x.table.Load()
+	if t == nil {
+		return
+	}
+	size := len(t.slots)
+	if x.used-x.n > size/4 || size > minIndexSlots && x.n <= size/8 {
 		x.resize(4 * x.n)
 	}
 }

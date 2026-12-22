@@ -474,6 +474,8 @@ func (f *family) unlink(s *series) {
 	}
 	if s.is(flagListed) {
 		f.track(s)
+	} else if pending := f.changes.Load(); pending != nil && len(*pending) >= largeSeriesList && f.index.n <= len(*pending)/2 {
+		f.changes.Store(&relistAll)
 	}
 }
 
@@ -494,6 +496,9 @@ func (f *family) takeDetached(h uint64, cv, vv []string) *series {
 func (f *family) setDetached(h uint64, ws []weak.Pointer[series]) {
 	if len(ws) == 0 {
 		delete(f.detached, h)
+		if len(f.detached) == 0 {
+			f.detached = nil
+		}
 	} else {
 		f.detached[h] = ws
 	}

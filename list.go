@@ -8,6 +8,8 @@ import (
 	"strings"
 )
 
+const largeSeriesList = 1024
+
 // relistAll is the changes list of a family whose next listing reads its
 // index.
 var relistAll []*series
@@ -54,15 +56,23 @@ func (f *family) list() []*series {
 		return f.sorted
 	case &relistAll:
 		f.listAll()
-		return f.sorted
+	default:
+		f.mergeChanges()
 	}
+	if capacity := cap(f.sorted); capacity >= largeSeriesList && len(f.sorted) <= capacity/8 {
+		f.sorted = append([]*series(nil), f.sorted...)
+	}
+	return f.sorted
+}
+
+func (f *family) mergeChanges() {
 	f.mu.Lock()
 	p := f.changes.Swap(nil)
 	f.unlinked = false
 	f.mu.Unlock()
 	if p == &relistAll {
 		f.listAll()
-		return f.sorted
+		return
 	}
 	// A series linked or unlinked after the lock was released is in the
 	// next list's changes, unless its flags settled it here. A series may
@@ -87,7 +97,6 @@ func (f *family) list() []*series {
 	}
 	slices.SortFunc(fresh, compareLabels)
 	f.sorted = mergeSorted(f.sorted, fresh)
-	return f.sorted
 }
 
 // maxFound is the most series a listing drops with binary searches (see

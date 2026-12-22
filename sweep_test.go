@@ -80,6 +80,42 @@ func TestUnscrapedBurstThenTrickle(t *testing.T) {
 	if live := vec.v.fam.live.Load(); live != burst/4+2 {
 		t.Fatalf("after 25%% growth, got %d live series, want %d", live, burst/4+2)
 	}
+	vec.Reset()
+	if pending := vec.v.fam.changes.Load(); pending != nil && len(*pending) != 0 {
+		t.Errorf("reset retained %d series awaiting their first scrape", len(*pending))
+	}
+}
+
+func TestIdleBurstReleasesStorage(t *testing.T) {
+	reg := NewRegistry()
+	now := fakeClock(reg)
+	vec := Must(reg.Scope().CounterVec("requests_total", "", []string{"route"}, WithMaxSeries(0), WithIdleTimeout(time.Second)))
+	fam := vec.v.fam
+	active := vec.With("active")
+	for seq := range 4096 {
+		vec.With(strconv.Itoa(seq)).Inc()
+	}
+	held := vec.With("0")
+	reg.AppendText(nil)
+	now.Add(int64(time.Second))
+	active.Inc()
+	if got := samplesOnly(scrape(reg)); got != "requests_total{route=\"active\"} 1\n" {
+		t.Fatalf("after expiry: %q", got)
+	}
+	if slots := len(fam.index.table.Load().slots); slots > 64 {
+		t.Errorf("retained %d index slots for one series", slots)
+	}
+	if capacity := cap(fam.sorted); capacity > 64 {
+		t.Errorf("retained %d sorted slots for one series", capacity)
+	}
+	held.Inc()
+	if vec.With("0") != held || held.Value() != 2 {
+		t.Fatal("compaction lost the detached handle")
+	}
+	vec.Reset()
+	if fam.detached != nil {
+		t.Errorf("reset retained the detached map with %d keys", len(fam.detached))
+	}
 }
 
 func BenchmarkFullFamilyMiss(b *testing.B) {
