@@ -52,10 +52,9 @@ func (v *view) with(vv []string) (*series, error) {
 		s, _ := f.get(h, v.cv, overflow, nil, true)
 		return s, nil
 	}
-	// Past the cap, label values without a series in the index go to the
-	// overflow series without a lock. Their series may have been created
-	// since the lookup above, filling the family; link adds it to the
-	// index before counting it, so a second lookup finds it.
+	// A concurrent creation may have filled the family. Since link adds
+	// a series to the index before counting it, a second lookup finds it.
+	// Only a miss can start an idle sweep to free a slot.
 	if !f.full() {
 		if s, isNew := f.create(h, v.cv, vv, nil, false); s != nil {
 			if isNew && f.idle > 0 {
@@ -65,6 +64,10 @@ func (v *view) with(vv []string) (*series, error) {
 		}
 	} else if s := f.index.lookup(h, v.cv, vv); s != nil {
 		return s, nil
+	} else if f.idle > 0 && f.sweepIfDue() {
+		if s, _ := f.create(h, v.cv, vv, nil, false); s != nil {
+			return s, nil
+		}
 	}
 	f.overflows.Add(1)
 	s, _ := f.get(v.overflowHash, v.cv, overflow, nil, true)

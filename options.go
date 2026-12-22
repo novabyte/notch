@@ -80,16 +80,18 @@ func WithMaxSeries(n int) Option {
 }
 
 // WithIdleTimeout removes the series of a labeled family that haven't been
-// updated for at least d. Activity is sampled on each scrape, so a series
-// is removed by the first scrape at least d after the scrape that last saw
-// it updated, up to two scrape intervals after d. Without scrapes, a
-// family whose label values keep changing would grow without bound, so
-// the lookup that creates a series also samples the family, as a scrape
-// does, if no scrape or lookup did for at least d and the family has at
-// least 1,024 series and twice as many as the last sampling left. That
-// lookup waits for the sampling, which takes time proportional to the
-// family's series; scrapes that come more often than d keep it from
-// happening. A handle to a removed series stays valid: updating it puts
+// updated for at least d. Each scrape samples activity. A sample that
+// sees an update keeps the series for at least another d. No timer runs.
+//
+// If no sample has started for d, a lookup that would overflow a full
+// family can sample it and reuse a freed slot. A lookup that creates a
+// series can also sample a family with at least 1,024 live series and
+// at least 25% more than the last sample left. Without scrapes, idle
+// series can remain indefinitely if growth stops below that threshold.
+// Sampling takes time proportional to the family's size. Lookups of
+// existing series never start a sample.
+//
+// A handle to a removed series stays valid: updating it puts
 // the same series back with its value. Asking the family for the same
 // label values puts it back too until the garbage collector frees it,
 // unless the family is full (see WithMaxSeries); after that, the values

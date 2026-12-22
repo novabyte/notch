@@ -37,28 +37,33 @@ type sweepState struct {
 func (f *family) sweep(now int64) {
 	f.sweeps.mu.Lock()
 	defer f.sweeps.mu.Unlock()
-	f.sweepLocked(now)
+	f.sweepLocked(max(now, f.sweeps.last.Load()))
 }
 
-// trySweep sweeps f, a family with an idle timeout in which a lookup just
-// created a series, if it has sweepFloor live series or more, at least
-// twice as many as its last sweep left, and no sweep started for the idle
-// timeout, so a family that isn't scraped doesn't grow without bound. It
-// doesn't wait for a sweep that's running, such as a scrape's.
+// trySweep samples a growing family after a creation. New series survive
+// their first sample, so waiting for the population to double would let
+// each new generation replace the entire previous one before expiry.
 func (f *family) trySweep() {
-	sw := f.sweeps
-	n := f.live.Load()
-	if n < cmp.Or(f.reg.sweepFloor, sweepFloor) || n < 2*sw.swept.Load() || f.reg.now()-sw.last.Load() < int64(f.idle) {
-		return
+	live := f.live.Load()
+	previous := f.sweeps.swept.Load()
+	if live >= cmp.Or(f.reg.sweepFloor, sweepFloor) && live >= previous+(previous+3)/4 {
+		f.sweepIfDue()
 	}
-	if !sw.mu.TryLock() {
-		return
+}
+
+func (f *family) sweepIfDue() bool {
+	sw := f.sweeps
+	now := f.reg.now()
+	if now-sw.last.Load() < int64(f.idle) || !sw.mu.TryLock() {
+		return false
 	}
 	defer sw.mu.Unlock()
 	// Another sweep may have run since the check.
-	if now := f.reg.now(); now-sw.last.Load() >= int64(f.idle) {
-		f.sweepLocked(now)
+	if now-sw.last.Load() < int64(f.idle) {
+		return false
 	}
+	f.sweepLocked(now)
+	return true
 }
 
 // sweepLocked is sweep. The caller holds f.sweeps.mu.
