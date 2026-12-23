@@ -30,8 +30,7 @@ type Registry struct {
 	root *Scope
 
 	seed maphash.Seed
-	// utf8 is set by WithUTF8Names.
-	utf8 bool
+	registryOptions
 	// discard is set on the registries of NewDiscard, whose scrapes are
 	// empty.
 	discard bool
@@ -91,19 +90,39 @@ type Registry struct {
 	scrapes, scrapeNanos atomic.Uint64
 }
 
-// NewRegistry returns an empty Registry. By default, metric and label
-// names are classic Prometheus names; WithUTF8Names allows any UTF-8.
-func NewRegistry(opts ...RegistryOption) *Registry {
-	var o registryOptions
-	for _, opt := range opts {
+// A RegistryOption configures a Registry.
+type RegistryOption func(*registryOptions)
+
+type registryOptions struct {
+	utf8             bool
+	defaultMaxSeries int
+}
+
+func (opts *registryOptions) init(options []RegistryOption) {
+	opts.defaultMaxSeries = 2000
+	for _, opt := range options {
 		if opt != nil {
-			opt(&o)
+			opt(opts)
 		}
 	}
+}
+
+// WithDefaultMaxSeries sets the default limit per Vec with variable labels.
+// The default is 2,000. Zero disables the limit. A negative limit makes
+// registrations that inherit it return an error wrapping ErrInvalid.
+// WithMaxSeries overrides this option for one family. The limit does not
+// apply to scalar metrics, callback families or the collectors package.
+func WithDefaultMaxSeries(n int) RegistryOption {
+	return func(opts *registryOptions) { opts.defaultMaxSeries = n }
+}
+
+// NewRegistry returns an empty Registry. By default, metric and label
+// names are classic Prometheus names and each Vec with variable labels
+// has a soft cap of 2,000 series (see WithUTF8Names and WithDefaultMaxSeries).
+func NewRegistry(opts ...RegistryOption) *Registry {
 	start := time.Now()
 	r := &Registry{
 		seed:          maphash.MakeSeed(),
-		utf8:          o.utf8,
 		now:           func() int64 { return int64(time.Since(start)) },
 		startUnixNano: start.UnixNano(),
 		families:      make(map[string]*family),
@@ -111,6 +130,7 @@ func NewRegistry(opts ...RegistryOption) *Registry {
 		collectors:    make(map[string]*collector),
 		scrapeSlot:    make(chan struct{}, 1),
 	}
+	r.registryOptions.init(opts)
 	r.root = &Scope{reg: r}
 	return r
 }

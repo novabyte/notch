@@ -15,7 +15,7 @@ import (
 
 func TestStripes(t *testing.T) {
 	for _, tc := range []struct{ n, want int }{{-1, autoStripes}, {0, autoStripes}, {1, 0}, {2, 2}, {3, 4}, {9, 16}, {1000, maxStripes}} {
-		o, err := applyOptions([]Option{WithStripes(tc.n)}, kindCounter, false)
+		o, err := applyOptions([]Option{WithStripes(tc.n)}, kindCounter, false, 0)
 		if err != nil || o.stripes != tc.want {
 			t.Errorf("WithStripes(%d) = %d, %v, want %d", tc.n, o.stripes, err, tc.want)
 		}
@@ -35,7 +35,7 @@ func TestStripes(t *testing.T) {
 		{kindFloatCounter, nil, 0},
 		{kindGauge, []Option{WithStripes(1)}, 0},
 	} {
-		if o, err := applyOptions(tc.opts, tc.k, false); err != nil || o.stripes != tc.want {
+		if o, err := applyOptions(tc.opts, tc.k, false, 0); err != nil || o.stripes != tc.want {
 			t.Errorf("%s with %d options: stripes %d, %v, want %d", tc.k, len(tc.opts), o.stripes, err, tc.want)
 		}
 	}

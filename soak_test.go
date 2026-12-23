@@ -62,7 +62,7 @@ func TestSoak(t *testing.T) {
 		churnCap, churnKeys = 16, 48
 		depthCap            = 24
 	)
-	r := NewRegistry()
+	r := NewRegistry(WithDefaultMaxSeries(0))
 	sweepOften(r)
 	clock := fakeClock(r)
 	keys := make([]string, idleKeys)
@@ -1711,7 +1711,7 @@ type unscrapedSoak struct {
 }
 
 func startUnscrapedSoak(t *testing.T, wg *sync.WaitGroup, newRand func() *rand.Rand, failed func() bool) *unscrapedSoak {
-	r := NewRegistry()
+	r := NewRegistry(WithDefaultMaxSeries(0))
 	sweepOften(r)
 	clock := fakeClock(r)
 	v := Must(r.Scope().CounterVec("soak_unscraped_total", "", []string{"k"}, WithIdleTimeout(time.Second)))

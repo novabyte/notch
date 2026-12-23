@@ -43,7 +43,7 @@ func TestSelfCollector(t *testing.T) {
 	// it moves on.
 	r.OnCollect(func(context.Context) { tick(r) })
 	capped := notch.Must(r.Scope().CounterVec("capped_total", "", []string{"k"}, notch.WithMaxSeries(1)))
-	idle := notch.Must(r.Scope().GaugeVec("idle", "", []string{"k"}, notch.WithIdleTimeout(time.Nanosecond)))
+	idle := notch.Must(r.Scope().GaugeVec("idle", "", []string{"k"}, notch.WithIdleTimeout(time.Nanosecond), notch.WithMaxSeries(0)))
 	plain := notch.Must(r.Scope().Tagged(notch.Labels{"t": "1"}).CounterVec("plain_total", "", []string{"k"}))
 	notch.Must(r.Scope().Tagged(notch.Labels{"t": "1"}).Counter("fixed_total", ""))
 	if _, err := r.Scope().GaugeFunc("func", "", func() float64 { return 1 }); err != nil {
@@ -64,10 +64,11 @@ func TestSelfCollector(t *testing.T) {
 
 	out := scrape(r)
 	want := `notch_overflow_lookups_total{family="capped_total"} 2
+notch_overflow_lookups_total{family="plain_total"} 0
 notch_scrapes_total 0
 notch_series{family="capped_total"} 1
 notch_series{family="idle"} 1
-notch_series{family="notch_overflow_lookups_total"} 1
+notch_series{family="notch_overflow_lookups_total"} 2
 notch_series{family="notch_series"} 6
 notch_series{family="notch_series_expired_total"} 1
 notch_series{family="plain_total"} 2
@@ -87,10 +88,11 @@ notch_series_expired_total{family="idle"} 0
 	plain.Delete("b")
 	out = scrape(r)
 	want = `notch_overflow_lookups_total{family="capped_total"} 2
+notch_overflow_lookups_total{family="plain_total"} 0
 notch_scrapes_total 2
 notch_series{family="capped_total"} 1
 notch_series{family="idle"} 0
-notch_series{family="notch_overflow_lookups_total"} 1
+notch_series{family="notch_overflow_lookups_total"} 2
 notch_series{family="notch_series"} 6
 notch_series{family="notch_series_expired_total"} 1
 notch_series{family="plain_total"} 1

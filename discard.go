@@ -53,18 +53,12 @@ func NewDiscard(opts ...RegistryOption) *Scope {
 	d := new(struct {
 		reg  Registry
 		root Scope
-		o    registryOptions
 	})
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&d.o)
-		}
-	}
 	r := &d.reg
+	r.registryOptions.init(opts)
 	r.root = &d.root
 	r.root.reg = r
 	r.seed = maphash.MakeSeed()
-	r.utf8 = d.o.utf8
 	r.discard = true
 	r.scrapeSlot = discardSlot
 	r.now = discardNow

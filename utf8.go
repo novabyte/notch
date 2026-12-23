@@ -11,13 +11,6 @@ import (
 	"unicode/utf8"
 )
 
-// A RegistryOption configures a Registry.
-type RegistryOption func(*registryOptions)
-
-type registryOptions struct {
-	utf8 bool
-}
-
 // WithUTF8Names lets metric and label names hold any UTF-8 text, such as
 // OpenTelemetry's http.server.request.duration, rather than only the
 // classic [a-zA-Z_:][a-zA-Z0-9_:]* (no colons in label names). A name must

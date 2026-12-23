@@ -3,8 +3,9 @@
 
 // Package notch records counters, gauges and histograms in process and
 // serves them in the Prometheus text format, OpenMetrics and the
-// Prometheus protobuf format. It uses only the standard library, and
-// recording a value or scraping doesn't allocate.
+// Prometheus protobuf format. It uses only the standard library.
+// Updating live counters, gauges and classic histograms doesn't allocate.
+// A stable registry can reuse a buffer across scrapes (see Registry.AppendText).
 //
 // # Quick start
 //
@@ -77,19 +78,27 @@
 // The Vec variants (CounterVec, GaugeVec, ..., the instances of the
 // generic Vec) declare variable label names up front and return a series
 // per combination of values with With, which panics on a wrong number of
-// values (TryWith returns an error instead). A lookup of an existing series
-// doesn't lock or allocate; keep the series it returns to skip even that on
-// hot paths. Invalid UTF-8 in a label value is replaced with U+FFFD, as
-// it's written.
+// values (TryWith returns an error instead). With valid UTF-8 labels, a
+// lookup of an existing series doesn't lock or allocate. Keep the returned
+// handle to skip the lookup. Invalid UTF-8 is replaced with U+FFFD.
 //
-// WithMaxSeries caps the series of a family, across the Tagged scopes it's
-// registered from: past the cap, writes go to one overflow series whose
-// variable labels are "__overflow__", so totals stay right. WithIdleTimeout
-// drops the series that weren't updated for a while; a handle to a dropped
-// series stays valid and brings it back when it's updated, even past the
-// cap. A Vec's Delete and Reset remove series for good: a handle to a
-// deleted series still counts, but nothing reads it again. Through a Tagged
-// scope, they remove only the series with that scope's constant labels.
+// Each Vec with variable labels defaults to a soft limit of 2,000 series
+// across all Tagged scopes of the family. WithDefaultMaxSeries changes
+// the registry default and WithMaxSeries overrides it for one family.
+// Zero means unlimited. Scalars, callbacks and metrics registered by
+// the collectors package do not inherit the limit.
+//
+// Past the limit, each distinct set of constant labels gets its own extra
+// series with "__overflow__" for every variable label. Counters and
+// histograms accumulate there, but Gauge.Set and IntGauge.Set overwrite
+// the shared value. Keep constant labels and metric names bounded.
+//
+// Idle expiry is off by default. WithIdleTimeout drops series that
+// weren't updated for a while. Updating a retained handle brings its
+// series back, even past the cap. A Vec's Delete and Reset remove series
+// for good: updates through an old handle never appear in later scrapes.
+// Through a Tagged scope, they remove only series with that scope's
+// constant labels.
 // collectors.RegisterSelf shows the series of each family, its overflow
 // lookups and its dropped series.
 //

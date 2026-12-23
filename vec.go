@@ -41,10 +41,11 @@ type HistogramVec = Vec[Histogram]
 // With returns the series with the given variable label values, in the
 // order the label names were declared, creating it if needed. It panics if
 // the number of values is wrong; TryWith returns an error instead. Looking
-// up an existing series doesn't allocate; keep the returned handle to skip
-// the lookup on hot paths. In a family with WithMaxSeries, label values
-// without a series get the overflow series once the family is full, and
-// the "__overflow__" values always get it.
+// up an existing series with valid UTF-8 labels doesn't allocate. Keep the
+// returned handle to skip the lookup on hot paths. Once the family is full
+// (2,000 series by default), new label combinations get the overflow series.
+// In capped families, values that are all "__overflow__" always get it.
+// See WithDefaultMaxSeries and WithMaxSeries.
 func (v *Vec[T]) With(values ...string) *T {
 	s, err := v.v.with(values)
 	if err != nil {

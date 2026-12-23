@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"testing"
 )
 
@@ -37,6 +38,52 @@ up{service="api"} 1
 	if got := scrape(r); got != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
+}
+
+func TestDefaultMaxSeries(t *testing.T) {
+	names := []string{"route"}
+	requests := Must(NewRegistry().Scope().CounterVec("requests_total", "", names))
+	for index := range 2002 {
+		requests.With(strconv.Itoa(index)).Inc()
+	}
+	if got := requests.With("1999").Value(); got != 1 {
+		t.Errorf("last ordinary series = %d, want 1", got)
+	}
+	if got := requests.With(overflowValue).Value(); got != 2 {
+		t.Errorf("overflow = %d, want 2", got)
+	}
+
+	reg := NewRegistry(WithDefaultMaxSeries(1), WithUTF8Names())
+	scope := reg.Scope().Sub("api").Tagged(Labels{"region": "west"})
+	depth := Must(scope.IntGaugeVec("queue.depth", "", names))
+	depth.With("a").Set(1)
+	depth.With("b").Set(2)
+	depth.With("c").Set(3)
+	if depth.With("a").Value() != 1 || depth.With("b").Value() != 3 {
+		t.Fatal("overflowing gauges should share the last value set")
+	}
+	latency := Must(scope.HistogramVec("latency", "", names, nil, WithMaxSeries(2)))
+	if latency.With("a") == latency.With("b") || latency.With("c") != latency.With(overflowValue) {
+		t.Fatal("family limit did not override registry limit")
+	}
+}
+
+func TestDefaultMaxSeriesOptions(t *testing.T) {
+	names := []string{"key"}
+	for _, scope := range []*Scope{NewRegistry(WithDefaultMaxSeries(1)).Scope(), NewDiscard(WithDefaultMaxSeries(1))} {
+		Must(scope.FloatCounterVec("work_total", "", names))
+		Must(scope.FloatCounterVec("work_total", "", names, WithMaxSeries(1)))
+		if _, err := scope.FloatCounterVec("work_total", "", names, WithMaxSeries(0)); !errors.Is(err, ErrConflict) {
+			t.Errorf("changing the inherited limit: %v, want ErrConflict", err)
+		}
+	}
+	scope := NewRegistry(WithDefaultMaxSeries(-1)).Scope()
+	if _, err := scope.GaugeVec("depth", "", names); !errors.Is(err, ErrInvalid) {
+		t.Errorf("negative default: %v, want ErrInvalid", err)
+	}
+	Must(scope.GaugeVec("depth", "", names, WithMaxSeries(0)))
+	Must(scope.Gauge("active", ""))
+	Must(scope.GaugeVecFunc("sample", "", names, func(*Values) {}))
 }
 
 func TestOnCollect(t *testing.T) {

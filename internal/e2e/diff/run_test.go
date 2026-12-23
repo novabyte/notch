@@ -172,7 +172,7 @@ type notchSide struct {
 }
 
 func newNotchSide(p *program) (*notchSide, error) {
-	reg := notch.NewRegistry()
+	reg := notch.NewRegistry(notch.WithDefaultMaxSeries(0))
 	n := &notchSide{reg: reg, handler: reg.Handler(), cache: map[string]any{}}
 	for fi := range p.fams {
 		f := &p.fams[fi]

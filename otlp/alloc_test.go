@@ -165,7 +165,7 @@ func benchRegistry() *notch.Registry {
 // package notch: 10,000 counter series.
 func benchRegistryLarge() *notch.Registry {
 	r := notch.NewRegistry()
-	cv := notch.Must(r.Scope().CounterVec("requests_total", "Requests.", []string{"procedure", "code"}))
+	cv := notch.Must(r.Scope().CounterVec("requests_total", "Requests.", []string{"procedure", "code"}, notch.WithMaxSeries(0)))
 	for i := range 10000 {
 		cv.With(fmt.Sprintf("/svc/Method%d", i/10), fmt.Sprint(i%10)).Add(uint64(i))
 	}

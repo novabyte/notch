@@ -53,7 +53,8 @@ func TestReadStats(t *testing.T) {
 	now := fakeClock(r)
 	capped := Must(r.Scope().CounterVec("capped_total", "", []string{"k"}, WithMaxSeries(2)))
 	idle := Must(r.Scope().Tagged(Labels{"t": "1"}).GaugeVec("idle", "", []string{"k"}, WithIdleTimeout(time.Minute)))
-	plain := Must(r.Scope().HistogramVec("plain", "", []string{"k"}, []float64{}))
+	plain := Must(r.Scope().HistogramVec("plain", "", []string{"k"}, []float64{}, WithMaxSeries(0)))
+	Must(r.Scope().GaugeVecFunc("callback", "", []string{"k"}, func(*Values) {}))
 	// Families without variable labels are left out, even with constant
 	// labels.
 	Must(r.Scope().Tagged(Labels{"t": "1"}).Counter("fixed_total", ""))
@@ -78,8 +79,9 @@ func TestReadStats(t *testing.T) {
 		return m
 	}
 	want := map[string]link.FamilyStats{
+		"callback":     {Name: "callback"},
 		"capped_total": {Name: "capped_total", Capped: true},
-		"idle":         {Name: "idle", Idle: true},
+		"idle":         {Name: "idle", Capped: true, Idle: true},
 		"plain":        {Name: "plain"},
 	}
 	if got := read(); !maps.Equal(got, want) {
@@ -103,7 +105,7 @@ func TestReadStats(t *testing.T) {
 	idle.With("b").Set(1)
 	plain.With("a").Observe(1)
 	want["capped_total"] = link.FamilyStats{Name: "capped_total", Series: 2, Capped: true, Overflows: 2}
-	want["idle"] = link.FamilyStats{Name: "idle", Series: 2, Idle: true}
+	want["idle"] = link.FamilyStats{Name: "idle", Series: 2, Capped: true, Idle: true}
 	want["plain"] = link.FamilyStats{Name: "plain", Series: 1}
 	if got := read(); !maps.Equal(got, want) {
 		t.Fatalf("after updates: got %+v, want %+v", got, want)
@@ -124,7 +126,7 @@ func TestReadStats(t *testing.T) {
 	// Deleted series lower the count and aren't expired.
 	idle.Delete("b")
 	plain.Delete("a")
-	want["idle"] = link.FamilyStats{Name: "idle", Series: 1, Idle: true, Expired: 1}
+	want["idle"] = link.FamilyStats{Name: "idle", Series: 1, Capped: true, Idle: true, Expired: 1}
 	want["plain"] = link.FamilyStats{Name: "plain"}
 	if got := read(); !maps.Equal(got, want) {
 		t.Errorf("after scrapes: got %+v, want %+v", got, want)
@@ -139,9 +141,9 @@ func TestReadStats(t *testing.T) {
 }
 
 func TestStatsCollector(t *testing.T) {
-	r := NewRegistry()
+	r := NewRegistry(WithDefaultMaxSeries(1))
 	now := fakeClock(r)
-	v := Must(r.Scope().CounterVec("c_total", "", []string{"k"}, WithMaxSeries(1), WithIdleTimeout(time.Minute)))
+	v := Must(r.Scope().CounterVec("c_total", "", []string{"k"}, WithIdleTimeout(time.Minute)))
 	v.With("a").Inc()
 	v.With("b").Inc()
 	if _, err := link.AddCollector(r.Scope(), "self", nil, statsCollector(r)); err != nil {

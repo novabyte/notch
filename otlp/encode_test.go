@@ -623,7 +623,7 @@ func TestEncodeLarge(t *testing.T) {
 	g := notch.Must(r.Scope().GaugeVec("g", "", []string{"v"}))
 	long := strings.Repeat("x", 20000)
 	g.With(long).Set(1)
-	c := notch.Must(r.Scope().CounterVec("c_total", "", []string{"a", "b"}))
+	c := notch.Must(r.Scope().CounterVec("c_total", "", []string{"a", "b"}, notch.WithMaxSeries(0)))
 	for i := range 3000 {
 		c.With(fmt.Sprint(i/10), fmt.Sprint(i%10)).Add(uint64(i))
 	}

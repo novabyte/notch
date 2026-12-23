@@ -13,9 +13,9 @@ import (
 //   - notch_series, the series of each family with variable labels, as
 //     WithMaxSeries counts them: without the overflow series, the series
 //     idle expiry removed and the deleted ones;
-//   - notch_overflow_lookups_total, for each family with a max series,
-//     the lookups (With or TryWith) of label values that got the overflow
-//     series because the family was full;
+//   - notch_overflow_lookups_total, for each family capped by default or
+//     by WithMaxSeries, the lookups (With or TryWith) of label values
+//     that got the overflow series because the family was full;
 //   - notch_series_expired_total, for each family with an idle timeout,
 //     the series idle expiry removed, including the ones that came back;
 //   - notch_scrapes_total and notch_scrape_duration_seconds_total, the
@@ -24,11 +24,11 @@ import (
 //     functions to the end of the encoding, without writing the response.
 //
 // The per-family metrics have a family label with the family's name.
-// Families without variable labels, such as funcs, collectors' metrics and
-// metrics without labels, are left out, since their number of series is
-// set by the scopes the program creates rather than by label values; the
-// self metrics' own families are included. A deleted series lowers
-// notch_series and isn't counted as expired.
+// Families without variable labels are left out, since their number of
+// series is set by the scopes the program creates rather than by label
+// values. The self metrics' own vectors and callback vectors are included
+// in notch_series but are uncapped. A deleted series lowers notch_series
+// and isn't counted as expired.
 //
 // The registry counts overflow lookups and expired series whether the
 // self metrics are registered or not, which costs nothing on updates and

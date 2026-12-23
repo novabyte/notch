@@ -214,7 +214,7 @@ func TestProtoLarge(t *testing.T) {
 	g := Must(r.Scope().GaugeVec("g", "", []string{"v"}))
 	long := strings.Repeat("x", 20000)
 	g.With(long).Set(1)
-	c := Must(r.Scope().CounterVec("c_total", "", []string{"a", "b"}))
+	c := Must(r.Scope().CounterVec("c_total", "", []string{"a", "b"}, WithMaxSeries(0)))
 	for i := range 3000 {
 		c.With(fmt.Sprint(i/10), fmt.Sprint(i%10)).Add(uint64(i))
 	}

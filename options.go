@@ -53,22 +53,24 @@ type options struct {
 	nativeReset    time.Duration
 }
 
-// WithMaxSeries caps the number of series a labeled family holds. Once the
-// family has n series, label values that would create another one are
-// recorded in an overflow series instead, whose variable labels all have
-// the value "__overflow__" (constant labels keep their values), so totals
-// stay correct while cardinality stays bounded. That value is reserved:
-// writes whose variable label values are all "__overflow__" go to the
-// overflow series too, even before the family is full, and the overflow
-// series takes no place under the cap. It needs label names. n = 0, the
-// default, means no cap.
+// WithMaxSeries overrides the registry's default limit of 2,000 series
+// for a family with variable labels (see WithDefaultMaxSeries). Zero
+// disables the cap for this family. A negative limit is an ErrInvalid.
+//
+// Once the family has n series, new label combinations share an overflow
+// series. Its variable labels are all "__overflow__" and its constant
+// labels keep their values. That combination is reserved even before the
+// family fills and doesn't count against the cap. Counter increments and
+// histogram observations accumulate. On a Gauge or IntGauge, Set replaces
+// the shared value; it doesn't sum the overflowing gauges.
 //
 // The cap is per family, not per scope: the series a family has through
 // every Tagged scope it's registered from count together, and once it's
 // full, the new label values of each scope get that scope's overflow
-// series. So one scope with many label values, such as one client, can
-// fill the cap for the others; give such scopes families of their own,
-// with Sub, when each needs a share.
+// series. One scope can fill the cap for the others. Keep the set of
+// scopes bounded: use variable labels, not Tagged or Sub, for values
+// supplied by requests. The limit bounds neither the number of scopes
+// nor the size of the label values.
 //
 // The cap is soft. A series an idle timeout removed (see WithIdleTimeout)
 // comes back when a handle the program kept to it is updated, even past
@@ -269,8 +271,11 @@ func stripeCount(stripes int, labeled bool) int {
 	return 1
 }
 
-func applyOptions(opts []Option, k kind, labeled bool) (options, error) {
+func applyOptions(opts []Option, k kind, labeled bool, defaultMaxSeries int) (options, error) {
 	var o options
+	if labeled && k != kindCounterFunc && k != kindGaugeFunc {
+		o.maxSeries = defaultMaxSeries
+	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&o)

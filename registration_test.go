@@ -27,7 +27,7 @@ func TestIdempotent(t *testing.T) {
 		t.Error("registering a counter twice returned different counters")
 	}
 	v1 := Must(r.Scope().HistogramVec("h", "", []string{"k"}, []float64{1, 2}))
-	v2 := Must(r.Scope().HistogramVec("h", "", []string{"k"}, []float64{1, 2, math.Inf(1)}))
+	v2 := Must(r.Scope().HistogramVec("h", "", []string{"k"}, []float64{1, 2, math.Inf(1)}, WithMaxSeries(2000)))
 	if v1.With("x") != v2.With("x") {
 		t.Error("registering a histogram vec twice returned different series")
 	}
@@ -49,7 +49,8 @@ func TestOptionConflictMessages(t *testing.T) {
 		err  error
 		want string
 	}{
-		{errOf(s.CounterVec("c_total", "", []string{"a"}, WithMaxSeries(5))), "max series 0, not 5"},
+		{errOf(s.CounterVec("c_total", "", []string{"a"}, WithMaxSeries(5))), "max series 2000, not 5"},
+		{errOf(s.CounterVec("c_total", "", []string{"a"}, WithMaxSeries(0))), "max series 2000, not 0"},
 		{errOf(s.CounterVec("c_total", "", []string{"a"}, WithIdleTimeout(time.Minute))), "idle timeout 0s, not 1m0s"},
 		{errOf(s.Histogram("h", "", []float64{1}, WithExemplars())), "exemplars off, not on"},
 		{errOf(s.Histogram("h", "", []float64{1}, WithNativeBuckets(0, 0))), "native buckets off, not on"},

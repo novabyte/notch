@@ -195,7 +195,7 @@ func BenchmarkSeriesMemory(b *testing.B) {
 			var perSeries float64
 			for b.Loop() {
 				before := heapAlloc()
-				r := NewRegistry()
+				r := NewRegistry(WithDefaultMaxSeries(0))
 				tc.create(r, tc.series)
 				_ = r.AppendText(nil)
 				after := heapAlloc()

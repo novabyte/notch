@@ -455,7 +455,7 @@ func BenchmarkVecWith(b *testing.B) {
 	// while another goroutine creates and deletes series of it, which takes
 	// the family's lock and changes its index (churn/s is that goroutine's
 	// rate).
-	vc := Must(r.Scope().CounterVec("churn_total", "", []string{"procedure", "code"}))
+	vc := Must(r.Scope().CounterVec("churn_total", "", []string{"procedure", "code"}, WithMaxSeries(0)))
 	for i := range n {
 		vc.With(fmt.Sprintf("/svc/Background%d", i), "200")
 	}
@@ -521,7 +521,7 @@ func BenchmarkVecCreate(b *testing.B) {
 	for b.Loop() {
 		if i == n {
 			b.StopTimer()
-			v = Must(NewRegistry().Scope().CounterVec("requests_total", "", []string{"path", "method", "code"}))
+			v = Must(NewRegistry().Scope().CounterVec("requests_total", "", []string{"path", "method", "code"}, WithMaxSeries(0)))
 			i = 0
 			b.StartTimer()
 		}
@@ -540,7 +540,7 @@ func BenchmarkVecCreate(b *testing.B) {
 // millisecond apart, as scrapes are apart.
 func BenchmarkSweepHuge(b *testing.B) {
 	r := NewRegistry()
-	v := Must(r.Scope().CounterVec("huge_total", "", []string{"procedure", "code"}, WithIdleTimeout(time.Hour)))
+	v := Must(r.Scope().CounterVec("huge_total", "", []string{"procedure", "code"}, WithMaxSeries(0), WithIdleTimeout(time.Hour)))
 	for i := range 1_000_000 {
 		v.With(fmt.Sprintf("/svc/Method%d", i/10), fmt.Sprint(200+i%10))
 	}
@@ -673,7 +673,7 @@ func BenchmarkAppendOpenMetricsLarge(b *testing.B) {
 // and with none changed (Unchanged).
 func BenchmarkAppendTextChanged(b *testing.B) {
 	r := NewRegistry()
-	cv := Must(r.Scope().CounterVec("requests_total", "Requests.", []string{"procedure", "code"}))
+	cv := Must(r.Scope().CounterVec("requests_total", "Requests.", []string{"procedure", "code"}, WithMaxSeries(0)))
 	for i := range 100_000 {
 		cv.With(fmt.Sprintf("/svc/Method%d", i/10), fmt.Sprint(i%10)).Add(uint64(i))
 	}
@@ -704,7 +704,7 @@ func BenchmarkAppendTextChanged(b *testing.B) {
 // benchLargeRegistry returns a registry with 10,000 counter series.
 func benchLargeRegistry() *Registry {
 	r := NewRegistry()
-	cv := Must(r.Scope().CounterVec("requests_total", "Requests.", []string{"procedure", "code"}))
+	cv := Must(r.Scope().CounterVec("requests_total", "Requests.", []string{"procedure", "code"}, WithMaxSeries(0)))
 	for i := range 10000 {
 		cv.With(fmt.Sprintf("/svc/Method%d", i/10), fmt.Sprint(i%10)).Add(uint64(i))
 	}
@@ -765,7 +765,7 @@ func BenchmarkHandler(b *testing.B) {
 // the next ones, which allocate only the handler's header values.
 func BenchmarkHandlerHuge(b *testing.B) {
 	r := NewRegistry()
-	cv := Must(r.Scope().CounterVec("http_server_requests_total", "Requests.", []string{"procedure", "code", "instance"}))
+	cv := Must(r.Scope().CounterVec("http_server_requests_total", "Requests.", []string{"procedure", "code", "instance"}, WithMaxSeries(0)))
 	for i := range 400_000 {
 		cv.With(fmt.Sprintf("/svc.v1.Service/Method%d", i/10), fmt.Sprint(200+i%10), "host-0123456789").Add(uint64(i))
 	}

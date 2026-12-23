@@ -415,7 +415,7 @@ func TestIdleTimeoutWithoutScrapes(t *testing.T) {
 	r := NewRegistry()
 	r.sweepFloor = 64
 	now := fakeClock(r)
-	v := Must(r.Scope().CounterVec("c_total", "", []string{"k"}, WithIdleTimeout(10*time.Second)))
+	v := Must(r.Scope().CounterVec("c_total", "", []string{"k"}, WithMaxSeries(0), WithIdleTimeout(10*time.Second)))
 	f := v.v.fam
 	held := v.With("held")
 	// 10 new series a second for 5 minutes, 3,000 in all: sweeps keep the
@@ -596,7 +596,7 @@ func TestIdleTimeoutUpdates(t *testing.T) {
 // overflow values are a series like any other, counted as live.
 func TestOverflowValuesUncapped(t *testing.T) {
 	r := NewRegistry()
-	v := Must(r.Scope().CounterVec("c_total", "", []string{"k"}))
+	v := Must(r.Scope().CounterVec("c_total", "", []string{"k"}, WithMaxSeries(0)))
 	v.With(overflowValue).Inc()
 	if n := v.v.fam.live.Load(); n != 1 || seriesOf(v.With(overflowValue)).is(flagOverflow) {
 		t.Errorf("live = %d, overflow flag %v, want 1 and no flag", n, seriesOf(v.With(overflowValue)).is(flagOverflow))
@@ -638,7 +638,7 @@ func TestListChurn(t *testing.T) {
 // deleting series without listings keeps the changes short.
 func TestListGrowth(t *testing.T) {
 	r := NewRegistry()
-	v := Must(r.Scope().CounterVec("c_total", "", []string{"k"}))
+	v := Must(r.Scope().CounterVec("c_total", "", []string{"k"}, WithMaxSeries(0)))
 	f := v.v.fam
 	tracked := func(want int, what string) {
 		t.Helper()

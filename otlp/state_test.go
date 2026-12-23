@@ -87,7 +87,7 @@ func BenchmarkStatesMemory(b *testing.B) {
 		codes[i] = fmt.Sprint(200 + i%10)
 	}
 	r := notch.NewRegistry()
-	v := notch.Must(r.Scope().CounterVec("requests_total", "Requests.", []string{"procedure", "code"}))
+	v := notch.Must(r.Scope().CounterVec("requests_total", "Requests.", []string{"procedure", "code"}, notch.WithMaxSeries(0)))
 	for i := range n {
 		v.With(procedures[i], codes[i]).Inc()
 	}

@@ -144,7 +144,7 @@ func (s *Scope) desc(name, help string, k kind, labelNames []string, bounds []fl
 	if err := checkLabelNames(names, k, s.reg.utf8); err != nil {
 		return nil, fmt.Errorf("%w (%q)", err, full)
 	}
-	o, err := applyOptions(opts, k, len(labelNames) > 0)
+	o, err := applyOptions(opts, k, len(labelNames) > 0, s.reg.defaultMaxSeries)
 	if err != nil {
 		return nil, fmt.Errorf("%w (%q)", err, full)
 	}
@@ -306,7 +306,7 @@ func (s *Scope) register(ms []link.Metric, c *collector) ([]any, error) {
 		}
 		// Collectors replace the values of their series with load and
 		// set, which need them unstriped.
-		d, err := sc.desc(m.Name, m.Help, k, m.LabelNames, m.Bounds, []Option{WithStripes(1), WithUnit(m.Unit)})
+		d, err := sc.desc(m.Name, m.Help, k, m.LabelNames, m.Bounds, []Option{WithStripes(1), WithUnit(m.Unit), WithMaxSeries(0)})
 		if err != nil {
 			return nil, err
 		}

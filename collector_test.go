@@ -546,7 +546,7 @@ h_count{c="1",k="x"} 2
 	if got := samplesOnly(scrape(r)); got != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
-	if Must(s.GaugeVec("g", "", []string{"k"})).With("x") != handles[2].(*GaugeVec).With("x") {
+	if Must(s.GaugeVec("g", "", []string{"k"}, WithMaxSeries(0))).With("x") != handles[2].(*GaugeVec).With("x") {
 		t.Error("the collector's family isn't the scope's")
 	}
 }
