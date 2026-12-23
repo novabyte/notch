@@ -5,6 +5,7 @@ package httpmetrics
 
 import (
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -27,10 +28,7 @@ var since = func() time.Duration {
 	return time.Since(epoch)
 }
 
-// defaultMaxSeries caps the series of a latency histogram, in case a
-// WithRoute function returns raw paths: about 50 routes, each with 2
-// methods and 20 status codes.
-const defaultMaxSeries = 2000
+var histogramUnit = notch.WithUnit("seconds")
 
 // A ServerOption configures the metrics of a Server.
 type ServerOption interface {
@@ -65,7 +63,7 @@ type config struct {
 	buckets   []float64
 	trace     func(*http.Request) notch.TraceContext
 	route     func(*http.Request) string
-	histogram []any
+	histogram []notch.Option
 }
 
 // WithBuckets sets the bucket upper bounds, in seconds, of the latency
@@ -78,18 +76,15 @@ func WithBuckets(bounds []float64) Option {
 
 // WithHistogramOptions passes opts to the latency histogram, such as
 // notch.WithNativeBuckets for native buckets next to the classic ones,
-// notch.WithMaxSeries to change its cap of 2,000 series (0 removes it),
-// notch.WithStripes or notch.WithIdleTimeout. They come after the
-// package's own (its unit, its cap and WithExemplars' option), so they
-// can change them, and each call adds to the options of the calls before
-// it. As in package notch, they're part of the histogram's identity, but
-// for notch.WithStripes: a Server or Client registered again in the same
-// scope needs the same ones.
+// notch.WithMaxSeries to override the registry's default series cap (0
+// removes it), notch.WithStripes or notch.WithIdleTimeout. They come
+// after the package's own options (its unit and WithExemplars' option),
+// so they can change them, and each call adds to the options of the calls
+// before it. As in package notch, they're part of the histogram's identity,
+// but for notch.WithStripes: a Server or Client registered again in the
+// same scope needs the same ones.
 func WithHistogramOptions(opts ...notch.Option) Option {
-	list := make([]any, len(opts))
-	for i, o := range opts {
-		list[i] = o
-	}
+	list := slices.Clone(opts)
 	return option(func(c *config) { c.histogram = append(c.histogram, list...) })
 }
 
@@ -107,8 +102,8 @@ func WithHistogramOptions(opts ...notch.Option) Option {
 // request its handler got, after the handler returned, and a Client with
 // the request it sent, once the response headers arrived, so wrap the
 // handler or round tripper inside the tracing middleware. trace must be
-// safe for concurrent use, and recording stays free of allocations if it
-// doesn't allocate. The latency histogram keeps an exemplar per bucket,
+// safe for concurrent use. Once a series exists, recording its exemplar
+// adds no allocations beyond trace itself. The histogram keeps one per bucket,
 // and the option is part of its identity like WithBuckets: a Server or
 // Client registered again in the same scope needs it too, but may pass
 // another function.
@@ -125,10 +120,9 @@ func WithExemplars(trace func(*http.Request) notch.TraceContext) Option {
 // that of a mux the router is mounted under.
 //
 // Each route is a series, so route must return values from a bounded set,
-// such as the router's route templates ("/users/{id}"), never raw paths
-// (the histogram's cap of series limits the damage if it does). It must
-// be safe for concurrent use, and recording stays free of allocations if
-// it doesn't allocate.
+// such as the router's route templates ("/users/{id}"), never raw paths.
+// It must be safe for concurrent use. Returning an existing route template
+// avoids building a new string for each request.
 //
 // Routers keep the route they matched in the context of the request they
 // pass to their handlers and middleware, which a handler wrapping the
@@ -164,12 +158,16 @@ func register(scope *notch.Scope, side string, labelNames []string, c config) (*
 		durationHelp = "Duration of HTTP client requests, until the response headers arrived."
 		activeHelp = "Number of HTTP client requests waiting for their response headers."
 	}
-	hopts := []any{notch.WithUnit("seconds"), notch.WithMaxSeries(defaultMaxSeries)}
+	hopts := make([]any, 0, 2+len(c.histogram))
+	hopts = append(hopts, histogramUnit)
 	if c.trace != nil {
 		hopts = append(hopts, notch.WithExemplars())
 	}
+	for _, opt := range c.histogram {
+		hopts = append(hopts, opt)
+	}
 	ms, err := link.Register(scope, []link.Spec{
-		{Kind: link.Histogram, Name: "http_" + side + "_request_duration_seconds", Help: durationHelp, LabelNames: labelNames, Bounds: c.buckets, Options: append(hopts, c.histogram...)},
+		{Kind: link.Histogram, Name: "http_" + side + "_request_duration_seconds", Help: durationHelp, LabelNames: labelNames, Bounds: c.buckets, Options: hopts},
 		{Kind: link.IntGauge, Name: "http_" + side + "_active_requests", Help: activeHelp},
 	})
 	if err != nil {

@@ -765,13 +765,12 @@ func TestRegistration(t *testing.T) {
 		t.Errorf("the histogram's name after a failed registration: %v", err)
 	}
 
-	// The default cap is part of the histogram's identity, and
-	// notch.WithMaxSeries, which comes after it, changes it.
-	capped := notch.NewRegistry().Scope()
-	notch.Must(NewServer(capped))
-	notch.Must(NewServer(capped, WithHistogramOptions(notch.WithMaxSeries(defaultMaxSeries))))
-	if _, err := NewServer(capped, WithHistogramOptions(notch.WithMaxSeries(0))); !errors.Is(err, notch.ErrConflict) {
-		t.Errorf("a server without a cap: %v, want ErrConflict", err)
+	// The effective series cap is part of the histogram's identity.
+	unlimited := notch.NewRegistry(notch.WithDefaultMaxSeries(0)).Scope()
+	notch.Must(NewServer(unlimited))
+	notch.Must(NewServer(unlimited, WithHistogramOptions(notch.WithMaxSeries(0))))
+	if _, err := NewServer(unlimited, WithHistogramOptions(notch.WithMaxSeries(1))); !errors.Is(err, notch.ErrConflict) {
+		t.Errorf("a server with a cap: %v, want ErrConflict", err)
 	}
 
 	// WithRoute isn't part of the metrics' identity.
@@ -815,12 +814,31 @@ func TestLatency(t *testing.T) {
 	})
 }
 
+func TestHistogramMaxSeries(t *testing.T) {
+	reg := notch.NewRegistry(notch.WithDefaultMaxSeries(1))
+	s := notch.Must(NewServer(reg.Scope()))
+	c := notch.Must(NewClient(reg.Scope(), WithHistogramOptions(notch.WithMaxSeries(0))))
+	for _, method := range []string{"GET", "POST", "PUT"} {
+		s.duration.With(method, "200", "").Observe(1)
+		c.duration.With(method, "200", "").Observe(1)
+	}
+	equalLines(t, samples(t, reg, "_count"), []string{
+		`http_client_request_duration_seconds_count{error_type="",http_request_method="GET",http_response_status_code="200"} 1`,
+		`http_client_request_duration_seconds_count{error_type="",http_request_method="POST",http_response_status_code="200"} 1`,
+		`http_client_request_duration_seconds_count{error_type="",http_request_method="PUT",http_response_status_code="200"} 1`,
+		`http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="200",http_route=""} 1`,
+		`http_server_request_duration_seconds_count{http_request_method="__overflow__",http_response_status_code="__overflow__",http_route="__overflow__"} 2`,
+	})
+}
+
 // TestHistogramOptions checks that WithHistogramOptions reaches the
 // latency histograms, after the package's own options, and that its
 // options are part of their identity.
 func TestHistogramOptions(t *testing.T) {
 	reg := notch.NewRegistry()
-	native := WithHistogramOptions(notch.WithNativeBuckets(0, 0), nil)
+	opts := []notch.Option{notch.WithNativeBuckets(0, 0), nil}
+	native := WithHistogramOptions(opts...)
+	opts[0] = nil // Reusing the caller's slice must not change the option.
 	s := notch.Must(NewServer(reg.Scope(), native))
 	s.duration.With("GET", "200", "").Observe(1)
 	c := notch.Must(NewClient(reg.Scope(), WithHistogramOptions(), native, WithHistogramOptions(notch.WithStripes(1))))

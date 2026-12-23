@@ -34,8 +34,7 @@
 // from 5ms to 10s, and their unit is seconds (see notch.WithUnit), which
 // the otlp package sends as s, the conventions' unit.
 //
-// Every label has a bounded set of values, so requests can't create series
-// without limit. Methods other than CONNECT, DELETE, GET, HEAD, OPTIONS,
+// Methods other than CONNECT, DELETE, GET, HEAD, OPTIONS,
 // PATCH, POST, PUT and TRACE are "_OTHER", and status codes are their three
 // digits. A server's route is the path of the http.ServeMux pattern that
 // matched the request (see Server.Wrap, and Route for middleware that
@@ -43,10 +42,13 @@
 // template a WithRoute function returns. A client's error type is empty for
 // a successful request, the status code for a response with an error
 // status, and "timeout", "canceled" or "_OTHER" for a request that failed
-// without a response (see Client.Wrap). In case a WithRoute function
-// returns raw paths, the histograms hold at most 2,000 series, past which
-// new label values are recorded in the overflow series (see
-// notch.WithMaxSeries); WithHistogramOptions changes the cap.
+// without a response (see Client.Wrap).
+//
+// Each latency histogram inherits the registry's default series cap
+// (2,000 unless changed with notch.WithDefaultMaxSeries). Once it's full,
+// new label combinations go to an overflow series. To override the cap
+// for a histogram, use WithHistogramOptions(notch.WithMaxSeries(n)).
+// Either option takes 0 for no cap.
 //
 // NewServer takes ServerOptions and NewClient ClientOptions. WithBuckets,
 // WithExemplars and WithHistogramOptions are both, and WithRoute is only a
