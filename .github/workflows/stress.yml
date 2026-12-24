@@ -1,0 +1,57 @@
+name: 'Extended tests'
+
+on:
+    schedule:
+    -   cron: '17 3 * * *'
+    workflow_dispatch:
+
+permissions:
+    contents: 'read'
+
+concurrency:
+    group: '${{ github.workflow }}-${{ github.ref }}'
+    cancel-in-progress: false
+
+jobs:
+    soak:
+        runs-on: 'ubuntu-latest'
+        timeout-minutes: 75
+        steps:
+        -   uses: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+        -   uses: 'actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5'
+            with:
+                go-version-file: 'go.mod'
+                cache: false
+        -   name: 'Race-enabled soak'
+            run: go test -race -count=1 -run '^TestSoak$' -timeout 65m -v . -args -soak=1h
+
+    fuzz:
+        runs-on: 'ubuntu-latest'
+        timeout-minutes: 30
+        strategy:
+            fail-fast: false
+            matrix:
+                package: ['.', './collectors', './notchtest', './otlp', './x/overload', './internal/e2e/diff']
+        steps:
+        -   uses: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+        -   uses: 'actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5'
+            with:
+                go-version-file: 'go.mod'
+                cache: false
+        -   name: 'Fuzz each target'
+            working-directory: '${{ matrix.package }}'
+            shell: bash
+            run: |
+                targets=$(go test -list '^Fuzz' . | grep '^Fuzz')
+                for target in $targets; do
+                    echo "Fuzzing $target"
+                    go test -run '^$' -fuzz "^${target}$" -fuzztime 1m -fuzzminimizetime 5s -timeout 3m .
+                done
+        -   name: 'Save failing inputs for replay'
+            if: failure()
+            uses: 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
+            with:
+                name: 'fuzz-${{ strategy.job-index }}'
+                path: '${{ matrix.package }}/testdata/fuzz/'
+                if-no-files-found: 'ignore'
+                retention-days: 7
