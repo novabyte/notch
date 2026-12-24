@@ -13,10 +13,9 @@ import (
 var initTime = time.Now()
 
 // processStartTime returns when the process started, read once, and
-// whether it's the time process_start_time_seconds reports: on Linux,
-// macOS and Windows, the time the system reports (see readProcessStart),
-// and elsewhere, or if it can't be read, when the package was
-// initialized.
+// whether it's the time process_start_time_seconds reports: on Linux and
+// Windows, the time the system reports (see readProcessStart), and
+// elsewhere, or if it can't be read, when the package was initialized.
 var processStartTime = sync.OnceValues(func() (time.Time, bool) {
 	if t, ok := readProcessStart(); ok {
 		return t, true
@@ -25,8 +24,8 @@ var processStartTime = sync.OnceValues(func() (time.Time, bool) {
 })
 
 // processStart returns when the process started (see processStartTime),
-// the start of the counters and histograms of the Go runtime, process and
-// cgroup collectors.
+// the start of the counters and histograms of the Go runtime and process
+// collectors.
 func processStart() time.Time {
 	t, _ := processStartTime()
 	return t

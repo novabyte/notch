@@ -62,8 +62,11 @@ func (processReader) read(s *processSample, want processFields) (has processFiel
 			has |= processOpenFds
 		}
 	}
-	s.maxFds = maxHandles
-	return has | processMaxFds
+	if want&processMaxFds != 0 {
+		s.maxFds = maxHandles
+		has |= processMaxFds
+	}
+	return has
 }
 
 // readProcessStart returns when the process was created, from

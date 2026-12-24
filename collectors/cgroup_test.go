@@ -162,15 +162,16 @@ func TestCgroupDirs(t *testing.T) {
 }
 
 func TestUnescapeMountField(t *testing.T) {
-	for in, want := range map[string]string{
-		`/plain`:               "/plain",
-		`/a\040b`:              "/a b",
-		`/tab\011nl\012bs\134`: "/tab\tnl\nbs\\",
-		`/short\04`:            `/short\04`,
-		`/not\089`:             `/not\089`,
+	t.Parallel()
+	for _, tc := range []struct{ in, want string }{
+		{`/plain`, "/plain"},
+		{`/a\040b`, "/a b"},
+		{`/tab\011nl\012bs\134`, "/tab\tnl\nbs\\"},
+		{`/short\04`, `/short\04`},
+		{`/not\089`, `/not\089`},
 	} {
-		if got := unescapeMountField([]byte(in)); got != want {
-			t.Errorf("unescapeMountField(%q) = %q, want %q", in, got, want)
+		if got := unescapeMountField([]byte(tc.in)); got != tc.want {
+			t.Errorf("unescapeMountField(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }
@@ -235,22 +236,25 @@ func TestCgroupCollector(t *testing.T) {
 	}
 	out := scrape(r)
 	vals := scrapeSamples(t, r)
-	for name, want := range map[string]float64{
-		"cgroup_cpu_usage_seconds_total":               2.5,
-		"cgroup_cpu_periods_total":                     120,
-		"cgroup_cpu_throttled_periods_total":           7,
-		"cgroup_cpu_throttled_seconds_total":           0.35,
-		"cgroup_cpu_limit_cores":                       1.5,
-		"cgroup_memory_limit_bytes":                    math.Inf(1),
-		"cgroup_memory_usage_bytes":                    104857600,
-		"cgroup_memory_working_set_bytes":              73400320,
-		"cgroup_memory_oom_kills_total":                1,
-		"cgroup_pressure_cpu_waiting_seconds_total":    1.5,
-		"cgroup_pressure_memory_waiting_seconds_total": 0.25,
-		"cgroup_pressure_memory_stalled_seconds_total": 0.125,
+	for _, tc := range []struct {
+		name string
+		want float64
+	}{
+		{"cgroup_cpu_usage_seconds_total", 2.5},
+		{"cgroup_cpu_periods_total", 120},
+		{"cgroup_cpu_throttled_periods_total", 7},
+		{"cgroup_cpu_throttled_seconds_total", 0.35},
+		{"cgroup_cpu_limit_cores", 1.5},
+		{"cgroup_memory_limit_bytes", math.Inf(1)},
+		{"cgroup_memory_usage_bytes", 104857600},
+		{"cgroup_memory_working_set_bytes", 73400320},
+		{"cgroup_memory_oom_kills_total", 1},
+		{"cgroup_pressure_cpu_waiting_seconds_total", 1.5},
+		{"cgroup_pressure_memory_waiting_seconds_total", 0.25},
+		{"cgroup_pressure_memory_stalled_seconds_total", 0.125},
 	} {
-		if got := vals.value(t, name); got != want {
-			t.Errorf("%s = %v, want %v", name, got, want)
+		if got := vals.value(t, tc.name); got != tc.want {
+			t.Errorf("%s = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 	for _, want := range []string{
@@ -287,20 +291,23 @@ func TestCgroupCollector(t *testing.T) {
 		t.Fatal(err)
 	}
 	vals = scrapeSamples(t, r)
-	for name, want := range map[string]float64{
-		"cgroup_cpu_usage_seconds_total":               3,
-		"cgroup_cpu_periods_total":                     130,
-		"cgroup_cpu_throttled_periods_total":           8,
-		"cgroup_cpu_throttled_seconds_total":           0.4,
-		"cgroup_cpu_limit_cores":                       math.Inf(1),
-		"cgroup_memory_limit_bytes":                    536870912,
-		"cgroup_memory_usage_bytes":                    104857600,
-		"cgroup_memory_working_set_bytes":              0, // inactive_file above usage
-		"cgroup_memory_oom_kills_total":                3,
-		"cgroup_pressure_memory_waiting_seconds_total": 0.25,
+	for _, tc := range []struct {
+		name string
+		want float64
+	}{
+		{"cgroup_cpu_usage_seconds_total", 3},
+		{"cgroup_cpu_periods_total", 130},
+		{"cgroup_cpu_throttled_periods_total", 8},
+		{"cgroup_cpu_throttled_seconds_total", 0.4},
+		{"cgroup_cpu_limit_cores", math.Inf(1)},
+		{"cgroup_memory_limit_bytes", 536870912},
+		{"cgroup_memory_usage_bytes", 104857600},
+		{"cgroup_memory_working_set_bytes", 0}, // inactive_file above usage
+		{"cgroup_memory_oom_kills_total", 3},
+		{"cgroup_pressure_memory_waiting_seconds_total", 0.25},
 	} {
-		if got := vals.value(t, name); got != want {
-			t.Errorf("after an update, %s = %v, want %v", name, got, want)
+		if got := vals.value(t, tc.name); got != tc.want {
+			t.Errorf("after an update, %s = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 	collectorWriteFiles(t, dir, map[string]string{"memory.current": "garbage\n"})

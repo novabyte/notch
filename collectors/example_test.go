@@ -113,7 +113,7 @@ func ExampleRegisterDB() {
 	defer db.Close()
 	db.SetMaxOpenConns(10)
 	// Open a connection, which stays in the pool, idle.
-	if err := db.Ping(); err != nil {
+	if err = db.Ping(); err != nil {
 		fmt.Println(err)
 	}
 

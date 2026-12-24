@@ -1,8 +1,6 @@
 // Copyright 2026 Chris Molozian, and Notch Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build linux || (darwin && !ios)
-
 package collectors
 
 import (
@@ -26,7 +24,7 @@ func TestReadFile(t *testing.T) {
 	if err != nil || string(buf) != long {
 		t.Fatalf("readFile = %d bytes, %v, want %d", len(buf), err, len(long))
 	}
-	if err := os.WriteFile(path, []byte("short\n"), 0o644); err != nil {
+	if err = os.WriteFile(path, []byte("short\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	again, err := readFile(path, buf)

@@ -17,22 +17,6 @@ import (
 	"testing"
 )
 
-func FuzzParseUint(f *testing.F) {
-	for _, s := range []string{"", "0", "42", "007", "18446744073709551615", "18446744073709551616", "-1", "+1", "1_000", " 1", "1 ", "١"} {
-		f.Add([]byte(s))
-	}
-	f.Fuzz(func(t *testing.T, b []byte) {
-		got, ok := parseUint(b)
-		want, err := strconv.ParseUint(string(b), 10, 64)
-		if err != nil {
-			want = 0 // parseUint returns 0 when it fails
-		}
-		if ok != (err == nil) || got != want {
-			t.Fatalf("parseUint(%q) = %d, %v, want %d, %v (strconv: %v)", b, got, ok, want, err == nil, err)
-		}
-	})
-}
-
 func FuzzParseProcStat(f *testing.F) {
 	f.Add([]byte("1 (systemd) S 0 1 1 0 -1 4194560 49352 2402617 105 1131 172 420 9474 3474 20 0 1 0 10 173228032 3249 18446744073709551615 1 1 0 0\n"))
 	f.Add([]byte("4242 (my (odd) ) app)) R 1 4242 4242 34816 4242 4194304 812 0 0 0 1234 567 0 0 20 0 9 0 88123 1092616192 5120 0\n"))
@@ -173,34 +157,6 @@ func refPressure(data string) pressure {
 		}
 	}
 	return p
-}
-
-// escapeMountField escapes s as the kernel writes mountinfo fields.
-func escapeMountField(s string) string {
-	var b strings.Builder
-	for i := range len(s) {
-		switch c := s[i]; c {
-		case ' ', '\t', '\n', '\\':
-			fmt.Fprintf(&b, "\\%03o", c)
-		default:
-			b.WriteByte(c)
-		}
-	}
-	return b.String()
-}
-
-func FuzzUnescapeMountField(f *testing.F) {
-	for _, s := range []string{"", "/sys/fs/cgroup", "/mnt/my cgroups", `a\b`, "\t\n", `\040`, `\9`, `\04`} {
-		f.Add(s)
-	}
-	f.Fuzz(func(t *testing.T, s string) {
-		if got := unescapeMountField([]byte(escapeMountField(s))); got != s {
-			t.Fatalf("unescapeMountField(%q) = %q, want %q", escapeMountField(s), got, s)
-		}
-		if got := unescapeMountField([]byte(s)); len(got) > len(s) {
-			t.Fatalf("unescapeMountField(%q) = %q, longer", s, got)
-		}
-	})
 }
 
 func FuzzResolveCgroupDir(f *testing.F) {

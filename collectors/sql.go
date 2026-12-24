@@ -95,7 +95,7 @@ func (c *dbCollector) set(st sql.DBStats) {
 	c.inUse.Set(float64(st.InUse))
 	c.idle.Set(float64(st.Idle))
 	link.SetCounter(c.waitCount, uint64(max(st.WaitCount, 0)))
-	link.SetFloatCounter(c.waitDuration, st.WaitDuration.Seconds())
+	link.SetFloatCounter(c.waitDuration, max(st.WaitDuration, 0).Seconds())
 	link.SetCounter(c.maxIdleClosed, uint64(max(st.MaxIdleClosed, 0)))
 	link.SetCounter(c.maxIdleTimeClosed, uint64(max(st.MaxIdleTimeClosed, 0)))
 	link.SetCounter(c.maxLifetimeClosed, uint64(max(st.MaxLifetimeClosed, 0)))

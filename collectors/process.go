@@ -21,13 +21,6 @@ import (
 //     process_virtual_memory_max_bytes, process_resident_memory_bytes and
 //     process_start_time_seconds. CPU time and the start time are in clock
 //     ticks, assumed to be 100 per second like the Prometheus clients do.
-//   - On macOS: process_cpu_seconds_total from getrusage, process_max_fds
-//     and process_virtual_memory_max_bytes from getrlimit, and
-//     process_open_fds, process_virtual_memory_bytes,
-//     process_resident_memory_bytes and process_start_time_seconds from
-//     proc_info, the system call behind libproc's proc_pidinfo: the
-//     descriptors it lists, the sizes ps reports, and the start time in
-//     microseconds.
 //   - On Windows: process_cpu_seconds_total (user and kernel time) and
 //     process_start_time_seconds (the creation time, truncated to
 //     microseconds) from GetProcessTimes, process_open_fds from
@@ -42,14 +35,15 @@ import (
 // /proc/self/net/netstat on Linux, which counts the traffic of every
 // process in the network namespace, not the process's own.
 //
-// Elsewhere (the BSDs, iOS and the other systems Go supports) it returns
-// an error wrapping errors.ErrUnsupported. An unlimited process_max_fds or
-// process_virtual_memory_max_bytes is 1.8446744073709552e+19, the largest
-// uint64 as a float64, as the Prometheus Go client writes it on Linux.
+// Elsewhere (macOS, the BSDs, iOS and the other systems Go supports) it
+// returns an error wrapping errors.ErrUnsupported. An unlimited
+// process_max_fds or process_virtual_memory_max_bytes is
+// 1.8446744073709552e+19, the largest uint64 as a float64, as the
+// Prometheus Go client writes it on Linux.
 //
-// process_open_fds counts the descriptors without opening one on macOS,
-// and on Linux 6.2 and later, where /proc/self/fd reports their number as
-// its size. Earlier Linux kernels list /proc/self/fd, without counting the
+// process_open_fds counts the descriptors without opening one on Linux
+// 6.2 and later, where /proc/self/fd reports their number as its size.
+// Earlier Linux kernels list /proc/self/fd, without counting the
 // descriptor that reads it, and when the process or the system has no
 // descriptor left to read it with, process_open_fds is process_max_fds,
 // since the limit is reached. Any other value that can't be read during a

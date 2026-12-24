@@ -29,7 +29,7 @@
 // Register functions, given valid arguments, return nil without reading or
 // registering anything.
 //
-// Process metrics are collected on Linux, macOS and Windows, and cgroup
+// Process metrics are collected on Linux and Windows, and cgroup
 // metrics on Linux. Elsewhere RegisterProcess and RegisterCgroup return an
 // error wrapping errors.ErrUnsupported, as RegisterCgroup also does on
 // Linux without a cgroup v2 hierarchy; a program that runs on several
@@ -38,7 +38,7 @@
 // The counters and histograms of the Go runtime and process collectors
 // count from before they're registered, so their start time, which their
 // _created samples and the otlp package send, is when the process started:
-// on Linux, macOS and Windows, the time process_start_time_seconds reports
+// on Linux and Windows, the time process_start_time_seconds reports
 // (their _created samples have exactly its value), and elsewhere, where it
 // isn't reported, when this package was initialized, shortly after. The
 // cgroup counters have no start time, so no _created samples, created

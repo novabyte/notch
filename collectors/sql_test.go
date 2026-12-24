@@ -39,6 +39,7 @@ func registerDB(s *notch.Scope, db *sql.DB) error {
 }
 
 func newTestDB(t *testing.T) *sql.DB {
+	t.Helper()
 	db := sql.OpenDB(testDriver{})
 	t.Cleanup(func() { db.Close() })
 	return db

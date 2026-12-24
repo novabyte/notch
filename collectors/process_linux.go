@@ -70,6 +70,31 @@ func (r *processReader) read(s *processSample, want processFields) (has processF
 	return has
 }
 
+// readRlimits reads the soft limits of the descriptors and of the address
+// space into s, those of want it can read.
+func readRlimits(s *processSample, want processFields) (has processFields) {
+	var lim syscall.Rlimit
+	if want&processMaxFds != 0 && syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim) == nil {
+		s.maxFds = rlimitValue(lim.Cur)
+		has |= processMaxFds
+	}
+	if want&processVirtMax != 0 && syscall.Getrlimit(syscall.RLIMIT_AS, &lim) == nil {
+		s.virtMax = rlimitValue(lim.Cur)
+		has |= processVirtMax
+	}
+	return has
+}
+
+// openDir opens dir read-only, retrying on EINTR.
+func openDir(dir string) (int, error) {
+	for {
+		fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+		if err != syscall.EINTR {
+			return fd, err
+		}
+	}
+}
+
 func (r *processReader) readStat() (procStat, bool) {
 	var err error
 	if r.stat, err = readFile("/proc/self/stat", r.stat); err != nil {
@@ -93,7 +118,7 @@ func (r *processReader) openFds() (int, error) {
 // countFdDir returns the number of descriptors the directory dir lists,
 // such as /proc/self/fd, without the one that reads it.
 func (r *processReader) countFdDir(dir string) (int, error) {
-	fd, err := openFile(dir)
+	fd, err := openDir(dir)
 	if err != nil {
 		return 0, err
 	}
@@ -151,5 +176,5 @@ func readProcessStart() (time.Time, bool) {
 	if !ok {
 		return time.Time{}, false
 	}
-	return time.Unix(0, int64(btime)*1e9+int64(st.starttime)*(1e9/clockTicks)), true
+	return time.Unix(int64(btime), int64(st.starttime)*(1e9/clockTicks)), true
 }

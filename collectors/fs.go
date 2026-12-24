@@ -1,8 +1,6 @@
 // Copyright 2026 Chris Molozian, and Notch Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build !linux && (!darwin || ios)
-
 package collectors
 
 import (
@@ -13,8 +11,8 @@ import (
 )
 
 // readFile reads the file at path into buf, reusing its capacity, and
-// returns the contents. The cgroup collector, which doesn't run on these
-// systems, reads its files with it in tests.
+// returns the contents. It opens the file for each read, so procfs and
+// cgroupfs generate their contents again.
 func readFile(path string, buf []byte) ([]byte, error) {
 	buf = buf[:0]
 	f, err := os.Open(path)
