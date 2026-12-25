@@ -30,39 +30,17 @@ var since = func() time.Duration {
 
 var histogramUnit = notch.WithUnit("seconds")
 
-// A ServerOption configures the metrics of a Server.
-type ServerOption interface {
-	server(*config)
-}
-
-// A ClientOption configures the metrics of a Client.
-type ClientOption interface {
-	client(*config)
-}
-
-// An Option configures the metrics of a Server or of a Client: it's both a
-// ServerOption and a ClientOption. WithBuckets, WithExemplars and
+// An Option configures a Server or Client. WithBuckets, WithExemplars and
 // WithHistogramOptions are part of the metrics' identity, as options are
 // in package notch: a Server or Client registered again in the same scope
 // needs the same ones.
-type Option interface {
-	ServerOption
-	ClientOption
-}
-
-type option func(*config)
-
-func (o option) server(c *config) { o(c) }
-func (o option) client(c *config) { o(c) }
-
-type serverOption func(*config)
-
-func (o serverOption) server(c *config) { o(c) }
+type Option func(*config)
 
 type config struct {
 	buckets   []float64
 	trace     func(*http.Request) notch.TraceContext
 	route     func(*http.Request) string
+	routeSet  bool
 	histogram []notch.Option
 }
 
@@ -71,7 +49,7 @@ type config struct {
 // semantic conventions recommend, are 0.005, 0.01, 0.025, 0.05, 0.075, 0.1,
 // 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5 and 10.
 func WithBuckets(bounds []float64) Option {
-	return option(func(c *config) { c.buckets = bounds })
+	return func(c *config) { c.buckets = bounds }
 }
 
 // WithHistogramOptions passes opts to the latency histogram, such as
@@ -85,7 +63,7 @@ func WithBuckets(bounds []float64) Option {
 // same scope needs the same ones.
 func WithHistogramOptions(opts ...notch.Option) Option {
 	list := slices.Clone(opts)
-	return option(func(c *config) { c.histogram = append(c.histogram, list...) })
+	return func(c *config) { c.histogram = append(c.histogram, list...) }
 }
 
 // WithExemplars records an exemplar with each request's latency (see
@@ -108,7 +86,7 @@ func WithHistogramOptions(opts ...notch.Option) Option {
 // Client registered again in the same scope needs it too, but may pass
 // another function.
 func WithExemplars(trace func(*http.Request) notch.TraceContext) Option {
-	return option(func(c *config) { c.trace = trace })
+	return func(c *config) { c.trace = trace }
 }
 
 // WithRoute makes a Server take the route of each request from route, for
@@ -136,10 +114,13 @@ func WithExemplars(trace func(*http.Request) notch.TraceContext) Option {
 //	router.Use(server.Wrap)
 //
 // The option isn't part of the metrics' identity: a Server registered again
-// in the same scope may pass another function, or none. It's a
-// ServerOption only, since client requests have no route.
-func WithRoute(route func(*http.Request) string) ServerOption {
-	return serverOption(func(c *config) { c.route = route })
+// in the same scope may pass another function, or none. Passing WithRoute
+// to NewClient returns an error wrapping notch.ErrInvalid.
+func WithRoute(route func(*http.Request) string) Option {
+	return func(c *config) {
+		c.route = route
+		c.routeSet = true
+	}
 }
 
 func newConfig() config {

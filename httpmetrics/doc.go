@@ -37,8 +37,7 @@
 // Methods other than CONNECT, DELETE, GET, HEAD, OPTIONS,
 // PATCH, POST, PUT and TRACE are "_OTHER", and status codes are their three
 // digits. A server's route is the path of the http.ServeMux pattern that
-// matched the request (see Server.Wrap, and Route for middleware that
-// copies the request or strips a prefix), or for other routers the route
+// matched the request (see Server.Wrap), or for other routers the route
 // template a WithRoute function returns. A client's error type is empty for
 // a successful request, the status code for a response with an error
 // status, and "timeout", "canceled" or "_OTHER" for a request that failed
@@ -50,9 +49,9 @@
 // for a histogram, use WithHistogramOptions(notch.WithMaxSeries(n)).
 // Either option takes 0 for no cap.
 //
-// NewServer takes ServerOptions and NewClient ClientOptions. WithBuckets,
-// WithExemplars and WithHistogramOptions are both, and WithRoute is only a
-// ServerOption, so passing it to NewClient doesn't compile.
+// NewServer and NewClient take Options. WithBuckets, WithExemplars and
+// WithHistogramOptions apply to both; passing WithRoute to NewClient
+// returns an error wrapping notch.ErrInvalid.
 //
 // Registration is idempotent, as in package notch: NewServer and
 // NewClient with the same scope and options return metrics that share
@@ -63,7 +62,6 @@
 // metric registered before.
 //
 // Recording a client request doesn't allocate, and recording a server
-// request allocates only the writer its handler gets (but see Route for
-// routes joined behind http.StripPrefix), as long as the WithRoute and
-// WithExemplars functions don't allocate.
+// request allocates only the writer its handler gets, as long as the
+// WithRoute and WithExemplars functions don't allocate.
 package httpmetrics

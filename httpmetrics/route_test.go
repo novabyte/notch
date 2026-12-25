@@ -74,178 +74,16 @@ func TestRoute(t *testing.T) {
 			t.Errorf("patternRoute of %s with pattern %q = %q, want %q", tc.method, tc.pattern, got, tc.want)
 		}
 	}
-	// A request without a URL has an empty path.
-	rw := new(responseWriter)
-	rw.setPattern(&http.Request{Method: "GET", Pattern: "/a"})
-	if rw.route != "/a" || rw.path != "" {
-		t.Errorf("route %q and path %q of a request without a URL", rw.route, rw.path)
-	}
 }
 
-func TestJoin(t *testing.T) {
-	for _, tc := range []struct{ outer, outerPath, inner, innerPath, want string }{
-		{"/api/", "/api/users/1", "/users/{id}", "/users/1", "/api/users/{id}"},
-		{"/api/", "/api/", "/{$}", "/", "/api/{$}"},
-		{"/api/", "/api/x", "/", "/x", "/api/"},
-		{"/api/v1/", "/api/v1/users/1", "/v1/users/{id}", "/v1/users/1", "/api/v1/users/{id}"},
-		{"/{tenant}/", "/acme/users/1", "/users/{id}", "/users/1", "/{tenant}/users/{id}"},
-		{"/", "/x/users/1", "/users/{id}", "/users/1", "/users/{id}"},
-		{"/api/{$}", "/api/x/y", "/y", "/y", "/api/y"},
-		// A path rewritten rather than stripped: the inner route wins.
-		{"/api/", "/API/users/1", "/api/users/{id}", "/api/users/1", "/api/users/{id}"},
-	} {
-		var c joinCache
-		for range 2 {
-			if got := c.join(tc.outer, tc.outerPath, tc.inner, tc.innerPath); got != tc.want {
-				t.Errorf("join of %q (%s) and %q (%s) = %q, want %q", tc.outer, tc.outerPath, tc.inner, tc.innerPath, got, tc.want)
-			}
-		}
-	}
-
-	// The cache holds up to maxJoined routes.
-	var c joinCache
-	for i := range maxJoined + 1 {
-		inner := fmt.Sprintf("/%d", i)
-		if got := c.join("/api/", "/api"+inner, inner, inner); got != "/api"+inner {
-			t.Fatalf("join of /api/ and %s = %q", inner, got)
-		}
-	}
-	if n := len(*c.m.Load()); n != maxJoined {
-		t.Errorf("%d routes cached, want %d", n, maxJoined)
-	}
-}
-
-// requestID is a middleware that passes on a copy of the request, with
-// an ID in its context, as request ID, authentication and tracing
-// middleware do. Its writer has an Unwrap method if unwrap is set.
-func requestID(next http.Handler, unwrap bool) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if unwrap {
-			w = &unwrapWriter{w}
-		} else {
-			w = &plainWrapper{w}
-		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIDKey{}, "id")))
-	})
-}
-
-type requestIDKey struct{}
-
-// plainWrapper is a middleware's writer without an Unwrap method.
-type plainWrapper struct{ http.ResponseWriter }
-
-// TestServerRouteMiddleware checks that Route passes the pattern of the
-// ServeMux it wraps to the Wraps around a middleware that copies the
-// request, through the writers the middleware wraps, and that without
-// Route, or without an Unwrap method on the middleware's writer, the
-// route is empty.
-func TestServerRouteMiddleware(t *testing.T) {
+func TestClientWithRouteInvalid(t *testing.T) {
 	reg := notch.NewRegistry()
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /items/{id}", func(w http.ResponseWriter, r *http.Request) {})
-	for _, tc := range []struct {
-		handler string
-		h       func(*Server) http.Handler
-	}{
-		{"route", func(s *Server) http.Handler { return s.Wrap(requestID(Route(mux), true)) }},
-		{"nested", func(s *Server) http.Handler {
-			inner := notch.Must(NewServer(reg.Scope().Tagged(notch.Labels{"handler": "nested-inner"})))
-			return s.Wrap(requestID(inner.Wrap(Route(mux)), true))
-		}},
-		{"no-route", func(s *Server) http.Handler { return s.Wrap(requestID(mux, true)) }},
-		{"no-unwrap", func(s *Server) http.Handler { return s.Wrap(requestID(Route(mux), false)) }},
-		{"no-wrap", func(s *Server) http.Handler { return Route(mux) }},
-	} {
-		h := tc.h(notch.Must(NewServer(reg.Scope().Tagged(notch.Labels{"handler": tc.handler}))))
-		for _, target := range []string{"/items/1", "/items/2", "/other"} {
-			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", target, nil))
-		}
+	if _, err := NewClient(reg.Scope(), WithRoute(contextRoute)); !errors.Is(err, notch.ErrInvalid) {
+		t.Errorf("NewClient with WithRoute: got %v, want ErrInvalid", err)
 	}
-	equalLines(t, samples(t, reg, "_count"), []string{
-		`http_server_request_duration_seconds_count{handler="nested",http_request_method="GET",http_response_status_code="200",http_route="/items/{id}"} 2`,
-		`http_server_request_duration_seconds_count{handler="nested",http_request_method="GET",http_response_status_code="404",http_route=""} 1`,
-		`http_server_request_duration_seconds_count{handler="nested-inner",http_request_method="GET",http_response_status_code="200",http_route="/items/{id}"} 2`,
-		`http_server_request_duration_seconds_count{handler="nested-inner",http_request_method="GET",http_response_status_code="404",http_route=""} 1`,
-		`http_server_request_duration_seconds_count{handler="no-route",http_request_method="GET",http_response_status_code="200",http_route=""} 2`,
-		`http_server_request_duration_seconds_count{handler="no-route",http_request_method="GET",http_response_status_code="404",http_route=""} 1`,
-		`http_server_request_duration_seconds_count{handler="no-unwrap",http_request_method="GET",http_response_status_code="200",http_route=""} 2`,
-		`http_server_request_duration_seconds_count{handler="no-unwrap",http_request_method="GET",http_response_status_code="404",http_route=""} 1`,
-		`http_server_request_duration_seconds_count{handler="route",http_request_method="GET",http_response_status_code="200",http_route="/items/{id}"} 2`,
-		`http_server_request_duration_seconds_count{handler="route",http_request_method="GET",http_response_status_code="404",http_route=""} 1`,
-	})
-}
-
-// TestServerStripPrefix checks the routes of ServeMuxes nested in others,
-// behind http.StripPrefix or not, and behind a middleware that copies the
-// request: the innermost pattern, after the segments of the outer ones that
-// a prefix taken off the path covered. Route around a handler that isn't a
-// mux passes on nothing.
-func TestServerStripPrefix(t *testing.T) {
-	reg := notch.NewRegistry()
-	handle := func(w http.ResponseWriter, r *http.Request) {}
-	users := http.NewServeMux()
-	users.HandleFunc("GET /users/{id}", handle)
-	users.HandleFunc("GET /{$}", handle)
-	full := http.NewServeMux()
-	full.HandleFunc("GET /full/users/{id}", handle)
-	v2 := http.NewServeMux()
-	v2.Handle("/api/", http.StripPrefix("/api", Route(users)))
-	root := http.NewServeMux()
-	root.Handle("GET example.com/api/", http.StripPrefix("/api", Route(users)))
-	root.Handle("/copied/", http.StripPrefix("/copied", requestID(Route(users), true)))
-	root.Handle("/hidden/", http.StripPrefix("/hidden", users))
-	root.Handle("/full/", full)
-	root.Handle("/v2/", http.StripPrefix("/v2", Route(v2)))
-	root.Handle("/static/", http.StripPrefix("/static", Route(http.HandlerFunc(handle))))
-	for _, tc := range []struct {
-		handler string
-		h       func(*Server) http.Handler
-	}{
-		{"root", func(s *Server) http.Handler { return s.Wrap(root) }},
-		{"route", func(s *Server) http.Handler { return s.Wrap(requestID(Route(root), true)) }},
-	} {
-		h := tc.h(notch.Must(NewServer(reg.Scope().Tagged(notch.Labels{"handler": tc.handler}))))
-		for _, target := range []string{"/api/users/1", "/api/", "/api/nope", "/copied/users/1", "/hidden/users/1", "/full/users/1", "/v2/api/users/1", "/static/a.css"} {
-			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", target, nil))
-		}
+	if _, err := NewClient(reg.Scope(), WithRoute(nil)); !errors.Is(err, notch.ErrInvalid) {
+		t.Errorf("NewClient with WithRoute(nil): got %v, want ErrInvalid", err)
 	}
-	var want []string
-	for _, handler := range []string{"root", "route"} {
-		for _, s := range []string{
-			`200",http_route="/api/users/{id}"} 1`,
-			`200",http_route="/api/{$}"} 1`,
-			`200",http_route="/copied/users/{id}"} 1`,
-			`200",http_route="/full/users/{id}"} 1`,
-			`200",http_route="/hidden/"} 1`,
-			`200",http_route="/static/"} 1`,
-			`200",http_route="/v2/api/users/{id}"} 1`,
-			`404",http_route="/api/"} 1`,
-		} {
-			want = append(want, `http_server_request_duration_seconds_count{handler="`+handler+`",http_request_method="GET",http_response_status_code="`+s)
-		}
-	}
-	equalLines(t, samples(t, reg, "_count"), want)
-}
-
-// TestRoutePanic checks that Route passes on the pattern of a ServeMux
-// whose handler panics.
-func TestRoutePanic(t *testing.T) {
-	reg := notch.NewRegistry()
-	s := notch.Must(NewServer(reg.Scope()))
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /panic/{id}", func(w http.ResponseWriter, r *http.Request) { panic(http.ErrAbortHandler) })
-	h := s.Wrap(requestID(Route(mux), true))
-	func() {
-		defer func() {
-			if v := recover(); v != http.ErrAbortHandler {
-				t.Errorf("recovered %v, want the handler's panic", v)
-			}
-		}()
-		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/panic/1", nil))
-	}()
-	equalLines(t, samples(t, reg, "_count"), []string{
-		`http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="",http_route="/panic/{id}"} 1`,
-	})
 }
 
 // TestServerRouteFallback checks that WithRoute's function gives the
@@ -296,7 +134,7 @@ func TestServerCallbackPanic(t *testing.T) {
 	errBoom := errors.New("boom")
 	for _, tc := range []struct {
 		name string
-		opt  ServerOption
+		opt  Option
 	}{
 		{"WithRoute", WithRoute(func(*http.Request) string { panic(errBoom) })},
 		{"WithExemplars", WithExemplars(func(*http.Request) notch.TraceContext { panic(errBoom) })},

@@ -49,62 +49,6 @@ func ExampleServer() {
 	// http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="404",http_route=""} 1
 }
 
-type requestIDKey struct{}
-
-// A middleware that passes on a copy of the request, here to add a request
-// ID to its context, hides the ServeMux's pattern from Wrap, unless Route
-// wraps the mux inside it.
-func ExampleRoute() {
-	reg := notch.NewRegistry()
-	server := notch.Must(httpmetrics.NewServer(reg.Scope()))
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /users/{id}", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "user "+r.PathValue("id"))
-	})
-	requestID := func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIDKey{}, "id")))
-		})
-	}
-	h := server.Wrap(requestID(httpmetrics.Route(mux)))
-
-	for _, target := range []string{"/users/1", "/users/2", "/groups/1"} {
-		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", target, nil))
-	}
-
-	printCounts(reg)
-	// Output:
-	// http_server_active_requests 0
-	// http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="200",http_route="/users/{id}"} 2
-	// http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="404",http_route=""} 1
-}
-
-// A ServeMux behind http.StripPrefix sees the path without the prefix. In
-// Route, its pattern follows the outer one in the route.
-func ExampleRoute_stripPrefix() {
-	reg := notch.NewRegistry()
-	server := notch.Must(httpmetrics.NewServer(reg.Scope()))
-
-	api := http.NewServeMux()
-	api.HandleFunc("GET /users/{id}", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "user "+r.PathValue("id"))
-	})
-	root := http.NewServeMux()
-	root.Handle("/api/", http.StripPrefix("/api", httpmetrics.Route(api)))
-	h := server.Wrap(root)
-
-	for _, target := range []string{"/api/users/1", "/api/users/2", "/api/groups/1"} {
-		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", target, nil))
-	}
-
-	printCounts(reg)
-	// Output:
-	// http_server_active_requests 0
-	// http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="200",http_route="/api/users/{id}"} 2
-	// http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="404",http_route="/api/"} 1
-}
-
 type routeKey struct{}
 
 func ExampleWithRoute() {

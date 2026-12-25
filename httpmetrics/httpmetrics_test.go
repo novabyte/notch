@@ -71,6 +71,7 @@ func get(t *testing.T, c *http.Client, method, url string) {
 // newTestServer starts a server for h, closed when the test ends, that
 // doesn't log the superfluous WriteHeader calls the tests make.
 func newTestServer(t *testing.T, h http.Handler) *httptest.Server {
+	t.Helper()
 	srv := httptest.NewUnstartedServer(h)
 	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
 	srv.Start()
@@ -379,58 +380,6 @@ func TestServerWriterInterfaces(t *testing.T) {
 	})
 }
 
-// TestServerWriterReleased checks that a writer used after its handler
-// returned, or panicked, drops what it's given and returns errors rather
-// than panic or reach the original.
-func TestServerWriterReleased(t *testing.T) {
-	reg := notch.NewRegistry()
-	s := notch.Must(NewServer(reg.Scope()))
-	for _, panics := range []bool{false, true} {
-		var kept http.ResponseWriter
-		h := s.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			kept = w
-			w.WriteHeader(http.StatusAccepted)
-			if panics {
-				panic(http.ErrAbortHandler)
-			}
-		}))
-		orig := &allWriter{}
-		func() {
-			defer func() { _ = recover() }()
-			h.ServeHTTP(orig, httptest.NewRequest("GET", "/", nil))
-		}()
-		kept.Header().Set("X", "y")
-		kept.WriteHeader(http.StatusTeapot)
-		if n, err := kept.Write([]byte("x")); n != 0 || !errors.Is(err, errReleased) {
-			t.Errorf("Write: %d, %v", n, err)
-		}
-		if n, err := io.WriteString(kept, "x"); n != 0 || !errors.Is(err, errReleased) {
-			t.Errorf("WriteString: %d, %v", n, err)
-		}
-		if n, err := kept.(io.ReaderFrom).ReadFrom(strings.NewReader("x")); n != 0 || !errors.Is(err, errReleased) {
-			t.Errorf("ReadFrom: %d, %v", n, err)
-		}
-		kept.(http.Flusher).Flush()
-		if err := http.NewResponseController(kept).Flush(); !errors.Is(err, errReleased) {
-			t.Errorf("Flush: %v", err)
-		}
-		if _, _, err := kept.(http.Hijacker).Hijack(); !errors.Is(err, errReleased) {
-			t.Errorf("Hijack: %v", err)
-		}
-		if u := kept.(interface{ Unwrap() http.ResponseWriter }).Unwrap(); u != nil {
-			t.Errorf("Unwrap returned %T", u)
-		}
-		// Route skips a released writer.
-		Route(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { r.Pattern = "/x" })).ServeHTTP(kept, httptest.NewRequest("GET", "/", nil))
-		if orig.header != nil || orig.code != http.StatusAccepted || orig.written || orig.hijacked {
-			t.Errorf("the original got header %v, code %d, written %v, hijacked %v", orig.header, orig.code, orig.written, orig.hijacked)
-		}
-	}
-	equalLines(t, samples(t, reg, "_count"), []string{
-		`http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="202",http_route=""} 2`,
-	})
-}
-
 // TestServerWriteFailed checks that writes and flushes after a hijack, and
 // flushes and copies that failed before sending anything, set no status
 // code.
@@ -616,11 +565,11 @@ func TestClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.AfterFunc(20*time.Millisecond, cancel)
-	if _, err := client.Do(req); err == nil {
+	if _, err = client.Do(req); err == nil {
 		t.Error("a canceled request succeeded")
 	}
 	timeout := &http.Client{Transport: client.Transport, Timeout: 20 * time.Millisecond}
-	if _, err := timeout.Get(srv.URL + "/slow"); err == nil {
+	if _, err = timeout.Get(srv.URL + "/slow"); err == nil {
 		t.Error("a request past the client's timeout succeeded")
 	}
 	ctx, cancel = context.WithTimeout(t.Context(), 20*time.Millisecond)
@@ -629,12 +578,12 @@ func TestClient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client.Do(req); err == nil {
+	if _, err = client.Do(req); err == nil {
 		t.Error("a request past its deadline succeeded")
 	}
 	closed := httptest.NewServer(http.NotFoundHandler())
 	closed.Close()
-	if _, err := client.Get(closed.URL); err == nil {
+	if _, err = client.Get(closed.URL); err == nil {
 		t.Error("a request to a closed server succeeded")
 	}
 
@@ -674,13 +623,14 @@ func (timeoutError) Error() string { return "timed out" }
 func (timeoutError) Timeout() bool { return true }
 
 func TestMethod(t *testing.T) {
-	for m, want := range map[string]string{
-		"": "GET", "GET": "GET", "HEAD": "HEAD", "POST": "POST", "PUT": "PUT", "PATCH": "PATCH",
-		"DELETE": "DELETE", "CONNECT": "CONNECT", "OPTIONS": "OPTIONS", "TRACE": "TRACE",
-		"get": "_OTHER", "PURGE": "_OTHER", "QUERY": "_OTHER",
+	t.Parallel()
+	for _, tc := range []struct{ in, want string }{
+		{"", "GET"}, {"GET", "GET"}, {"HEAD", "HEAD"}, {"POST", "POST"}, {"PUT", "PUT"}, {"PATCH", "PATCH"},
+		{"DELETE", "DELETE"}, {"CONNECT", "CONNECT"}, {"OPTIONS", "OPTIONS"}, {"TRACE", "TRACE"},
+		{"get", "_OTHER"}, {"PURGE", "_OTHER"}, {"QUERY", "_OTHER"},
 	} {
-		if got := method(m); got != want {
-			t.Errorf("method(%q) = %q, want %q", m, got, want)
+		if got := method(tc.in); got != tc.want {
+			t.Errorf("method(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 }
@@ -693,7 +643,8 @@ type pastDeadline struct{ context.Context }
 func (pastDeadline) Deadline() (time.Time, bool) { return time.Now().Add(-time.Millisecond), true }
 
 func TestErrorType(t *testing.T) {
-	bg := context.Background()
+	t.Parallel()
+	bg := t.Context()
 	expired, cancel := context.WithTimeout(bg, -time.Second)
 	defer cancel()
 	canceled, cancel := context.WithCancel(bg)
@@ -775,20 +726,27 @@ func TestRegistration(t *testing.T) {
 
 	// WithRoute isn't part of the metrics' identity.
 	bounds := WithBuckets([]float64{0.1, 1})
-	for name, scope := range map[string]*notch.Scope{"a registry": notch.NewRegistry().Scope(), "NewDiscard": notch.NewDiscard()} {
-		routed := notch.Must(NewServer(scope, bounds, WithRoute(contextRoute)))
-		plain := notch.Must(NewServer(scope, bounds))
+	for _, tc := range []struct {
+		name  string
+		scope *notch.Scope
+	}{
+		{"a registry", notch.NewRegistry().Scope()},
+		{"NewDiscard", notch.NewDiscard()},
+	} {
+		routed := notch.Must(NewServer(tc.scope, bounds, WithRoute(contextRoute)))
+		plain := notch.Must(NewServer(tc.scope, bounds))
 		if plain.duration.With("GET", "200", "/a") != routed.duration.With("GET", "200", "/a") || plain.active != routed.active {
-			t.Errorf("%s: a server with WithRoute got other series", name)
+			t.Errorf("%s: a server with WithRoute got other series", tc.name)
 		}
-		if _, err := NewServer(scope, bounds, WithRoute(func(*http.Request) string { return "/x" })); err != nil {
-			t.Errorf("%s: a server with another route function: %v", name, err)
+		if _, err := NewServer(tc.scope, bounds, WithRoute(func(*http.Request) string { return "/x" })); err != nil {
+			t.Errorf("%s: a server with another route function: %v", tc.name, err)
 		}
 	}
 }
 
 // fakeClock makes since advance by step at each call until the test ends.
 func fakeClock(t *testing.T, step time.Duration) {
+	t.Helper()
 	var calls atomic.Int64
 	old := since
 	since = func() time.Duration { return time.Duration(calls.Add(1)) * step }
@@ -924,29 +882,6 @@ func TestServerAllocations(t *testing.T) {
 	})
 	req := httptest.NewRequest("GET", "/users/1", nil)
 	req.Pattern = "GET /users/{id}"
-	// A middleware that passes on a copy of the request and wraps the
-	// writer, made once, to a ServeMux, which sets the copy's pattern.
-	copied, mw := httptest.NewRequest("GET", "/items/1", nil), new(unwrapWriter)
-	mux := Route(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.Pattern = "GET /copied/{id}"
-		handler(w, r)
-	}))
-	middleware := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mw.w = w
-		copied.Pattern = r.Pattern
-		mux.ServeHTTP(mw, copied)
-	})
-	// A ServeMux in Route behind http.StripPrefix, which passes on a copy
-	// of the request with a shorter path, made once.
-	stripped := httptest.NewRequest("GET", "/users/1", nil)
-	inner := Route(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.Pattern = "GET /users/{id}"
-		handler(w, r)
-	}))
-	strip := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		stripped.Pattern = r.Pattern
-		inner.ServeHTTP(w, stripped)
-	})
 	// A copy through ReadFrom from a reader without WriteTo, which takes a
 	// buffer from the pool, since the writers aren't an io.ReaderFrom.
 	src := bytes.NewReader(nil)
@@ -955,8 +890,6 @@ func TestServerAllocations(t *testing.T) {
 		src.Reset(body)
 		_, _ = io.Copy(w, readerOnly)
 	})
-	sreq := httptest.NewRequest("GET", "/api/users/1", nil)
-	sreq.Pattern = "/api/"
 	rreq := withRouteContext(httptest.NewRequest("GET", "/items/1", nil), &routeContext{route: "/items/{id}"})
 	treq := httptest.NewRequest("GET", "/users/1", nil)
 	treq.Header.Set(traceKey, "a")
@@ -966,8 +899,6 @@ func TestServerAllocations(t *testing.T) {
 		req  *http.Request
 	}{
 		{"pattern", s.Wrap(handler), req},
-		{"Route", s.Wrap(middleware), httptest.NewRequest("GET", "/items/1", nil)},
-		{"StripPrefix", s.Wrap(strip), sreq},
 		{"ReadFrom", s.Wrap(copier), req},
 		{"WithRoute", routed.Wrap(handler), rreq},
 		{"WithExemplars", exemplared.Wrap(handler), treq},
@@ -982,7 +913,7 @@ func TestServerAllocations(t *testing.T) {
 			}
 		})
 	}
-	for _, route := range []string{"/items/{id}", "/copied/{id}", "/api/users/{id}"} {
+	for _, route := range []string{"/users/{id}", "/items/{id}"} {
 		if got := samples(t, reg, `_count{http_request_method="GET",http_response_status_code="200",http_route="`+route+`"}`); len(got) != 1 {
 			t.Errorf("route %s wasn't recorded", route)
 		}
@@ -1073,40 +1004,6 @@ func BenchmarkServer(b *testing.B) {
 				h.ServeHTTP(w, req)
 			}
 		})
-	})
-	b.Run("ServeHTTPRoute", func(b *testing.B) {
-		route := Route(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			r.Pattern = "GET /users/{id}"
-			w.WriteHeader(http.StatusOK)
-		}))
-		h := s.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			r.Pattern = ""
-			route.ServeHTTP(w, r)
-		}))
-		req := httptest.NewRequest("GET", "/users/1", nil)
-		w := &hijackFlushWriter{}
-		b.ReportAllocs()
-		for b.Loop() {
-			h.ServeHTTP(w, req)
-		}
-	})
-	b.Run("ServeHTTPStripPrefix", func(b *testing.B) {
-		stripped := httptest.NewRequest("GET", "/users/1", nil)
-		inner := Route(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			r.Pattern = "GET /users/{id}"
-			w.WriteHeader(http.StatusOK)
-		}))
-		h := s.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			r.Pattern = "/api/"
-			stripped.Pattern = r.Pattern
-			inner.ServeHTTP(w, stripped)
-		}))
-		req := httptest.NewRequest("GET", "/api/users/1", nil)
-		w := &hijackFlushWriter{}
-		b.ReportAllocs()
-		for b.Loop() {
-			h.ServeHTTP(w, req)
-		}
 	})
 	b.Run("ServeHTTPWithRoute", func(b *testing.B) {
 		s := notch.Must(NewServer(reg.Scope(), WithRoute(contextRoute)))

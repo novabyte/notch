@@ -6,6 +6,7 @@ package httpmetrics
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"slices"
@@ -28,12 +29,15 @@ type Client struct {
 // that records them. Calling it again with a scope of the same registry,
 // prefix and constant labels returns a Client that records into the same
 // series. Errors wrap notch.ErrInvalid or notch.ErrConflict.
-func NewClient(scope *notch.Scope, opts ...ClientOption) (*Client, error) {
+func NewClient(scope *notch.Scope, opts ...Option) (*Client, error) {
 	cfg := newConfig()
 	for _, opt := range opts {
 		if opt != nil {
-			opt.client(&cfg)
+			opt(&cfg)
 		}
+	}
+	if cfg.routeSet {
+		return nil, fmt.Errorf("%w: WithRoute only applies to Server", notch.ErrInvalid)
 	}
 	duration, active, err := register(scope, "client", []string{"http_request_method", "http_response_status_code", "error_type"}, cfg)
 	if err != nil {
