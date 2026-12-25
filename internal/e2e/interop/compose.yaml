@@ -12,7 +12,7 @@ name: 'notch-e2e-interop'
 
 services:
     victoriametrics:
-        image: '${VICTORIAMETRICS_IMAGE:-victoriametrics/victoria-metrics:v1.158.0}'
+        image: '${VICTORIAMETRICS_IMAGE:-victoriametrics/victoria-metrics:v1.159.0}'
         extra_hosts:
         - 'host.docker.internal:host-gateway'
         command:
