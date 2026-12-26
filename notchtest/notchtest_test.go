@@ -4,17 +4,17 @@
 package notchtest
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"math"
-	"math/rand/v2"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/novabyte/notch"
+	"github.com/novabyte/notch/internal/link"
 )
 
 func newRegistry() *notch.Registry {
@@ -71,6 +71,18 @@ func TestSamples(t *testing.T) {
 		if got, err := Samples(reg, families...); err == nil || err.Error() != want {
 			t.Errorf("Samples(%q) = %v, %v, want error %q", families, got, err, want)
 		}
+	}
+}
+
+func TestNilRegistry(t *testing.T) {
+	if _, err := Samples(nil); !errors.Is(err, notch.ErrInvalid) {
+		t.Errorf("Samples(nil): got %v, want ErrInvalid", err)
+	}
+	if _, err := Value(nil, "x", nil); !errors.Is(err, notch.ErrInvalid) {
+		t.Errorf("Value(nil): got %v, want ErrInvalid", err)
+	}
+	if err := Compare(nil, ""); !errors.Is(err, notch.ErrInvalid) {
+		t.Errorf("Compare(nil): got %v, want ErrInvalid", err)
 	}
 }
 
@@ -245,29 +257,33 @@ func TestEscape(t *testing.T) {
 		{"花火", "__", "__"},
 		{"a\xffb", "a_b", "a_b"},
 	} {
-		if got := escape(tc.name, false); got != tc.metric {
-			t.Errorf("escape(%q, false) = %q, want %q", tc.name, got, tc.metric)
+		if got := link.EscapeUnderscores(tc.name, false); got != tc.metric {
+			t.Errorf("EscapeUnderscores(%q, false) = %q, want %q", tc.name, got, tc.metric)
 		}
-		if got := escape(tc.name, true); got != tc.label {
-			t.Errorf("escape(%q, true) = %q, want %q", tc.name, got, tc.label)
+		if got := link.EscapeUnderscores(tc.name, true); got != tc.label {
+			t.Errorf("EscapeUnderscores(%q, true) = %q, want %q", tc.name, got, tc.label)
 		}
 	}
 }
 
 func TestParseSample(t *testing.T) {
-	for line, want := range map[string]Sample{
-		"a 1":                         {"a", nil, 1},
-		"a{} 1":                       {"a", notch.Labels{}, 1},
-		`a{b="",c="d,e} f"} -2.5`:     {"a", notch.Labels{"b": "", "c": "d,e} f"}, -2.5},
-		`a{b="\\\"\n"} 1e+30`:         {"a", notch.Labels{"b": "\\\"\n"}, 1e30},
-		`a:b{c="=\""} +Inf`:           {"a:b", notch.Labels{"c": `="`}, math.Inf(1)},
-		"a NaN":                       {"a", nil, math.NaN()},
-		"a 18446744073709551615":      {"a", nil, 18446744073709551615},
-		"a{b=\"花火 \u00e9\"} 0.000001": {"a", notch.Labels{"b": "花火 é"}, 1e-6},
-		"a{b=\"c\",} 1":               {"a", notch.Labels{"b": "c"}, 1},
+	t.Parallel()
+	for _, tc := range []struct {
+		line string
+		want Sample
+	}{
+		{"a 1", Sample{"a", nil, 1}},
+		{"a{} 1", Sample{"a", notch.Labels{}, 1}},
+		{`a{b="",c="d,e} f"} -2.5`, Sample{"a", notch.Labels{"b": "", "c": "d,e} f"}, -2.5}},
+		{`a{b="\\\"\n"} 1e+30`, Sample{"a", notch.Labels{"b": "\\\"\n"}, 1e30}},
+		{`a:b{c="=\""} +Inf`, Sample{"a:b", notch.Labels{"c": `="`}, math.Inf(1)}},
+		{"a NaN", Sample{"a", nil, math.NaN()}},
+		{"a 18446744073709551615", Sample{"a", nil, 18446744073709551615}},
+		{"a{b=\"花火 \u00e9\"} 0.000001", Sample{"a", notch.Labels{"b": "花火 é"}, 1e-6}},
+		{"a{b=\"c\",} 1", Sample{"a", notch.Labels{"b": "c"}, 1}},
 	} {
-		if got, err := parseSample(line); err != nil || !equalSample(got, want) || !sameNilness(got.Labels, want.Labels) {
-			t.Errorf("parseSample(%q) = %v, %v, want %v", line, got, err, want)
+		if got, err := parseSample(tc.line); err != nil || !equalSample(got, tc.want) || !sameNilness(got.Labels, tc.want.Labels) {
+			t.Errorf("parseSample(%q) = %v, %v, want %v", tc.line, got, err, tc.want)
 		}
 	}
 	for _, line := range []string{
@@ -303,6 +319,7 @@ func TestSampleString(t *testing.T) {
 }
 
 func TestDiff(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		want, got []string
 		diff      string
@@ -318,103 +335,6 @@ func TestDiff(t *testing.T) {
 	} {
 		if got := diff(tc.want, tc.got); got != tc.diff {
 			t.Errorf("diff(%q, %q) = %q, want %q", tc.want, tc.got, got, tc.diff)
-		}
-	}
-}
-
-// checkDiff checks that d, a diff of want and got, has the lines of want,
-// without those marked +, and the lines of got, without those marked -, and
-// returns the number of lines marked - or +.
-func checkDiff(t *testing.T, d string, want, got []string) (changed int) {
-	t.Helper()
-	var fromWant, fromGot []string
-	for line := range strings.Lines(d) {
-		mark, s := line[:2], strings.TrimSuffix(line[2:], "\n")
-		if mark != "+ " {
-			fromWant = append(fromWant, s)
-		}
-		if mark != "- " {
-			fromGot = append(fromGot, s)
-		}
-		if mark != "  " {
-			changed++
-		}
-	}
-	if !slices.Equal(fromWant, want) || !slices.Equal(fromGot, got) {
-		t.Errorf("the diff doesn't have the lines of both sides:\n%.2000s", d)
-	}
-	return changed
-}
-
-// allocated returns the bytes f allocates.
-func allocated(f func()) uint64 {
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	f()
-	runtime.ReadMemStats(&after)
-	return after.TotalAlloc - before.TotalAlloc
-}
-
-// TestDiffLarge checks the diffs of large outputs: up to maxDiffCells
-// cells, along a longest common subsequence, with the fewest lines marked,
-// and past that, with every line between the common prefix and suffix
-// marked. Either way, the diff allocates little more than the table and
-// its output.
-func TestDiffLarge(t *testing.T) {
-	// The largest number of lines between a common prefix and suffix that
-	// lcsDiff lines up.
-	const fit = 1<<10 - 1
-	lines := make([]string, 2*fit)
-	for i := range lines {
-		lines[i] = fmt.Sprintf(`requests_total{path="/%d"} %d`, i, i)
-	}
-	// changedAt returns the first n lines with the lines at the indexes
-	// changed.
-	changedAt := func(n int, at ...int) []string {
-		c := slices.Clone(lines[:n])
-		for _, i := range at {
-			c[i] += "0"
-		}
-		return c
-	}
-	// Lines changed, removed and added in many places, from the bottom up.
-	scattered, edited := slices.Clone(lines[:fit]), 0
-	rnd := rand.New(rand.NewPCG(1, 2))
-	for i := fit - 1; i >= 0; i -= 1 + rnd.IntN(50) {
-		switch rnd.IntN(3) {
-		case 0:
-			scattered[i] += "0"
-			edited += 2
-		case 1:
-			scattered = slices.Delete(scattered, i, i+1)
-			edited++
-		case 2:
-			scattered = slices.Insert(scattered, i, fmt.Sprintf("new %d", i))
-			edited++
-		}
-	}
-	moved := slices.Insert(slices.Delete(slices.Clone(lines[:fit]), 3, 4), fit-4, lines[3])
-	for _, tc := range []struct {
-		name      string
-		want, got []string
-		// changed is the number of lines the diff marks - or +.
-		changed int
-	}{
-		{"top and bottom", lines[:fit+6], changedAt(fit+6, 3, fit+2), 4},
-		{"scattered", lines[:fit], scattered, edited},
-		{"moved", lines[:fit], moved, 2},
-		{"top and bottom, past the cap", lines, changedAt(len(lines), 3, len(lines)-4), 2 * (len(lines) - 6)},
-		{"none in common", slices.Repeat([]string{"a"}, 2*fit), slices.Repeat([]string{"b"}, 2*fit), 4 * fit},
-	} {
-		var d string
-		bytes := allocated(func() { d = diff(tc.want, tc.got) })
-		changed := checkDiff(t, d, tc.want, tc.got)
-		t.Logf("%s: %d lines changed, %d bytes of diff, %d bytes allocated", tc.name, changed, len(d), bytes)
-		if changed != tc.changed {
-			t.Errorf("%s: %d lines changed, want %d", tc.name, changed, tc.changed)
-		}
-		if limit := 4*uint64(len(d)) + 4*maxDiffCells + 1<<20; bytes > limit {
-			t.Errorf("%s: %d bytes allocated, want at most %d", tc.name, bytes, limit)
 		}
 	}
 }

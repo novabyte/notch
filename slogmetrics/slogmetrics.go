@@ -50,6 +50,9 @@ func (h *handler) Handle(ctx context.Context, r slog.Record) error {
 }
 
 func (h *handler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	if len(attrs) == 0 {
+		return h
+	}
 	return &handler{counts: h.counts, next: h.next.WithAttrs(attrs)}
 }
 

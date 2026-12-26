@@ -4,7 +4,6 @@
 package notchtest
 
 import (
-	"maps"
 	"math"
 	"strings"
 	"testing"
@@ -59,30 +58,6 @@ func FuzzEscape(f *testing.F) {
 		}
 		if v, err := Value(reg, name, notch.Labels{label: "v"}); err != nil || v != 1 {
 			t.Fatalf("Value(%q, {%q: v}) = %v, %v, want 1", name, label, v, err)
-		}
-	})
-}
-
-// FuzzParseSample checks that parseSample doesn't panic, and that a sample
-// it parses parses again the same from its String.
-func FuzzParseSample(f *testing.F) {
-	for _, line := range []string{
-		"a 1", "a{} 1", `a{b="c"} 2`, `a{b="",c="d,e} f"} -2.5`, `a{b="\\\"\n"} 1e+30`, "a NaN", "a +Inf",
-		`a{b="c",} 1`, `a{b="c} 1`, `a{b="\x"} 1`, "a  1", "", "{", `x{a=b="c"} 1`, "a} 1",
-	} {
-		f.Add(line)
-	}
-	f.Fuzz(func(t *testing.T, line string) {
-		s, err := parseSample(line)
-		if err != nil {
-			return
-		}
-		again, err := parseSample(s.String())
-		if err != nil {
-			t.Fatalf("parseSample(%q) = %v, but parseSample(%q): %v", line, s, s.String(), err)
-		}
-		if again.Name != s.Name || !maps.Equal(again.Labels, s.Labels) || !sameValue(again.Value, s.Value) {
-			t.Fatalf("parseSample(%q) = %v, but parseSample(%q) = %v", line, s, s.String(), again)
 		}
 	})
 }

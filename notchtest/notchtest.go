@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/novabyte/notch"
+	"github.com/novabyte/notch/internal/link"
 )
 
 // A Sample is a line of a registry's text format output: a sample's name,
@@ -77,10 +78,10 @@ func Value(reg *notch.Registry, name string, labels notch.Labels) (float64, erro
 	if err != nil {
 		return 0, err
 	}
-	written := escape(name, false)
+	written := link.EscapeUnderscores(name, false)
 	want := make(notch.Labels, len(labels))
 	for k, v := range labels {
-		want[escape(k, true)] = v
+		want[link.EscapeUnderscores(k, true)] = v
 	}
 	var same []Sample
 	for _, s := range samples {
@@ -141,11 +142,14 @@ func Compare(reg *notch.Registry, want string, families ...string) error {
 // families named, or in every family if none is, and an error if a family
 // named isn't in the output.
 func scrape(reg *notch.Registry, families []string) ([]string, error) {
+	if reg == nil {
+		return nil, fmt.Errorf("%w: nil registry", notch.ErrInvalid)
+	}
 	// found maps the names of the families as AppendText writes them to
 	// whether the output has them.
 	found := make(map[string]bool, len(families))
 	for _, f := range families {
-		found[escape(f, false)] = false
+		found[link.EscapeUnderscores(f, false)] = false
 	}
 	out := reg.AppendText(nil)
 	var lines []string
@@ -161,27 +165,11 @@ func scrape(reg *notch.Registry, families []string) ([]string, error) {
 		}
 	}
 	for _, f := range families {
-		if !found[escape(f, false)] {
+		if !found[link.EscapeUnderscores(f, false)] {
 			return nil, fmt.Errorf("notchtest: no family %q in the output (not registered, or without series)", f)
 		}
 	}
 	return lines, nil
-}
-
-// escape returns name as AppendText writes it in a registry with UTF-8
-// names: each character a classic metric name, or label name if label is
-// set, can't have is replaced with an underscore. Classic names don't
-// change.
-func escape(name string, label bool) string {
-	b := make([]byte, 0, len(name))
-	for i, r := range name {
-		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '_' || r >= '0' && r <= '9' && i > 0 || r == ':' && !label {
-			b = append(b, byte(r))
-		} else {
-			b = append(b, '_')
-		}
-	}
-	return string(b)
 }
 
 // familyName returns the family name of a # HELP or # TYPE line.
