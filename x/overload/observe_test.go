@@ -357,19 +357,23 @@ func TestObserverInFlight(t *testing.T) {
 }
 
 func TestObserverValidation(t *testing.T) {
+	t.Parallel()
 	reg := notch.NewRegistry()
-	for name, hs := range map[string][]Heuristic{
-		"no name":   {{Signal: Gauge("g")}},
-		"duplicate": {{Name: "a", Signal: Gauge("g")}, {Name: "a", Signal: Gauge("h")}},
-		"zero":      {{Name: "a"}},
-		"empty":     {{Name: "a", Signal: Gauge("")}},
-		"quantile":  {{Name: "a", Signal: Quantile("h", 1.5)}},
-		"ratio":     {{Name: "a", Signal: Ratio(Gauge("g"), Signal{})}},
-		"threshold": {{Name: "a", Signal: Gauge("g"), Threshold: math.NaN()}},
-		"floor":     {{Name: "a", Signal: InFlight("g", "c_total", -1)}},
+	for _, tc := range []struct {
+		name string
+		hs   []Heuristic
+	}{
+		{"no name", []Heuristic{{Signal: Gauge("g")}}},
+		{"duplicate", []Heuristic{{Name: "a", Signal: Gauge("g")}, {Name: "a", Signal: Gauge("h")}}},
+		{"zero", []Heuristic{{Name: "a"}}},
+		{"empty", []Heuristic{{Name: "a", Signal: Gauge("")}}},
+		{"quantile", []Heuristic{{Name: "a", Signal: Quantile("h", 1.5)}}},
+		{"ratio", []Heuristic{{Name: "a", Signal: Ratio(Gauge("g"), Signal{})}}},
+		{"threshold", []Heuristic{{Name: "a", Signal: Gauge("g"), Threshold: math.NaN()}}},
+		{"floor", []Heuristic{{Name: "a", Signal: InFlight("g", "c_total", -1)}}},
 	} {
-		if _, err := newObserver(reg, hs...); !errors.Is(err, notch.ErrInvalid) {
-			t.Errorf("%s: newObserver = %v, want notch.ErrInvalid", name, err)
+		if _, err := newObserver(reg, tc.hs...); !errors.Is(err, notch.ErrInvalid) {
+			t.Errorf("%s: newObserver = %v, want notch.ErrInvalid", tc.name, err)
 		}
 	}
 }

@@ -101,9 +101,10 @@ func newClients(limit int, idleFor time.Duration) *clients {
 
 // allow counts a request of the client key at t, in nanoseconds since the
 // throttle's base, and reports whether its fair share admits it, with the
-// client whose token it took, if it took one (see refund). A client the
-// table has no room for shares the overflow client's.
-func (cs *clients) allow(key string, t int64) (*client, bool) {
+// client whose token it took and the interval it added, if it took one
+// (see refund). A client the table has no room for shares the overflow
+// client's.
+func (cs *clients) allow(key string, t int64) (*client, int64, bool) {
 	var c *client
 	if key == "" {
 		c = &cs.anon
@@ -113,19 +114,20 @@ func (cs *clients) allow(key string, t int64) (*client, bool) {
 		c.asked.Add(1)
 	}
 	if math.IsInf(math.Float64frombits(cs.share.Load()), 1) {
-		return nil, true
+		return nil, 0, true
 	}
-	if !admit(&c.tat, t, cs.interval.Load(), cs.tolerance.Load()) {
-		return nil, false
+	interval := cs.interval.Load()
+	if !admit(&c.tat, t, interval, cs.tolerance.Load()) {
+		return nil, 0, false
 	}
-	return c, true
+	return c, interval, true
 }
 
-// refund gives c back the token allow took, for a request the throttle
-// then shed.
-func (cs *clients) refund(c *client) {
+// refund gives c back the token of duration dt that allow took, for a
+// request the throttle then shed.
+func (cs *clients) refund(c *client, dt int64) {
 	if c != nil {
-		c.tat.Add(-cs.interval.Load())
+		c.tat.Add(-dt)
 	}
 }
 

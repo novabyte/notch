@@ -87,6 +87,7 @@ func TestObserveConsistency(t *testing.T) {
 // observer and of a textObserver of the signals it picks agree at each of
 // the steps it picks.
 func checkObserve(t *testing.T, data []byte) {
+	t.Helper()
 	in := &fuzzInput{data}
 	w := newWorld(t, in)
 	var hs []Heuristic

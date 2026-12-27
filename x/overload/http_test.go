@@ -35,6 +35,7 @@ func TestWrapProtocols(t *testing.T) {
 }
 
 func checkShedResponses(t *testing.T, srv *httptest.Server, major int) {
+	t.Helper()
 	endStream := []byte{2, 0, 0, 0, 0}
 	msg := `{"error":{"code":"unavailable","message":"overloaded"}}`
 	binary.BigEndian.PutUint32(endStream[1:], uint32(len(msg)))

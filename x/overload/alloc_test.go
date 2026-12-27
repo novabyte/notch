@@ -42,9 +42,9 @@ func TestAdmitAllocations(t *testing.T) {
 	req, _ := http.NewRequest("GET", "/", nil)
 	check("Wrap shed", func() { h.ServeHTTP(w, req) })
 	for _, ct := range []string{"application/grpc+proto", "Application/GRPC", "application/grpc+msgpack", "application/grpc-web", "application/connect+proto"} {
-		req, _ := http.NewRequest("POST", "/greet.v1.GreetService/Greet", nil)
-		req.Header.Set("Content-Type", ct)
-		check("Wrap shed "+ct, func() { h.ServeHTTP(w, req) })
+		rpcReq, _ := http.NewRequest("POST", "/greet.v1.GreetService/Greet", nil)
+		rpcReq.Header.Set("Content-Type", ct)
+		check("Wrap shed "+ct, func() { h.ServeHTTP(w, rpcReq) })
 	}
 	req, _ = http.NewRequest("POST", "/greet.v1.GreetService/Greet", nil)
 	req.Header.Set("Content-Type", "application/proto")

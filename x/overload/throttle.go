@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/novabyte/notch"
+	"github.com/novabyte/notch/internal/link"
 )
 
 // ThrottleConfig configures a Throttle. The zero value of a field picks its
@@ -120,6 +121,9 @@ type ThrottleConfig struct {
 	// Now returns the current time; nil is time.Now. Simulations set it to
 	// drive the throttle, and its fuse, in virtual time.
 	Now func() time.Time
+
+	// Logger logs panic recoveries from Step. If nil, slog.Default() is used.
+	Logger *slog.Logger
 }
 
 // ServerHeuristics returns heuristics of overload of a Go HTTP server
@@ -545,27 +549,43 @@ func (th *Throttle) register(scope *notch.Scope) error {
 		}
 		th.remove = append(th.remove, remove)
 	}
-	steps, err := scope.HistogramVec("overload_step_duration_seconds", "Time the throttle's steps took.", nil, stepBuckets, notch.WithUnit("seconds"), notch.WithStripes(1))
+	ms, err := link.Register(scope, []link.Spec{
+		{
+			Kind:    link.Histogram,
+			Name:    "overload_step_duration_seconds",
+			Help:    "Time the throttle's steps took.",
+			Vec:     true,
+			Bounds:  stepBuckets,
+			Options: []any{notch.WithUnit("seconds"), notch.WithStripes(1)},
+		},
+		{
+			Kind:       link.Gauge,
+			Name:       "overload_heuristic_value",
+			Help:       "The value of each heuristic of overload at the last step, NaN without one.",
+			LabelNames: []string{"heuristic"},
+		},
+		{
+			Kind:       link.Gauge,
+			Name:       "overload_heuristic_threshold",
+			Help:       "The value above which each heuristic of overload is hot.",
+			LabelNames: []string{"heuristic"},
+		},
+		{
+			Kind:       link.Gauge,
+			Name:       "overload_heuristic_unresolved",
+			Help:       "1 while the signal of each heuristic of overload names a metric the registry doesn't have, 0 otherwise.",
+			LabelNames: []string{"heuristic"},
+		},
+	})
 	if err != nil {
 		return err
 	}
-	th.vecs = append(th.vecs, steps)
+	steps := ms[0].(*notch.HistogramVec)
+	values := ms[1].(*notch.GaugeVec)
+	thresholds := ms[2].(*notch.GaugeVec)
+	unresolved := ms[3].(*notch.GaugeVec)
+	th.vecs = append(th.vecs, steps, values, thresholds, unresolved)
 	th.stepTime = steps.With()
-	values, err := scope.GaugeVec("overload_heuristic_value", "The value of each heuristic of overload at the last step, NaN without one.", []string{"heuristic"})
-	if err != nil {
-		return err
-	}
-	th.vecs = append(th.vecs, values)
-	thresholds, err := scope.GaugeVec("overload_heuristic_threshold", "The value above which each heuristic of overload is hot.", []string{"heuristic"})
-	if err != nil {
-		return err
-	}
-	th.vecs = append(th.vecs, thresholds)
-	unresolved, err := scope.GaugeVec("overload_heuristic_unresolved", "1 while the signal of each heuristic of overload names a metric the registry doesn't have, 0 otherwise.", []string{"heuristic"})
-	if err != nil {
-		return err
-	}
-	th.vecs = append(th.vecs, unresolved)
 	for _, h := range th.cfg.Heuristics {
 		th.binary = append(th.binary, h.Binary)
 		th.values = append(th.values, values.With(h.Name))
@@ -605,13 +625,13 @@ func (th *Throttle) Admit(req Request) bool {
 	reason := shedLimit
 	if p == Low && t-th.lastShed.Load() < int64(th.cfg.Interval) {
 		reason = shedPriority
-	} else if c, ok := th.clients.allow(req.Key, t); !ok {
+	} else if c, dt, ok := th.clients.allow(req.Key, t); !ok {
 		reason = shedShare
 	} else if th.lim.allow(t) {
 		th.admitted[p].inc()
 		return true
 	} else {
-		th.clients.refund(c)
+		th.clients.refund(c, dt)
 		if p == Normal && t-th.lastShed.Load() > int64(time.Millisecond) {
 			th.lastShed.Store(t)
 		}
@@ -925,7 +945,11 @@ func (th *Throttle) skipped(now time.Time) Report {
 // steps panic, the throttle can't adapt its limit, so it doesn't keep it.
 func (th *Throttle) recovered(now time.Time, v any) Report {
 	th.panics.Add(1)
-	slog.Error("overload: a throttle step panicked, and the throttle stopped limiting", "panic", v, "stack", string(debug.Stack()))
+	logger := th.cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Error("overload: a throttle step panicked, and the throttle stopped limiting", "panic", v, "stack", string(debug.Stack()))
 	th.obs.forget()
 	th.open(now)
 	return Report{Time: now, Limit: th.Limit(), Throughput: math.NaN(), Share: math.Inf(1)}

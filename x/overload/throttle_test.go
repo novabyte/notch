@@ -660,27 +660,31 @@ func TestThrottleFunc(t *testing.T) {
 // configurations, and that each field of the fuse's policy picks its
 // default on its own.
 func TestThrottleValidation(t *testing.T) {
-	for name, cfg := range map[string]ThrottleConfig{
-		"Interval":     {Interval: -1},
-		"Interval<1ms": {Interval: time.Microsecond},
-		"MinLimit":     {MinLimit: -1},
-		"MaxLimit":     {MinLimit: 10, MaxLimit: 5},
-		"InitialLimit": {MaxLimit: 10, InitialLimit: 20},
-		"Burst":        {Burst: -1},
-		"Backoff":      {Backoff: 1},
-		"Increase":     {Increase: -1},
-		"MaxClients":   {MaxClients: -1},
-		"Fuse.Melts":   {Fuse: FusePolicy{Melts: -1}},
-		"Fuse.Melts>":  {Fuse: FusePolicy{Melts: 5, Window: 4}},
-		"Fuse.Window":  {Fuse: FusePolicy{Window: 65}},
-		"Fuse.Window-": {Fuse: FusePolicy{Window: -1}},
-		"Fuse.Reset":   {Fuse: FusePolicy{Reset: -1}},
-		"Heuristic":    {Heuristics: []Heuristic{{Name: "x"}}},
-		"Throughput":   {Throughput: Quantile("x", 2)},
-		"InFlight":     {Heuristics: []Heuristic{{Name: "x", Signal: InFlight("a", "b_total", -1)}}},
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		cfg  ThrottleConfig
+	}{
+		{"Interval", ThrottleConfig{Interval: -1}},
+		{"Interval<1ms", ThrottleConfig{Interval: time.Microsecond}},
+		{"MinLimit", ThrottleConfig{MinLimit: -1}},
+		{"MaxLimit", ThrottleConfig{MinLimit: 10, MaxLimit: 5}},
+		{"InitialLimit", ThrottleConfig{MaxLimit: 10, InitialLimit: 20}},
+		{"Burst", ThrottleConfig{Burst: -1}},
+		{"Backoff", ThrottleConfig{Backoff: 1}},
+		{"Increase", ThrottleConfig{Increase: -1}},
+		{"MaxClients", ThrottleConfig{MaxClients: -1}},
+		{"Fuse.Melts", ThrottleConfig{Fuse: FusePolicy{Melts: -1}}},
+		{"Fuse.Melts>", ThrottleConfig{Fuse: FusePolicy{Melts: 5, Window: 4}}},
+		{"Fuse.Window", ThrottleConfig{Fuse: FusePolicy{Window: 65}}},
+		{"Fuse.Window-", ThrottleConfig{Fuse: FusePolicy{Window: -1}}},
+		{"Fuse.Reset", ThrottleConfig{Fuse: FusePolicy{Reset: -1}}},
+		{"Heuristic", ThrottleConfig{Heuristics: []Heuristic{{Name: "x"}}}},
+		{"Throughput", ThrottleConfig{Throughput: Quantile("x", 2)}},
+		{"InFlight", ThrottleConfig{Heuristics: []Heuristic{{Name: "x", Signal: InFlight("a", "b_total", -1)}}}},
 	} {
-		if _, err := NewThrottle(nil, cfg); !errors.Is(err, notch.ErrInvalid) {
-			t.Errorf("%s: NewThrottle = %v, want notch.ErrInvalid", name, err)
+		if _, err := NewThrottle(nil, tc.cfg); !errors.Is(err, notch.ErrInvalid) {
+			t.Errorf("%s: NewThrottle = %v, want notch.ErrInvalid", tc.name, err)
 		}
 	}
 	if _, err := NewThrottle(&notch.Scope{}, ThrottleConfig{}); !errors.Is(err, notch.ErrInvalid) {
@@ -1008,6 +1012,60 @@ func TestThrottleFailOpen(t *testing.T) {
 		}
 		if out := logs.String(); !strings.Contains(out, "panic=boom") || !strings.Contains(out, "panic=bad") {
 			t.Errorf("logs %q, want both panics", out)
+		}
+	})
+	t.Run("Logger", func(t *testing.T) {
+		var custom, global bytes.Buffer
+		defer slog.SetDefault(slog.Default())
+		slog.SetDefault(slog.New(slog.NewTextHandler(&global, nil)))
+		r := newRig(t, ThrottleConfig{
+			Logger: slog.New(slog.NewTextHandler(&custom, nil)),
+			Heuristics: []Heuristic{{
+				Name: "boom", Threshold: 1,
+				Signal: Func(func() (float64, bool) { panic("custom-boom") }),
+			}},
+		})
+		r.run(t, 100, 100, 0.01)
+		if !strings.Contains(custom.String(), "panic=custom-boom") {
+			t.Errorf("custom logger got %q, want panic=custom-boom", custom.String())
+		}
+		if global.Len() != 0 {
+			t.Errorf("global logger got %q, want empty", global.String())
+		}
+	})
+	t.Run("AtomicRegister", func(t *testing.T) {
+		reg := notch.NewRegistry()
+		// Conflict on the third vector metric so a non-atomic register would
+		// leak overload_step_duration_seconds and overload_heuristic_value.
+		notch.Must(reg.Scope().Gauge("overload_heuristic_threshold", "existing")).Set(1)
+		if _, err := NewThrottle(reg.Scope(), ThrottleConfig{
+			Heuristics: []Heuristic{{Name: "h", Signal: Gauge("g"), Threshold: 1}},
+		}); !errors.Is(err, notch.ErrConflict) {
+			t.Fatalf("got %v, want ErrConflict", err)
+		}
+		// None of the vector families may have been registered.
+		for _, name := range []string{"overload_step_duration_seconds", "overload_heuristic_value", "overload_heuristic_unresolved"} {
+			if _, err := reg.Scope().Gauge(name, "probe"); err != nil {
+				t.Errorf("failed NewThrottle leaked family %s: %v", name, err)
+			}
+		}
+		if out := string(reg.AppendText(nil)); strings.Contains(out, "overload_admitted_total") {
+			t.Errorf("failed NewThrottle left overload_admitted_total active:\n%s", out)
+		}
+	})
+	t.Run("RefundExactInterval", func(t *testing.T) {
+		cs := newClients(10, time.Second)
+		cs.share.Store(math.Float64bits(10))
+		cs.interval.Store(int64(100 * time.Millisecond))
+		c, dt, ok := cs.allow("a", 0)
+		if !ok || c == nil || dt != int64(100*time.Millisecond) {
+			t.Fatalf("allow = (%v, %v, %v)", c, dt, ok)
+		}
+		// Rate changes between allow and refund.
+		cs.interval.Store(int64(10 * time.Millisecond))
+		cs.refund(c, dt)
+		if got := c.tat.Load(); got != 0 {
+			t.Errorf("tat after refund across rate change = %d, want 0", got)
 		}
 	})
 	t.Run("Stale", func(t *testing.T) {
