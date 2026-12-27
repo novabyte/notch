@@ -67,6 +67,9 @@ type Spec struct {
 	Name       string
 	Help       string
 	LabelNames []string
+	// Vec returns the family's Vec handle even when LabelNames is empty,
+	// so callers can Reset it.
+	Vec bool
 	// Bounds are a histogram's bucket upper bounds.
 	Bounds []float64
 	// Options are notch.Option values.
@@ -145,15 +148,6 @@ var (
 	// samples.
 	Clock func(reg any) (start time.Time, elapsed time.Duration)
 
-	// Weak returns a function that returns ref, a Series.Ref, while the
-	// series is in memory, and nil once the garbage collector freed it,
-	// without keeping it there. A series that idle expiry dropped may come
-	// back with its values until then. The Refs of a series are equal, so
-	// the function also tells whether a Series.Ref is the same series,
-	// which Series.Created doesn't on a clock that moves on only every few
-	// milliseconds, as on Windows.
-	Weak func(ref any) func() any
-
 	// ReadStats fills st with the counts reg, a *notch.Registry, keeps
 	// about itself, reusing st.Families. The first call makes reg count
 	// its scrapes and their duration from then on.
@@ -201,13 +195,6 @@ type Family struct {
 	Bounds []float64
 	// Func is set for CounterFunc and GaugeFunc families.
 	Func bool
-	// Collector is set for families a collector's registration created
-	// (see AddCollector and Registrar). Like a func's, their values are
-	// read from their sources, such as the runtime or /proc, when the
-	// collector updates them at the start of a scrape, rather than recorded
-	// as they happen. A family the program registered first, which a
-	// collector then registered too, doesn't have it.
-	Collector bool
 	// NoStart is set for the families a collector's registration created
 	// with Metric.NoStart: when their series' values started counting
 	// isn't known, so scrapes write no start for them. Series.Created
@@ -260,9 +247,6 @@ type Series struct {
 	// classic buckets their values are in. It keeps its capacity like
 	// Counts, and is empty for other series.
 	Exemplars []Exemplar
-	// Ref identifies the series for Weak. Holding it keeps the series in
-	// memory.
-	Ref any
 }
 
 // An Exemplar is a value recorded with the trace span it came from.
@@ -321,4 +305,29 @@ func Collect(ctx context.Context, reg any, v Visitor, f *Family, s *Series) {
 type Visitor interface {
 	Family(f *Family)
 	Series(s *Series)
+}
+
+// EscapeUnderscores replaces each rune of name that is not valid in a
+// classic Prometheus metric name (or label name when label is true) with
+// an underscore. Classic names are returned unchanged without allocating.
+func EscapeUnderscores(name string, label bool) string {
+	clean := true
+	for i, r := range name {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '_' || r >= '0' && r <= '9' && i > 0 || r == ':' && !label) {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return name
+	}
+	b := make([]byte, 0, len(name))
+	for i, r := range name {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '_' || r >= '0' && r <= '9' && i > 0 || r == ':' && !label {
+			b = append(b, byte(r))
+		} else {
+			b = append(b, '_')
+		}
+	}
+	return string(b)
 }

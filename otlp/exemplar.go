@@ -39,30 +39,22 @@ func (e *encoder) exemplarDouble(x *link.Exemplar) (float64, bool) {
 	return 0, false
 }
 
-// exemplar reports whether x, an exemplar of the open Metric, goes in the
-// encoding, and returns its time in a point at at. With delta temporality,
-// only those recorded since the last successful export do (see
-// deltas.exemplar). Like start times, exemplar times are on the registry's
-// clock, which may be ahead of the point's time.
-func (e *encoder) exemplar(x *link.Exemplar, at uint64) (uint64, bool) {
-	if e.delta && !e.deltas.exemplar(x.Time) {
-		return 0, false
-	}
-	return min(e.epoch+uint64(x.Time), at), true
+// exemplarTimeAt returns the timestamp of exemplar x in a point at at.
+// Like start times, exemplar times are on the registry's clock, which may
+// be ahead of the point's time.
+func (e *encoder) exemplarTimeAt(x *link.Exemplar, at uint64) uint64 {
+	return min(e.epoch+uint64(x.Time), at)
 }
 
 // appendExemplars appends the exemplars of s, a series of the open Metric,
-// as the Exemplar fields num of a point whose time is at (see exemplar).
+// as the Exemplar fields num of a point whose time is at.
 func (e *encoder) appendExemplars(num int, s *link.Series, at uint64) {
 	for i := range s.Exemplars {
 		if e.limit > 0 && e.full(0) {
 			return
 		}
 		x := &s.Exemplars[i]
-		t, ok := e.exemplar(x, at)
-		if !ok {
-			continue
-		}
+		t := e.exemplarTimeAt(x, at)
 		var p int
 		e.b, p = wire.OpenMessage(e.b, num)
 		e.b = wire.AppendFixed64(e.b, exemplarTime, t)

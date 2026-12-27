@@ -80,9 +80,9 @@ type desc struct {
 	consts int
 	bounds []float64
 	options
-	// collector is set if a collector registered the family (see
-	// link.Family.Collector). Registrations don't compare it, and a family
-	// keeps the value of the registration that created it.
+	// collector is set if a collector registered the family, which
+	// requires unstriped series. Registrations don't compare it, and a
+	// family keeps the value of the registration that created it.
 	collector bool
 	// noStart is set if a collector registered the family with
 	// link.Metric.NoStart. Registrations don't compare it, and a family

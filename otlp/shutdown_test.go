@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/http/httptrace"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +24,7 @@ import (
 // channel closed when it returns and a counter of the errors it passed
 // on.
 func runExporter(t *testing.T, e *Exporter) (<-chan struct{}, *atomic.Int64) {
+	t.Helper()
 	done := make(chan struct{})
 	var errs atomic.Int64
 	go func() {
@@ -128,7 +128,7 @@ func TestShutdownCancelsRun(t *testing.T) {
 		r := notch.NewRegistry()
 		notch.Must(r.Scope().Counter("c_total", "")).Inc()
 		rc := &receiver{ctype: protobufContentType, status: http.StatusServiceUnavailable, retry: "3600"}
-		e := mustExporter(t, r, Config{Client: &http.Client{Transport: memTransport{rc}}, Interval: 2 * time.Hour, Timeout: 2 * time.Hour, ExportAtStart: true, Temporality: Delta})
+		e := mustExporter(t, r, Config{Client: &http.Client{Transport: memTransport{rc}}, Interval: 2 * time.Hour, Timeout: 2 * time.Hour, ExportAtStart: true})
 		done, errs := runExporter(t, e)
 		synctest.Wait()
 		if n := rc.count(); n != 1 {
@@ -226,61 +226,6 @@ func TestShutdownContext(t *testing.T) {
 	}
 }
 
-// reused reports whether a request of client to url reused a connection.
-func reused(t *testing.T, client *http.Client, url string) bool {
-	t.Helper()
-	var got bool
-	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { got = info.Reused }}
-	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(t.Context(), trace), http.MethodGet, url, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, err := client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _ = io.Copy(io.Discard, res.Body)
-	_ = res.Body.Close()
-	return got
-}
-
-// TestShutdownIdleConnections checks that Shutdown closes the idle
-// connections of the client NewExporter made, and not those of
-// Config.Client.
-func TestShutdownIdleConnections(t *testing.T) {
-	r := notch.NewRegistry()
-	notch.Must(r.Scope().Counter("c_total", "")).Inc()
-	_, _, url, files := newTLSReceiver(t)
-	own, err := newExporter(r, Config{}, envOf(t, map[string]string{
-		"OTEL_EXPORTER_OTLP_METRICS_ENDPOINT":   url,
-		"OTEL_EXPORTER_OTLP_CERTIFICATE":        files.server,
-		"OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE": files.clientCert,
-		"OTEL_EXPORTER_OTLP_CLIENT_KEY":         files.clientKey,
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if own.transport == nil {
-		t.Fatal("the exporter made no client of its own")
-	}
-	client := &http.Client{Transport: own.transport.Clone()}
-	given := mustExporter(t, r, Config{Endpoint: url, Client: client})
-	for _, e := range []*Exporter{own, given} {
-		if err := e.Export(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		if err := e.Shutdown(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if reused(t, own.client, url) {
-		t.Error("Shutdown left an idle connection of its own client")
-	}
-	if !reused(t, client, url) {
-		t.Error("Shutdown closed an idle connection of Config.Client")
-	}
-}
-
 // TestExportAtStart checks that without Config.ExportAtStart, Run exports
 // an interval after it starts, and not as it starts, which
 // TestShutdownCancelsRun checks with it.
@@ -351,7 +296,7 @@ func TestShutdownRunInFlight(t *testing.T) {
 				r := notch.NewRegistry()
 				notch.Must(r.Scope().Counter("c_total", "")).Add(10)
 				rc := &slowReceiver{t: t, delay: 5 * time.Second}
-				e := mustExporter(t, r, Config{Client: &http.Client{Transport: memTransport{rc}}, Interval: time.Hour, ExportAtStart: true, Temporality: Delta})
+				e := mustExporter(t, r, Config{Client: &http.Client{Transport: memTransport{rc}}, Interval: time.Hour, ExportAtStart: true})
 				done, errs := runExporter(t, e)
 				synctest.Wait()
 				ctx, cancel := context.WithTimeout(t.Context(), tc.timeout)
@@ -368,8 +313,9 @@ func TestShutdownRunInFlight(t *testing.T) {
 				} else if err != nil {
 					t.Errorf("Shutdown: %v", err)
 				}
-				if rc.total != 10 || rc.requests != tc.requests {
-					t.Errorf("received a total of %d in %d requests, want 10 in %d", rc.total, rc.requests, tc.requests)
+				wantTotal := int64(10 * tc.requests)
+				if rc.total != wantTotal || rc.requests != tc.requests {
+					t.Errorf("received a total of %d in %d requests, want %d in %d", rc.total, rc.requests, wantTotal, tc.requests)
 				}
 				if n := errs.Load(); n != 0 {
 					t.Errorf("Run reported %d errors", n)

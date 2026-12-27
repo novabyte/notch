@@ -120,17 +120,8 @@ type encoder struct {
 	// bounds is the explicit_bounds field of the open Metric's points.
 	bounds []byte
 
-	// states holds the encoded attributes of series, and their delta
-	// state. keep is set while an encoding finds them: the protobuf
-	// encoding's always, and the JSON encoding's only with delta
-	// temporality, which then keeps what the protobuf encoding needs too,
-	// so the two can alternate.
+	// states caches the encoded attributes of labeled series.
 	states states
-	keep   bool
-	// deltas is nil with cumulative temporality, and delta is set while
-	// the open Metric's points are deltas.
-	deltas *deltas
-	delta  bool
 
 	family link.Family
 	series link.Series
@@ -138,15 +129,6 @@ type encoder struct {
 	// no known start time, a counter func's or one with link.Family.NoStart,
 	// and all ones otherwise.
 	startMask uint64
-
-	// The JSON encoding's: jsonHead is the start of a request, up to its
-	// metrics, and jsonNow the time of the encoding in decimal. jsonNames
-	// holds the start of an attribute for each label name of the open
-	// Metric, up to its value, each ending at the offset in jsonEnds.
-	jsonHead  []byte
-	jsonNow   []byte
-	jsonNames []byte
-	jsonEnds  []int
 }
 
 func newEncoder(resource map[string]string, scope, version string, epoch time.Time) *encoder {
@@ -164,24 +146,14 @@ func newEncoder(resource map[string]string, scope, version string, epoch time.Ti
 		e.scope = wire.AppendString(e.scope, scopeVersion, version)
 	}
 	e.scope = wire.CloseMessage(e.scope, at)
-	e.jsonHead = appendJSONHead(resource, scope, version)
 	return e
 }
 
-// begin starts an encoding of reg into b at now, which finds the states
-// of series if keep is set. With delta temporality, the deltas count from
-// the values of the last export that committed; stage is set for an
-// export's encoding, whose values commit commits.
-func (e *encoder) begin(b []byte, reg any, now time.Time, stage, keep bool) {
-	e.b, e.now, e.metric, e.points, e.keep = b, uint64(now.UnixNano()), 0, 0, keep
+// begin starts an encoding of reg into b at now.
+func (e *encoder) begin(b []byte, now time.Time) {
+	e.b, e.now, e.metric, e.points = b, uint64(now.UnixNano()), 0, 0
 	e.tooLarge, e.padding = false, 0
-	if keep {
-		e.states.begin()
-	}
-	if e.deltas != nil {
-		_, elapsed := link.Clock(reg)
-		e.deltas.begin(e.now, elapsed, stage)
-	}
+	e.states.begin()
 }
 
 // full checks a lower bound before copying a potentially large field.
@@ -198,11 +170,11 @@ func (e *encoder) stopped() bool {
 	return e.ctx.Err() != nil || e.tooLarge || (e.metric != 0 && e.full(0))
 }
 
-// collect stops an export between callbacks. AppendRequest and AppendJSON
-// always read the whole registry. An oversized header matters only if a
-// family has series, so don't skip the hooks or reject an empty registry.
-func (e *encoder) collect(ctx context.Context, reg any, v link.Visitor, stage bool) {
-	if stage {
+// collect stops an export between callbacks. AppendRequest always reads
+// the whole registry. An oversized header matters only if a family has
+// series, so don't skip the hooks or reject an empty registry.
+func (e *encoder) collect(ctx context.Context, reg any, v link.Visitor, stoppable bool) {
+	if stoppable {
 		e.ctx = ctx
 		link.CollectUntil(ctx, reg, v, &e.family, &e.series, e.stop)
 	} else {
@@ -213,54 +185,40 @@ func (e *encoder) collect(ctx context.Context, reg any, v link.Visitor, stage bo
 // end releases the scrape's references, even if a callback panicked.
 func (e *encoder) end() {
 	// Don't evict a warm cache when we never got to read it. Once we
-	// have added states, prune even on failure to bound churn; end keeps
-	// the deltas of live series, including those we didn't reach.
+	// have added states, prune even on failure to bound churn.
 	aborted := e.tooLarge || (e.ctx != nil && e.ctx.Err() != nil)
-	if e.keep && (!aborted || e.states.seen != 0) {
+	if !aborted || e.states.seen != 0 {
 		e.states.end()
 	}
-	e.ctx, e.b, e.series.Ref, e.series.LabelValues = nil, nil, nil, nil
-	if e.deltas != nil {
-		e.deltas.end()
-	}
+	e.ctx, e.b, e.series.LabelValues = nil, nil, nil
 }
 
-// startFamily starts the series of the family f in the states and the
-// deltas, for both encodings.
+// startFamily starts the series of the family f.
 func (e *encoder) startFamily(f *link.Family) {
-	if e.keep {
-		e.states.family(f.Name)
-	}
-	e.delta = e.deltas.family(f)
+	e.states.family(f.Name)
 	e.startMask = ^uint64(0)
 	if f.NoStart || f.Func {
 		e.startMask = 0
 	}
 }
 
-// startPoint starts the data point of s, a series of the open Metric, for
-// both encodings: it fits the buckets of a native histogram, finds the
-// state of the series if it needs one, which a series with labels or
-// deltas does, makes its values deltas if they are, and returns the state,
-// if any, and the start time and time of the point. The start time is 0,
-// unknown, for a cumulative point of a counter func or of a family with
-// link.Family.NoStart, and for its first delta, which counts its whole
-// value.
+// startPoint starts the data point of s, a series of the open Metric: it
+// fits the buckets of a native histogram, finds the cached attributes if
+// s has labels, and returns the state, start time and time of the point.
+// The start time is 0, unknown, for a counter func or a family with
+// link.Family.NoStart.
 func (e *encoder) startPoint(s *link.Series) (st *seriesState, start, at uint64) {
 	e.points++
 	f := &e.family
 	if f.Kind == link.Histogram && f.Native {
 		fitExponential(s)
 	}
-	if e.keep && (e.delta || len(s.LabelValues) > 0) {
+	if len(s.LabelValues) > 0 {
 		if st = e.states.next(s); st == nil {
-			st = e.states.find(f, s, attributesField(f), e.delta)
+			st = e.states.find(f, s, attributesField(f))
 		}
 	}
 	start = (e.epoch + uint64(s.Created)) & e.startMask
-	if e.delta {
-		start = e.deltas.delta(st, f, s, start)
-	}
 	start, at = e.times(start)
 	return st, start, at
 }
@@ -287,15 +245,15 @@ func (e *encoder) number(s *link.Series) (i int64, d float64, isInt bool) {
 }
 
 // encode appends the metrics of reg to b, and returns the extended buffer
-// and the number of data points. See begin for stage.
-func (e *encoder) encode(ctx context.Context, b []byte, reg any, now time.Time, stage bool) ([]byte, int) {
-	e.begin(b, reg, now, stage, true)
+// and the number of data points.
+func (e *encoder) encode(ctx context.Context, b []byte, reg any, now time.Time, stoppable bool) ([]byte, int) {
+	e.begin(b, now)
 	defer e.end()
 	e.padding = 4 * 3 // see full
 	if e.limit > 0 && len(e.resource) > e.limit {
 		// Avoid copying the header. Family will reject it on the first
 		// non-empty family, before reading its series.
-		e.collect(ctx, reg, e, stage)
+		e.collect(ctx, reg, e, stoppable)
 		return b, 0
 	}
 	var rm, sm int
@@ -303,7 +261,7 @@ func (e *encoder) encode(ctx context.Context, b []byte, reg any, now time.Time, 
 	e.b = append(e.b, e.resource...)
 	e.b, sm = wire.OpenLong(e.b, resourceMetricsScopeMetrics)
 	e.b = append(e.b, e.scope...)
-	e.collect(ctx, reg, e, stage)
+	e.collect(ctx, reg, e, stoppable)
 	if e.tooLarge {
 		return b, 0
 	}
@@ -335,7 +293,7 @@ func (e *encoder) Family(f *link.Family) {
 	switch f.Kind {
 	case link.Counter, link.FloatCounter:
 		e.b, e.data = wire.OpenLong(e.b, metricSum)
-		e.b = wire.AppendVarint(e.b, aggregationTemporality, e.temporality())
+		e.b = wire.AppendVarint(e.b, aggregationTemporality, temporalityCumulative)
 		e.b = wire.AppendVarint(e.b, sumIsMonotonic, 1)
 	case link.Gauge, link.IntGauge:
 		e.b, e.data = wire.OpenLong(e.b, metricGauge)
@@ -356,16 +314,8 @@ func (e *encoder) Family(f *link.Family) {
 			}
 		}
 		e.b, e.data = wire.OpenLong(e.b, data)
-		e.b = wire.AppendVarint(e.b, aggregationTemporality, e.temporality())
+		e.b = wire.AppendVarint(e.b, aggregationTemporality, temporalityCumulative)
 	}
-}
-
-// temporality returns the aggregation temporality of the open Metric.
-func (e *encoder) temporality() uint64 {
-	if e.delta {
-		return temporalityDelta
-	}
-	return temporalityCumulative
 }
 
 func (e *encoder) closeMetric() {
@@ -390,25 +340,20 @@ func attributesField(f *link.Family) int {
 }
 
 // times returns the start time and the time of a point of the open Metric
-// that starts at start: its series' start, or its delta's. Start times are
-// on the registry's clock and now on the wall clock, which may be behind
-// it, and a series created during the encoding starts after now.
-// Receivers take a cumulative start that moves for a reset, so such a
-// point's time is raised to its start instead. A delta ends at now, where
-// the next one starts.
+// that starts at start. Start times are on the registry's clock and now on
+// the wall clock, which may be behind it, and a series created during the
+// encoding starts after now. Receivers take a cumulative start that moves
+// for a reset, so such a point's time is raised to its start instead.
 func (e *encoder) times(start uint64) (uint64, uint64) {
-	switch {
-	case e.delta:
-		return min(start, e.now), e.now
-	case e.gauge():
+	if e.gauge() {
 		return start, e.now
 	}
 	return start, max(start, e.now)
 }
 
 // attributesTooLarge checks labels before startPoint can copy them into
-// a state key (also used for JSON deltas). Even with one-byte lengths
-// each KeyValue has four tags and four lengths. JSON needs more space.
+// a state key. Even with one-byte lengths each KeyValue has four tags and
+// four lengths.
 func (e *encoder) attributesTooLarge(s *link.Series) bool {
 	n := 0
 	for i, v := range s.LabelValues {

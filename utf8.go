@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/novabyte/notch/internal/link"
 )
 
 // WithUTF8Names lets metric and label names hold any UTF-8 text, such as
@@ -165,18 +167,19 @@ func escapeName(name string, esc escaping, label bool) string {
 	if esc == escapeNone || classicName(name, label) {
 		return name
 	}
+	if esc == escapeUnderscores {
+		return link.EscapeUnderscores(name, label)
+	}
 	b := make([]byte, 0, len(name)+8)
 	if esc == escapeValues {
 		b = append(b, "U__"...)
 	}
 	for i, r := range name {
 		switch {
-		case r == '_' && esc != escapeUnderscores:
+		case r == '_':
 			b = append(b, "__"...)
 		case classicRune(r, i, label):
 			b = append(b, byte(r))
-		case esc == escapeUnderscores:
-			b = append(b, '_')
 		case esc == escapeDots && r == '.':
 			b = append(b, "_dot_"...)
 		case esc == escapeDots:

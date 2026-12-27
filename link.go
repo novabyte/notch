@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"time"
-	"weak"
 
 	"github.com/novabyte/notch/internal/link"
 )
@@ -51,15 +50,6 @@ func init() {
 	link.Clock = func(reg any) (time.Time, time.Duration) {
 		r := reg.(*Registry)
 		return time.Unix(0, r.startUnixNano), time.Duration(r.now())
-	}
-	link.Weak = func(ref any) func() any {
-		w := weak.Make(ref.(*series))
-		return func() any {
-			if s := w.Value(); s != nil {
-				return s
-			}
-			return nil
-		}
 	}
 	link.ReadStats = func(reg any, st *link.Stats) {
 		reg.(*Registry).readStats(st)

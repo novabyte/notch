@@ -15,7 +15,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -43,6 +42,9 @@ func (e *Exporter) export(ctx context.Context, final bool) (warn, err error) {
 	if !final && e.shut.Load() {
 		return nil, ErrShutdown
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("notch: otlp: %w", err)
+	}
 	if !e.sem.LockContext(ctx) {
 		return nil, fmt.Errorf("notch: otlp: waiting for another export: %w", ctx.Err())
 	}
@@ -65,9 +67,6 @@ func (e *Exporter) export(ctx context.Context, final bool) (warn, err error) {
 	points, err := e.encodeRequest(ctx)
 	if err != nil || points == 0 {
 		return nil, err
-	}
-	if e.enc.deltas != nil {
-		defer func() { e.settle(err) }()
 	}
 	body := e.buf
 	if e.gzip {
@@ -119,20 +118,9 @@ func (e *Exporter) encodeRequest(ctx context.Context) (points int, err error) {
 		return 0, fmt.Errorf("notch: otlp: waiting for encoder: %w", ctx.Err())
 	}
 	defer e.mu.Unlock()
-	// Leave staging to settle only for a complete request. Also clean up
-	// if a callback panics, without recovering the panic.
 	e.enc.limit = e.maxSize
-	defer func() {
-		e.enc.limit = 0
-		if points == 0 && e.enc.deltas != nil {
-			e.enc.deltas.discard()
-		}
-	}()
-	if e.json {
-		e.buf, points = e.enc.encodeJSON(ctx, e.buf[:0], e.reg, time.Now(), true)
-	} else {
-		e.buf, points = e.enc.encode(ctx, e.buf[:0], e.reg, time.Now(), true)
-	}
+	defer func() { e.enc.limit = 0 }()
+	e.buf, points = e.enc.encode(ctx, e.buf[:0], e.reg, time.Now(), true)
 	if err := ctx.Err(); err != nil {
 		return 0, fmt.Errorf("notch: otlp: encoding request: %w", err)
 	}
@@ -140,19 +128,6 @@ func (e *Exporter) encodeRequest(ctx context.Context) (points int, err error) {
 		return 0, fmt.Errorf("%w: exceeds %d-byte limit", ErrRequestTooLarge, e.maxSize)
 	}
 	return points, nil
-}
-
-// settle makes the deltas of an export that ended with err count from its
-// values if the endpoint accepted it, and forgets them otherwise.
-func (e *Exporter) settle(err error) {
-	_, partial := errors.AsType[*PartialSuccessError](err)
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if err == nil || partial {
-		e.enc.deltas.commit()
-	} else {
-		e.enc.deltas.discard()
-	}
 }
 
 // send posts body once. It reports whether the request can be retried,
@@ -163,8 +138,8 @@ func (e *Exporter) send(ctx context.Context, body []byte) (retry bool, delay tim
 		return false, 0, fmt.Errorf("notch: otlp: %w", redactError(err))
 	}
 	req.Header = e.header.Clone()
-	if err := ctx.Err(); err != nil {
-		return false, 0, fmt.Errorf("notch: otlp: sending request: %w", err)
+	if cerr := ctx.Err(); cerr != nil {
+		return false, 0, fmt.Errorf("notch: otlp: sending request: %w", cerr)
 	}
 	// The transport may read and close a body after the response, and
 	// gets another one for each attempt it makes itself.
@@ -181,8 +156,6 @@ func (e *Exporter) send(ctx context.Context, body []byte) (retry bool, delay tim
 	// response cut short is read as far as it goes.
 	resBody, _ := io.ReadAll(io.LimitReader(res.Body, maxResponse))
 
-	// The response is read in the encoding it says it's in, whatever the
-	// request's.
 	mt, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
 	if res.StatusCode < 200 || res.StatusCode > 299 {
 		now := time.Now()
@@ -190,14 +163,9 @@ func (e *Exporter) send(ctx context.Context, body []byte) (retry bool, delay tim
 		if se.RetryAfter > 0 && retryable(res.StatusCode) {
 			e.notBefore.Store(now.Add(min(se.RetryAfter, e.maxRunDelay())).UnixNano())
 		}
-		ok := true
-		switch mt {
-		case protobufContentType:
+		ok := false
+		if mt == protobufContentType {
 			se.Message, ok = parseStatus(resBody)
-		case jsonContentType:
-			se.Message, ok = parseJSONStatus(resBody)
-		default:
-			ok = false
 		}
 		if !ok {
 			se.Message = strings.ToValidUTF8(string(bytes.TrimSpace(resBody[:min(len(resBody), 512)])), "\uFFFD")
@@ -207,11 +175,8 @@ func (e *Exporter) send(ctx context.Context, body []byte) (retry bool, delay tim
 	e.notBefore.Store(0)
 	var rejected int64
 	var msg string
-	switch mt {
-	case protobufContentType:
+	if mt == protobufContentType {
 		rejected, msg, _ = parseResponse(resBody)
-	case jsonContentType:
-		rejected, msg, _ = parseJSONResponse(resBody)
 	}
 	if rejected != 0 || msg != "" {
 		return false, 0, &PartialSuccessError{Rejected: rejected, Message: msg}
@@ -262,76 +227,25 @@ func (e *Exporter) maxRunDelay() time.Duration {
 }
 
 // transient reports whether err, from an HTTP client, is a failure to
-// connect, a lost connection, an HTTP/2 GOAWAY or stream reset of the
-// server, or a timeout, which may not happen again. Errors such as an
-// untrusted certificate aren't, nor is an alert the server sent, such as
-// one rejecting the client's certificate, which crypto/tls reports as a
-// net.OpError too (unless the server closes the connection while the
-// request is still being written).
+// connect, a lost connection or a timeout, which may not happen again.
 func transient(err error) bool {
-	if inTree(err, remoteAlert) {
-		return false
-	}
-	if _, ok := errors.AsType[*net.OpError](err); ok || inTree(err, http2Reset) {
+	if _, ok := errors.AsType[*net.OpError](err); ok {
 		return true
 	}
 	ne, ok := errors.AsType[net.Error](err)
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || (ok && ne.Timeout())
 }
 
-// inTree reports whether f is true of err or of an error in the tree it
-// wraps.
-func inTree(err error, f func(error) bool) bool {
-	if err == nil {
-		return false
-	}
-	if f(err) {
-		return true
-	}
-	switch e := err.(type) {
-	case interface{ Unwrap() error }:
-		return inTree(e.Unwrap(), f)
-	case interface{ Unwrap() []error }:
-		return slices.ContainsFunc(e.Unwrap(), func(err error) bool { return inTree(err, f) })
-	}
-	return false
-}
-
-// remoteAlert reports whether err is a TLS alert from the server. A
-// proxy's connection wraps it in another net.OpError, so the first one in
-// a tree isn't enough.
-func remoteAlert(err error) bool {
-	op, ok := err.(*net.OpError)
-	return ok && op.Op == "remote error"
-}
-
-// http2Reset reports whether err is an error of net/http's HTTP/2 client,
-// whose types aren't exported, for a GOAWAY of the server, or a stream it
-// reset as a server that stops or restarts does, with REFUSED_STREAM,
-// CANCEL or INTERNAL_ERROR. Other resets, such as PROTOCOL_ERROR, would
-// come again.
-func http2Reset(err error) bool {
-	msg := err.Error()
-	if strings.HasPrefix(msg, "http2: server sent GOAWAY and closed the connection") || msg == "http2: Transport received Server's graceful shutdown GOAWAY" {
-		return true
-	}
-	rest, ok := strings.CutPrefix(msg, "stream error: stream ID ")
-	if !ok {
-		return false
-	}
-	_, rest, _ = strings.Cut(rest, "; ")
-	switch rest {
-	case "REFUSED_STREAM; received from peer", "CANCEL; received from peer", "INTERNAL_ERROR; received from peer":
-		return true
-	}
-	return false
-}
-
 // redactError returns err, from an HTTP client, with the URL of its
-// *url.Error, if it has one, without its password and query values.
+// *url.Error, if it has one, without its password and query values. It
+// does not mutate the original *url.Error.
 func redactError(err error) error {
 	if ue, ok := errors.AsType[*url.Error](err); ok {
-		ue.URL = redactURL(ue.URL)
+		if redacted := redactURL(ue.URL); redacted != ue.URL {
+			cp := *ue
+			cp.URL = redacted
+			return &cp
+		}
 	}
 	return err
 }

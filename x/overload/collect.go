@@ -63,7 +63,7 @@ func (o *registryReader) read() {
 	}
 	defer func() {
 		// Drop borrowed data even if a registry function panics.
-		o.series.Ref, o.series.LabelValues = nil, nil
+		o.series.LabelValues = nil
 		o.family = link.Family{}
 		o.active = o.active[:0]
 	}()

@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -559,101 +558,12 @@ func TestTransient(t *testing.T) {
 		{fmt.Errorf("notch: otlp: %w", io.ErrUnexpectedEOF), true},
 		{&url.Error{Op: "Post", URL: "http://x", Err: context.DeadlineExceeded}, true},
 		{&url.Error{Op: "Post", URL: "http://x", Err: &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}}, false},
-		{&url.Error{Op: "Post", URL: "https://x", Err: &net.OpError{Op: "remote error", Err: errors.New("tls: certificate required")}}, false},
-		{&url.Error{Op: "Post", URL: "https://x", Err: &net.OpError{Op: "proxyconnect", Net: "tcp", Err: &net.OpError{Op: "remote error", Err: errors.New("tls: certificate required")}}}, false},
 		{&url.Error{Op: "Post", URL: "http://x", Err: errors.New("stopped after 10 redirects")}, false},
 		{errors.New("other"), false},
 		{&url.Error{Op: "Post", URL: "http://x"}, false},
-		// The errors of net/http's HTTP/2 client, whose types aren't
-		// exported, by their messages.
-		{&url.Error{Op: "Post", URL: "https://x", Err: errors.New(`http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug=""`)}, true},
-		{&url.Error{Op: "Post", URL: "https://x", Err: errors.New("http2: Transport received Server's graceful shutdown GOAWAY")}, true},
-		{&url.Error{Op: "Post", URL: "https://x", Err: errors.New("stream error: stream ID 3; REFUSED_STREAM; received from peer")}, true},
-		{errors.Join(errors.New("x"), errors.New("stream error: stream ID 3; CANCEL; received from peer")), true},
-		{&url.Error{Op: "Post", URL: "https://x", Err: errors.New("stream error: stream ID 3; PROTOCOL_ERROR; received from peer")}, false},
-		{&url.Error{Op: "Post", URL: "https://x", Err: errors.New("stream error: stream ID 3; INTERNAL_ERROR")}, false},
-		{&url.Error{Op: "Post", URL: "https://x", Err: errors.New("http2: Transport received GOAWAY from server ErrCode:ENHANCE_YOUR_CALM")}, false},
 	} {
 		if got := transient(tc.err); got != tc.want {
 			t.Errorf("transient(%v) = %v, want %v", tc.err, got, tc.want)
 		}
-	}
-}
-
-// h2Server serves HTTP/2 by hand, so it can end requests as a server that
-// stops or restarts does: each request ends with the next of its actions,
-// "goaway", a GOAWAY that lets the request finish, then a closed
-// connection, "reset", a reset of its stream with INTERNAL_ERROR, or a 200
-// response.
-type h2Server struct {
-	mu      sync.Mutex
-	actions []string
-}
-
-func (s *h2Server) serve(_ *http.Server, c *tls.Conn, _ http.Handler) {
-	defer c.Close()
-	write := func(typ, flags byte, stream uint32, payload ...byte) {
-		h := append([]byte{byte(len(payload) >> 16), byte(len(payload) >> 8), byte(len(payload)), typ, flags}, 0, 0, 0, 0)
-		binary.BigEndian.PutUint32(h[5:], stream)
-		_, _ = c.Write(append(h, payload...))
-	}
-	// The client's preface, then the frames of its requests.
-	if _, err := io.ReadFull(c, make([]byte, 24)); err != nil {
-		return
-	}
-	write(0x4, 0, 0) // SETTINGS
-	for {
-		var h [9]byte
-		if _, err := io.ReadFull(c, h[:]); err != nil {
-			return
-		}
-		if _, err := io.CopyN(io.Discard, c, int64(h[0])<<16|int64(h[1])<<8|int64(h[2])); err != nil {
-			return
-		}
-		typ, flags, stream := h[3], h[4], binary.BigEndian.Uint32(h[5:])&(1<<31-1)
-		switch {
-		case typ == 0x4 && flags&0x1 == 0: // SETTINGS, acknowledged
-			write(0x4, 0x1, 0)
-		case typ <= 0x1 && flags&0x1 != 0: // DATA or HEADERS that end a request
-			s.mu.Lock()
-			action := s.actions[0]
-			s.actions = s.actions[1:]
-			s.mu.Unlock()
-			switch action {
-			case "goaway":
-				write(0x7, 0, 0, binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, stream), 0)...)
-				return
-			case "reset":
-				write(0x3, 0, stream, 0, 0, 0, 0x2)
-			default:
-				// HEADERS that end the stream, with :status 200 from HPACK's
-				// static table.
-				write(0x1, 0x5, stream, 0x88)
-			}
-		}
-	}
-}
-
-// TestTransientHTTP2 checks that a request an HTTP/2 server answers with a
-// GOAWAY and a closed connection, or with a reset of its stream, can be
-// retried, as when a Collector behind a load balancer restarts.
-func TestTransientHTTP2(t *testing.T) {
-	h2 := &h2Server{actions: []string{"reset", "goaway", "ok"}}
-	srv := httptest.NewUnstartedServer(http.NotFoundHandler())
-	srv.EnableHTTP2 = true
-	srv.Config.TLSNextProto = map[string]func(*http.Server, *tls.Conn, http.Handler){"h2": h2.serve}
-	srv.StartTLS()
-	t.Cleanup(srv.Close)
-	r := notch.NewRegistry()
-	notch.Must(r.Scope().Counter("c_total", "")).Inc()
-	e := mustExporter(t, r, Config{Endpoint: srv.URL + "/v1/metrics", Client: srv.Client()})
-	body := e.AppendRequest(nil)
-	for _, want := range []string{"stream error: stream ID 1; INTERNAL_ERROR; received from peer", "http2: server sent GOAWAY and closed the connection; LastStreamID=3"} {
-		if retry, _, err := e.send(t.Context(), body); !retry || !strings.Contains(fmt.Sprint(err), want) {
-			t.Errorf("got %v, retry %v, want %s to be retried", err, retry, want)
-		}
-	}
-	if _, _, err := e.send(t.Context(), body); err != nil {
-		t.Error(err)
 	}
 }

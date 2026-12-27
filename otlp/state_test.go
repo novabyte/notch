@@ -35,9 +35,8 @@ func TestEncodeStates(t *testing.T) {
 		e := newEncoder(nil, modulePath, "", time.Unix(0, 1))
 		check := func(step string, states int) {
 			t.Helper()
-			got, points := e.encode(context.Background(), nil, r, time.Unix(0, 2), false)
+			got, _ := e.encode(context.Background(), nil, r, time.Unix(0, 2), false)
 			want, _ := newEncoder(nil, modulePath, "", time.Unix(0, 1)).encode(context.Background(), nil, r, time.Unix(0, 2), false)
-			checkJSON(t, e, r, time.Unix(0, 2), got, points)
 			if !bytes.Equal(got, want) {
 				t.Errorf("%s: got\n%s\nwant\n%s", step, decodeRequest(t, got).render(), decodeRequest(t, want).render())
 			}
@@ -91,25 +90,18 @@ func BenchmarkStatesMemory(b *testing.B) {
 	for i := range n {
 		v.With(procedures[i], codes[i]).Inc()
 	}
-	for _, temporality := range []Temporality{Cumulative, Delta} {
-		b.Run(temporality.String(), func(b *testing.B) {
-			buf := make([]byte, 0, 2<<20)
-			var perSeries float64
-			for b.Loop() {
-				e := mustExporter(b, r, Config{Temporality: temporality})
-				buf = e.AppendRequest(buf[:0])
-				before := heapAlloc()
-				e.enc.states = newStates()
-				if e.enc.deltas != nil {
-					e.enc.deltas = newDeltas(true)
-				}
-				after := heapAlloc()
-				perSeries = (float64(before) - float64(after)) / n
-				runtime.KeepAlive(e)
-			}
-			b.ReportMetric(perSeries, "B/series")
-		})
+	buf := make([]byte, 0, 2<<20)
+	var perSeries float64
+	for b.Loop() {
+		e := mustExporter(b, r, Config{})
+		buf = e.AppendRequest(buf[:0])
+		before := heapAlloc()
+		e.enc.states = newStates()
+		after := heapAlloc()
+		perSeries = (float64(before) - float64(after)) / n
+		runtime.KeepAlive(e)
 	}
+	b.ReportMetric(perSeries, "B/series")
 	runtime.KeepAlive(procedures)
 	runtime.KeepAlive(codes)
 }

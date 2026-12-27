@@ -25,71 +25,6 @@ func TestEncodeAllocations(t *testing.T) {
 	if n := testing.AllocsPerRun(100, func() { buf = e.AppendRequest(buf[:0]) }); n != 0 {
 		t.Errorf("AppendRequest: %v allocations, want 0", n)
 	}
-	buf = e.AppendJSON(buf[:0])
-	if n := testing.AllocsPerRun(100, func() { buf = e.AppendJSON(buf[:0]) }); n != 0 {
-		t.Errorf("AppendJSON: %v allocations, want 0", n)
-	}
-	// The two encodings alternate without allocating.
-	if n := testing.AllocsPerRun(100, func() {
-		buf = e.AppendRequest(buf[:0])
-		buf = e.AppendJSON(buf[:0])
-	}); n != 0 {
-		t.Errorf("AppendRequest and AppendJSON: %v allocations, want 0", n)
-	}
-}
-
-// TestDeltaEncodeAllocations checks that, once the state of every series
-// exists, delta encodings and the commits of exports don't allocate, with
-// delta and low memory temporality (which sends the counter funcs and the
-// Go collector's counters cumulative).
-func TestDeltaEncodeAllocations(t *testing.T) {
-	if race.Enabled {
-		t.Skip("the race detector changes allocations")
-	}
-	for _, temporality := range []Temporality{Delta, LowMemory} {
-		t.Run(temporality.String(), func(t *testing.T) {
-			testDeltaEncodeAllocations(t, temporality)
-		})
-	}
-}
-
-func testDeltaEncodeAllocations(t *testing.T, temporality Temporality) {
-	r := allocRegistry(t)
-	e := mustExporter(t, r, Config{Temporality: temporality})
-	export := func() {
-		e.mu.Lock()
-		defer e.mu.Unlock()
-		e.buf, _ = e.enc.encode(context.Background(), e.buf[:0], r, time.Now(), true)
-		e.enc.deltas.commit()
-	}
-	exportJSON := func() {
-		e.mu.Lock()
-		defer e.mu.Unlock()
-		e.buf, _ = e.enc.encodeJSON(context.Background(), e.buf[:0], r, time.Now(), true)
-		e.enc.deltas.commit()
-	}
-	export()
-	if n := testing.AllocsPerRun(100, export); n != 0 {
-		t.Errorf("export: %v allocations, want 0", n)
-	}
-	exportJSON()
-	if n := testing.AllocsPerRun(100, exportJSON); n != 0 {
-		t.Errorf("JSON export: %v allocations, want 0", n)
-	}
-	buf := e.AppendRequest(nil)
-	if n := testing.AllocsPerRun(100, func() { buf = e.AppendRequest(buf[:0]) }); n != 0 {
-		t.Errorf("AppendRequest: %v allocations, want 0", n)
-	}
-	buf = e.AppendJSON(buf[:0])
-	if n := testing.AllocsPerRun(100, func() { buf = e.AppendJSON(buf[:0]) }); n != 0 {
-		t.Errorf("AppendJSON: %v allocations, want 0", n)
-	}
-	if n := testing.AllocsPerRun(100, func() {
-		export()
-		exportJSON()
-	}); n != 0 {
-		t.Errorf("alternating exports: %v allocations, want 0", n)
-	}
 }
 
 // allocRegistry returns a registry with a series of every kind, with and
@@ -196,37 +131,6 @@ func BenchmarkEncode(b *testing.B) {
 				buf = e.AppendRequest(buf[:0])
 			}
 		})
-		b.Run("OTLPDelta"+tc.name, func(b *testing.B) {
-			e := mustExporter(b, tc.reg, Config{Temporality: Delta})
-			buf, _ := e.enc.encode(context.Background(), nil, tc.reg, time.Now(), true)
-			e.enc.deltas.commit()
-			b.SetBytes(int64(len(buf)))
-			b.ReportAllocs()
-			for b.Loop() {
-				buf, _ = e.enc.encode(context.Background(), buf[:0], tc.reg, time.Now(), true)
-				e.enc.deltas.commit()
-			}
-		})
-		b.Run("JSON"+tc.name, func(b *testing.B) {
-			e := mustExporter(b, tc.reg, Config{})
-			buf := e.AppendJSON(nil)
-			b.SetBytes(int64(len(buf)))
-			b.ReportAllocs()
-			for b.Loop() {
-				buf = e.AppendJSON(buf[:0])
-			}
-		})
-		b.Run("JSONDelta"+tc.name, func(b *testing.B) {
-			e := mustExporter(b, tc.reg, Config{Temporality: Delta})
-			buf, _ := e.enc.encodeJSON(context.Background(), nil, tc.reg, time.Now(), true)
-			e.enc.deltas.commit()
-			b.SetBytes(int64(len(buf)))
-			b.ReportAllocs()
-			for b.Loop() {
-				buf, _ = e.enc.encodeJSON(context.Background(), buf[:0], tc.reg, time.Now(), true)
-				e.enc.deltas.commit()
-			}
-		})
 	}
 }
 
@@ -234,15 +138,15 @@ func BenchmarkEncode(b *testing.B) {
 // without a network.
 func BenchmarkExport(b *testing.B) {
 	r := benchRegistry()
-	for _, tc := range []struct{ name, protocol, compression string }{
-		{"Plain", "http/protobuf", "none"},
-		{"Gzip", "http/protobuf", "gzip"},
-		{"JSON", "http/json", "none"},
-		{"JSONGzip", "http/json", "gzip"},
+	for _, tc := range []struct {
+		name        string
+		compression Compression
+	}{
+		{"Plain", CompressionNone},
+		{"Gzip", CompressionGzip},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			e := mustExporter(b, r, Config{
-				Protocol:    tc.protocol,
 				Compression: tc.compression,
 				Client:      &http.Client{Transport: &stubTransport{status: http.StatusOK}},
 			})

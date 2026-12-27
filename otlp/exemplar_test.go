@@ -9,7 +9,6 @@ import (
 	"math"
 	"strings"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/novabyte/notch"
@@ -70,8 +69,7 @@ func TestEncodeExemplars(t *testing.T) {
 	notch.Must(r.Scope().Counter("untraced_total", "", notch.WithExemplars())).AddWithExemplar(1, notch.TraceContext{})
 
 	e := newEncoder(nil, modulePath, "", time.Unix(0, 100))
-	b, points := e.encode(context.Background(), nil, r, time.Unix(1, 0), false)
-	checkJSON(t, e, r, time.Unix(1, 0), b, points)
+	b, _ := e.encode(context.Background(), nil, r, time.Unix(1, 0), false)
 	req := decodeRequest(t, b)
 	req.normalizeStarts(t, 100, 100+uint64(sinceStart(r)))
 	req.normalizeExemplars(t, 100, 100+uint64(sinceStart(r)))
@@ -109,97 +107,4 @@ untraced_total sum temporality=2 monotonic ""
 	if got != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
-}
-
-// TestDeltaExemplars checks that with delta temporality an exemplar is sent
-// once, by the first export that succeeds after it was recorded.
-func TestDeltaExemplars(t *testing.T) {
-	r := notch.NewRegistry()
-	c := notch.Must(r.Scope().Counter("c_total", "", notch.WithExemplars()))
-	h := notch.Must(r.Scope().Histogram("h", "", []float64{1}, notch.WithExemplars()))
-	d := newDeltaTest(t, r, false)
-	exemplars := func(points map[string]point) string {
-		var s []string
-		for _, k := range []string{"c_total{}", "h{}"} {
-			for _, x := range points[k].exemplars {
-				trace, _, _ := strings.Cut(x, ":")
-				s = append(s, k+trace[:2])
-			}
-		}
-		return strings.Join(s, " ")
-	}
-
-	c.AddWithExemplar(1, traceContext(0x11, false))
-	h.ObserveWithExemplar(0.5, traceContext(0x22, false))
-	tick(r)
-	if got := exemplars(d.export(1)); got != "c_total{}11 h{}22" {
-		t.Errorf("first export: %q", got)
-	}
-	if got := exemplars(d.export(2)); got != "" {
-		t.Errorf("export without new exemplars: %q", got)
-	}
-	h.ObserveWithExemplar(2, traceContext(0x33, false))
-	tick(r)
-	if got := exemplars(d.encode(3, false)); got != "h{}33" {
-		t.Errorf("request: %q", got)
-	}
-	// A failed export's exemplars go with the next one.
-	if got := exemplars(d.encode(3, true)); got != "h{}33" {
-		t.Errorf("failed export: %q", got)
-	}
-	d.discard()
-	c.AddWithExemplar(2, traceContext(0x44, false))
-	tick(r)
-	if got := exemplars(d.export(4)); got != "c_total{}44 h{}33" {
-		t.Errorf("export after a failed one: %q", got)
-	}
-	if got := exemplars(d.export(5)); got != "" {
-		t.Errorf("export without new exemplars: %q", got)
-	}
-	// Cumulative temporality sends the latest exemplars every time.
-	b, _ := d.cumul.encode(context.Background(), nil, r, time.Unix(6, 0), false)
-	if got := exemplars(d.points(b)); got != "c_total{}44 h{}22 h{}33" {
-		t.Errorf("cumulative: %q", got)
-	}
-}
-
-// TestDeltaExemplarsSameTime checks that with delta temporality an
-// exemplar recorded at the time an export starts on the registry's clock,
-// as on Windows, whose clock moves on only every few milliseconds, goes
-// with the next export, whether it was recorded before the export or
-// after.
-func TestDeltaExemplarsSameTime(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		r := notch.NewRegistry()
-		c := notch.Must(r.Scope().Counter("c_total", "", notch.WithExemplars()))
-		d := newDeltaTest(t, r, false)
-		traces := func(points map[string]point) string {
-			var s []string
-			for _, x := range points["c_total{}"].exemplars {
-				s = append(s, x[:2])
-			}
-			return strings.Join(s, " ")
-		}
-
-		// In the bubble, the clock moves on only when the test sleeps.
-		c.AddWithExemplar(1, traceContext(0x11, false))
-		if got := traces(d.export(1)); got != "" {
-			t.Errorf("export at the time of the exemplar: %q, want it in the next", got)
-		}
-		time.Sleep(time.Millisecond)
-		if got := traces(d.export(2)); got != "11" {
-			t.Errorf("next export: %q, want 11", got)
-		}
-		c.AddWithExemplar(1, traceContext(0x22, false))
-		if got := traces(d.export(3)); got != "" {
-			t.Errorf("export at the time of the exemplar: %q, want it in the next", got)
-		}
-		time.Sleep(time.Millisecond)
-		if got := traces(d.export(4)); got != "22" {
-			t.Errorf("next export: %q, want 22", got)
-		}
-		if got := traces(d.export(5)); got != "" {
-			t.Errorf("export without new exemplars: %q", got)
-		}
-	})
 }

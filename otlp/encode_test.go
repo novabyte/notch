@@ -613,7 +613,6 @@ up gauge ""
 	if b2, _ := e.encode(context.Background(), b[:0], r, time.Unix(1, 0), false); string(b2) != string(b) {
 		t.Error("a second encoding into the same buffer differs")
 	}
-	checkJSON(t, e, r, time.Unix(1, 0), b, points)
 }
 
 // TestEncodeLarge covers lengths of two and three bytes, and the
@@ -647,7 +646,6 @@ func TestEncodeLarge(t *testing.T) {
 	if sum != 3000*2999/2 {
 		t.Errorf("sum of counters %d, want %d", sum, 3000*2999/2)
 	}
-	checkJSON(t, e, r, time.Unix(0, 2), b, points)
 }
 
 func TestNextField(t *testing.T) {
@@ -722,19 +720,26 @@ func TestUnits(t *testing.T) {
 			t.Errorf("%s: UCUM %q, which older Prometheus versions map to %q", unit, u, got)
 		}
 	}
-	for unit, want := range map[string]string{"seconds": "s", "ratio": "1", "kilobytes": "{kilobytes}", "tebibytes": "{tebibytes}", "cpu_seconds": "{cpu_seconds}", "items": "{items}", "Seconds": "{Seconds}"} {
-		f, _, ok := nextField(appendUnit(nil, metricUnit, unit))
-		if !ok || f.num != metricUnit || f.typ != wire.Bytes || string(f.data) != want {
-			t.Errorf("appendUnit(%q) = %q, want %q", unit, f.data, want)
+	for _, tc := range []struct{ unit, want string }{
+		{"seconds", "s"},
+		{"ratio", "1"},
+		{"kilobytes", "{kilobytes}"},
+		{"tebibytes", "{tebibytes}"},
+		{"cpu_seconds", "{cpu_seconds}"},
+		{"items", "{items}"},
+		{"Seconds", "{Seconds}"},
+	} {
+		f, _, ok := nextField(appendUnit(nil, metricUnit, tc.unit))
+		if !ok || f.num != metricUnit || f.typ != wire.Bytes || string(f.data) != tc.want {
+			t.Errorf("appendUnit(%q) = %q, want %q", tc.unit, f.data, tc.want)
 		}
 	}
 }
 
-// TestStartTimes checks the start time and time of every point, in
-// protobuf and in JSON, over two exports with each temporality, when the
-// wall clock the points' times come from is behind the starts of the
-// series, as for a series created just before an export with the wall
-// clock read to the microsecond, and when it's ahead:
+// TestStartTimes checks the start time and time of every point over two
+// exports, when the wall clock the points' times come from is behind the
+// starts of the series, as for a series created just before an export with
+// the wall clock read to the microsecond, and when it's ahead:
 //
 //   - A cumulative point keeps its series' start in every export: the wall
 //     clock time of the _created sample of an OpenMetrics scrape of the
@@ -742,9 +747,6 @@ func TestUnits(t *testing.T) {
 //     the series' creation time, or the start a collector gave, such as the
 //     process start. A counter func's has no _created sample, and starts at
 //     0, unknown. The point's time is raised to its start.
-//   - The first delta of a series starts at its series' start, or at 0 for a
-//     counter func, clamped to its time, and the next ones start where the
-//     last committed one ended. Each ends at the export's time.
 //   - A gauge's point has no start, and its time is the export's.
 //   - Exemplar times are within their point's.
 func TestStartTimes(t *testing.T) {
@@ -773,8 +775,6 @@ func TestStartTimes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := uint64(3)
-	addTestCollector(t, r, &n)
 	if err := collectors.RegisterGo(r.Scope()); err != nil {
 		t.Fatal(err)
 	}
@@ -791,98 +791,61 @@ func TestStartTimes(t *testing.T) {
 		t.Errorf("st_created %d, want %d", created["st_created"], want)
 	}
 	funcs := map[string]bool{"fn_total{}": true, "fnv_total{k=a}": true}
-	// The asynchronous counters, which LowMemory keeps cumulative.
-	async := map[string]bool{"fn_total{}": true, "fnv_total{k=a}": true, "st_total{}": true, "col_total{}": true, "colf_total{}": true, "colv_total{k=a}": true}
-	// Delta exports send the exemplars recorded before they started.
-	tick(r)
 	regStart, _ := link.Clock(r)
-	for _, tc := range []struct {
-		name        string
-		temporality Temporality
-		// nows are the times of the exports, after the registry's start.
-		nows [2]time.Duration
-	}{
-		{"Cumulative", Cumulative, [2]time.Duration{-334, time.Hour}},
-		{"Delta", Delta, [2]time.Duration{-time.Second, time.Hour}},
-		{"DeltaLate", Delta, [2]time.Duration{time.Hour, 2 * time.Hour}},
-		{"LowMemory", LowMemory, [2]time.Duration{-334, time.Hour}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			// Exporters encode from the registry's recorded start.
-			pb := mustExporter(t, r, Config{Temporality: tc.temporality}).enc
-			js := mustExporter(t, r, Config{Temporality: tc.temporality}).enc
-			prev := make(map[string]point)
-			for k, offset := range tc.nows {
-				now := regStart.Add(offset)
-				ns := uint64(now.UnixNano())
-				b, _ := pb.encode(t.Context(), nil, r, now, true)
-				j, _ := js.encodeJSON(t.Context(), nil, r, now, true)
-				if pb.deltas != nil {
-					pb.deltas.commit()
-					js.deltas.commit()
+	pb := mustExporter(t, r, Config{}).enc
+	for k, offset := range [2]time.Duration{-334, time.Hour} {
+		now := regStart.Add(offset)
+		ns := uint64(now.UnixNano())
+		b, _ := pb.encode(t.Context(), nil, r, now, true)
+		req := decodeRequest(t, b)
+		temporalities := make(map[string]uint64)
+		withCreated, exemplars := 0, 0
+		for _, m := range req.metrics {
+			for _, p := range m.points {
+				key := pointKey(m, p)
+				temporalities[key] = m.temporality
+				series, seriesStart := createdKey(m, p), uint64(0)
+				if m.data != "gauge" {
+					var ok bool
+					if seriesStart, ok = created[series]; ok == funcs[key] {
+						t.Fatalf("%s: _created sample %v, want it unless it's a counter func's", series, ok)
+					}
+					if ok {
+						withCreated++
+					}
 				}
-				for i, req := range []request{decodeRequest(t, b), decodeJSONRequest(t, j)} {
-					temporalities := make(map[string]uint64)
-					withCreated, exemplars := 0, 0
-					for _, m := range req.metrics {
-						for _, p := range m.points {
-							key := pointKey(m, p)
-							temporalities[key] = m.temporality
-							last, again := prev[fmt.Sprint(i, key)]
-							prev[fmt.Sprint(i, key)] = p
-							series, seriesStart := createdKey(m, p), uint64(0)
-							if m.data != "gauge" {
-								var ok bool
-								if seriesStart, ok = created[series]; ok == funcs[key] {
-									t.Fatalf("%s: _created sample %v, want it unless it's a counter func's", series, ok)
-								}
-								if ok {
-									withCreated++
-								}
-							}
-							var wantStart, wantTime uint64
-							switch {
-							case m.data == "gauge":
-								wantStart, wantTime = 0, ns
-							case m.temporality == protoDelta && again:
-								wantStart, wantTime = last.time, ns
-							case m.temporality == protoDelta:
-								wantStart, wantTime = min(seriesStart, ns), ns
-							default:
-								wantStart, wantTime = seriesStart, max(seriesStart, ns)
-							}
-							if p.start != wantStart || p.time != wantTime {
-								t.Errorf("%d, export %d at %d: %s: start %d and time %d, want %d and %d", i, k, ns, key, p.start, p.time, wantStart, wantTime)
-							}
-							for _, x := range p.exemplars {
-								exemplars++
-								if at := exemplarAt(t, x); at < p.start || at > p.time || ns < seriesStart && at != p.time {
-									t.Errorf("%d, export %d at %d: %s: exemplar %s, start %d, time %d", i, k, ns, key, x, p.start, p.time)
-								}
-							}
-						}
-					}
-					for _, key := range []string{"c_total{}", "cv_total{k=a}", "f_total{}", "h{}", "n{}", "g{}", "st_total{}", "colh{}", "fn_total{}", "fnv_total{k=a}", "col_total{}", "colf_total{}", "colv_total{k=a}"} {
-						want := uint64(protoDelta)
-						switch {
-						case key == "g{}":
-							want = 0
-						case tc.temporality == Cumulative, tc.temporality == LowMemory && async[key]:
-							want = protoCumulative
-						}
-						if got, ok := temporalities[key]; !ok || got != want {
-							t.Errorf("%d, export %d: %s: temporality %d (%v), want %d", i, k, key, got, ok, want)
-						}
-					}
-					if withCreated < 15 {
-						t.Errorf("%d, export %d: %d points with a _created sample, want 15 at least", i, k, withCreated)
-					}
-					if want := map[bool]int{true: 3, false: 0}[k == 0 || tc.temporality == Cumulative]; exemplars != want {
-						t.Errorf("%d, export %d: %d exemplars, want %d", i, k, exemplars, want)
+				var wantStart, wantTime uint64
+				if m.data == "gauge" {
+					wantStart, wantTime = 0, ns
+				} else {
+					wantStart, wantTime = seriesStart, max(seriesStart, ns)
+				}
+				if p.start != wantStart || p.time != wantTime {
+					t.Errorf("export %d at %d: %s: start %d and time %d, want %d and %d", k, ns, key, p.start, p.time, wantStart, wantTime)
+				}
+				for _, x := range p.exemplars {
+					exemplars++
+					if at := exemplarAt(t, x); at < p.start || at > p.time || ns < seriesStart && at != p.time {
+						t.Errorf("export %d at %d: %s: exemplar %s, start %d, time %d", k, ns, key, x, p.start, p.time)
 					}
 				}
 			}
-		})
+		}
+		for _, key := range []string{"c_total{}", "cv_total{k=a}", "f_total{}", "h{}", "n{}", "g{}", "st_total{}", "fn_total{}", "fnv_total{k=a}"} {
+			want := uint64(protoCumulative)
+			if key == "g{}" {
+				want = 0
+			}
+			if got, ok := temporalities[key]; !ok || got != want {
+				t.Errorf("export %d: %s: temporality %d (%v), want %d", k, key, got, ok, want)
+			}
+		}
+		if withCreated < 15 {
+			t.Errorf("export %d: %d points with a _created sample, want 15 at least", k, withCreated)
+		}
+		if exemplars != 3 {
+			t.Errorf("export %d: %d exemplars, want 3", k, exemplars)
+		}
 	}
 }
 
@@ -946,4 +909,36 @@ func exemplarAt(t *testing.T, x string) uint64 {
 		t.Fatalf("exemplar %s: %v", x, err)
 	}
 	return at
+}
+
+// TestEncodeUTF8Names checks that metric and label names of a registry
+// with UTF-8 names are sent as registered, neither validated nor escaped:
+// OTLP is UTF-8 native.
+func TestEncodeUTF8Names(t *testing.T) {
+	t.Parallel()
+	r := notch.NewRegistry(notch.WithUTF8Names())
+	api := r.Scope().Tagged(notch.Labels{"service.name": "api"})
+	notch.Must(api.CounterVec("http.server.requests_total", "Requests.", []string{"http.request.method", "a:b"})).With("GET", "x").Add(3)
+	notch.Must(r.Scope().Gauge(`花火 "odd" \name`, "")).Set(1)
+	notch.Must(r.Scope().Histogram("rpc.duration_seconds", "", []float64{1}, notch.WithUnit("seconds"))).Observe(0.5)
+
+	e := newEncoder(map[string]string{"service.name": "test"}, modulePath, "v1.2.3", time.Unix(0, 100))
+	b, points := e.encode(t.Context(), nil, r, time.Unix(1, 0), false)
+	if points != 3 {
+		t.Errorf("%d points, want 3", points)
+	}
+	req := decodeRequest(t, b)
+	req.normalizeStarts(t, 100, 100+uint64(sinceStart(r)))
+	want := `resource service.name=test
+scope github.com/novabyte/notch v1.2.3
+http.server.requests_total sum temporality=2 monotonic "Requests."
+  {service.name=api,http.request.method=GET,a:b=x} start=100 time=1000000000 int 3
+rpc.duration_seconds histogram unit=s temporality=2 ""
+  {} start=100 time=1000000000 count=1 sum=0.5 buckets=[1 0] bounds=[1]
+花火 "odd" \name gauge ""
+  {} start=0 time=1000000000 double 1
+`
+	if got := req.render(); got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
 }

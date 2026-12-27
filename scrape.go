@@ -144,14 +144,12 @@ func (f *family) fill(lf *link.Family) {
 	lf.LabelNames = f.labelNames
 	lf.Bounds = f.bounds
 	lf.Func = f.kind == kindCounterFunc || f.kind == kindGaugeFunc
-	lf.Collector = f.collector
 	lf.NoStart = f.noStart
 	lf.Native = f.hasNative
 }
 
 func (f *family) fillSeries(ls *link.Series, s *series) {
 	ls.LabelValues = s.values
-	ls.Ref = s
 	switch f.kind {
 	case kindCounter:
 		ls.Uint = s.counter().Value()

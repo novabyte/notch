@@ -406,7 +406,7 @@ func (s *Scope) registerAll(specs []link.Spec) ([]any, error) {
 	}
 	out := make([]any, len(fams))
 	for i, f := range fams {
-		if len(specs[i].LabelNames) > 0 {
+		if len(specs[i].LabelNames) > 0 || specs[i].Vec {
 			v := newView(f, s.values)
 			if s.reg.discard {
 				v.discard = s.reg.discardSeries(f)

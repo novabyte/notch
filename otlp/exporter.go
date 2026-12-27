@@ -7,13 +7,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/tls"
 	"fmt"
 	"io"
-	"log/slog"
-	"net"
 	"net/http"
-	"os"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -32,44 +28,54 @@ const protobufContentType = "application/x-protobuf"
 // of every metric.
 const modulePath = "github.com/novabyte/notch"
 
-// Config configures an Exporter. NewExporter combines it with the
-// OpenTelemetry environment variables, which it reads for the fields left
-// at their zero values; see the package documentation. The environment
-// configures an Exporter, but never creates one.
+// Compression is the HTTP request body compression of an Exporter.
+// The zero value is CompressionNone.
+type Compression uint8
+
+const (
+	// CompressionNone sends uncompressed request bodies, the default.
+	CompressionNone Compression = iota
+	// CompressionGzip compresses request bodies with gzip.
+	CompressionGzip
+)
+
+// String returns the name of c.
+func (c Compression) String() string {
+	switch c {
+	case CompressionNone:
+		return "none"
+	case CompressionGzip:
+		return "gzip"
+	}
+	return "Compression(" + strconv.Itoa(int(c)) + ")"
+}
+
+// Config configures an Exporter.
 type Config struct {
 	// Endpoint is the URL metrics are posted to, used as is, such as
 	// http://localhost:4318/v1/metrics for an OpenTelemetry Collector, or
 	// http://localhost:9090/api/v1/otlp/v1/metrics for Prometheus. The
-	// default is http://localhost:4318/v1/metrics. With it, NewExporter
-	// doesn't read the environment's endpoint and protocol, nor its headers
-	// and certificates, unless EnvCredentials is set.
+	// default is http://localhost:4318/v1/metrics.
 	Endpoint string
-	// Protocol is "http/protobuf", the default, to send OTLP's binary
-	// protobuf encoding, or "http/json" for its JSON encoding, which is
-	// bigger and slower but readable. Without Endpoint, the environment's
-	// protocol applies when Protocol is left empty; with it, it doesn't.
-	Protocol string
 	// Header holds headers added to every request, such as Authorization.
-	// They replace the headers of the environment with the same names (see
-	// EnvCredentials). The Exporter sets Content-Type and Content-Encoding
-	// itself, replacing theirs.
+	// The Exporter sets Content-Type and Content-Encoding itself,
+	// replacing theirs.
 	Header http.Header
 	// Resource holds the attributes of the resource the metrics describe.
-	// They replace the attributes of the environment with the same keys.
-	// Without service.name, it's "unknown_service:" and the name of the
-	// executable (or "unknown_service" if that's unknown), as in the
-	// OpenTelemetry SDKs.
+	// Without service.name, it defaults to "unknown_service:" and the name
+	// of the executable (or "unknown_service" if that's unknown), as in
+	// the OpenTelemetry SDKs.
 	Resource map[string]string
-	// Compression is "gzip" or "none", the default.
-	Compression string
+	// Compression chooses request body compression. The default is
+	// CompressionNone.
+	Compression Compression
 	// MaxRequestSize is the largest an export's request body may be before
 	// compression, in bytes, such as the limit of an endpoint. An export
 	// whose request is larger fails without sending it, with an error
-	// wrapping ErrRequestTooLarge, and with delta temporality the next
-	// successful export sends its changes. Encoding can stop early. This
-	// is not a memory limit: the exporter also keeps per-series state,
-	// scratch space and reusable buffers. It doesn't limit AppendRequest
-	// or AppendJSON. 0, the default, means no limit.
+	// wrapping ErrRequestTooLarge. Encoding can stop early. This is not a
+	// memory limit: the exporter also keeps cached attributes, scratch
+	// space and reusable buffers. It doesn't limit AppendRequest. 0, the
+	// default, means no limit.
 	MaxRequestSize int
 	// Timeout applies once an export gets its turn, including the wait
 	// for the registry and any retries. It defaults to 10 seconds. A
@@ -82,76 +88,16 @@ type Config struct {
 	// first after one Interval, so the endpoint gets the metrics of a
 	// program from its start.
 	ExportAtStart bool
-	// Temporality chooses the sums and histograms sent as deltas rather
-	// than cumulative values. The default is Cumulative.
-	Temporality Temporality
 	// Client sends the requests. Without it, NewExporter makes a client of
-	// its own, on http.DefaultTransport or, if the environment variables
-	// set certificates, a clone of it with them (see the package
-	// documentation), which doesn't follow redirects: a redirect is an
-	// export that failed with its status. With Client, NewExporter doesn't
-	// read those variables, and Client's CheckRedirect applies; the
-	// default one follows redirects, sending the headers of Header to the
-	// new location if it's on the same domain, and turning the POST into a
-	// GET for a 301, 302 or 303.
+	// its own on http.DefaultTransport that doesn't follow redirects: a
+	// redirect is an export that failed with its status. With Client, its
+	// CheckRedirect applies.
 	Client *http.Client
-	// EnvCredentials makes NewExporter read the headers and certificates
-	// of the environment variables with Endpoint set too. They're meant for
-	// the environment's endpoint, so without it, an Endpoint set in code
-	// doesn't get them, such as a token of OTEL_EXPORTER_OTLP_HEADERS meant
-	// for a deployment's Collector. Without Endpoint, it changes nothing.
-	EnvCredentials bool
-	// Getenv reads the environment variables. Without it, NewExporter
-	// calls os.Getenv. A function that returns "" for every key makes
-	// NewExporter ignore the environment, as tests and programs configured
-	// in code alone may want, and one that reads a map configures the
-	// Exporter as those variables would.
-	Getenv func(key string) string
 }
 
-// Temporality is the aggregation temporality of the sums and histograms an
-// Exporter sends, the preference of
-// OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE. Gauges have none.
-// The zero value is unset: NewExporter reads the variable, then defaults
-// to Cumulative.
-type Temporality uint8
-
-// The temporalities. In the terms of the OpenTelemetry specification,
-// counters, float counters and histograms are synchronous instruments,
-// and counter funcs and the counters of the collectors package
-// asynchronous counters, since they're read from their sources when
-// collected. OpenTelemetry has no asynchronous histograms, so the
-// collectors' histograms count as synchronous.
-const (
-	// Cumulative sends every sum and histogram with its totals since the
-	// start of its series.
-	Cumulative Temporality = iota + 1
-	// Delta sends every sum and histogram as its changes since the
-	// previous export: counters, float counters, counter funcs, the
-	// collectors' counters and histograms.
-	Delta
-	// LowMemory sends counters, float counters and histograms (the
-	// collectors' too) as deltas, and counter funcs and the collectors'
-	// counters as cumulative sums, without keeping their values.
-	LowMemory
-)
-
-// String returns the value of the environment variable for t.
-func (t Temporality) String() string {
-	switch t {
-	case Cumulative:
-		return "cumulative"
-	case Delta:
-		return "delta"
-	case LowMemory:
-		return "lowmemory"
-	}
-	return "Temporality(" + strconv.Itoa(int(t)) + ")"
-}
-
-// An Exporter pushes the metrics of a registry to an OTLP/HTTP endpoint
-// in the binary protobuf encoding or in JSON. It's safe for concurrent
-// use; exports are serialized.
+// An Exporter pushes the cumulative metrics of a registry to an OTLP/HTTP
+// endpoint in the binary protobuf encoding. It's safe for concurrent use;
+// exports are serialized.
 type Exporter struct {
 	reg      *notch.Registry
 	endpoint string
@@ -160,10 +106,8 @@ type Exporter struct {
 	timeout  time.Duration
 	interval time.Duration
 	gzip     bool
-	// json is set to send the JSON encoding.
-	json    bool
-	atStart bool
-	maxSize int
+	atStart  bool
+	maxSize  int
 
 	// shut is set by Shutdown, and life is canceled with it, which stops
 	// Run and ends the waits before the retries of the exports in
@@ -180,9 +124,6 @@ type Exporter struct {
 	// asked Run to export again at the earliest, in Unix nanoseconds, or 0
 	// once a request succeeded.
 	notBefore atomic.Int64
-	// transport is the one NewExporter made for certificates from the
-	// environment, if it made one, whose idle connections Shutdown closes.
-	transport *http.Transport
 
 	// mu guards enc. sem holds a token while an export runs, which guards
 	// the buffers of the request, and open counts the bodies reading them
@@ -202,6 +143,9 @@ func (g gate) Lock()   { g <- struct{}{} }
 func (g gate) Unlock() { <-g }
 
 func (g gate) LockContext(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	select {
 	case g <- struct{}{}:
 		return true
@@ -215,30 +159,16 @@ func (g gate) LockContext(ctx context.Context) bool {
 	}
 }
 
-// NewExporter returns an Exporter of the metrics of reg, configured by cfg
-// and the environment variables, read with cfg.Getenv or os.Getenv. Its
-// error wraps notch.ErrInvalid if reg is nil or if, in cfg, the endpoint
-// isn't an http or https URL, the protocol isn't http/protobuf or
-// http/json, a header's name or value is invalid, the timeout, interval
-// or maximum request size is negative, the compression isn't gzip or
-// none, or the temporality isn't one of the constants. An invalid
-// environment variable isn't an error: NewExporter ignores it with a
-// warning, logged by slog.Warn (see the package documentation).
+// NewExporter returns an Exporter of the metrics of reg, configured by cfg.
+// Its error wraps notch.ErrInvalid if reg is nil or if, in cfg, the
+// endpoint isn't an http or https URL, a header's name or value is invalid,
+// the timeout, interval or maximum request size is negative, or the
+// compression isn't one of the Compression constants.
 func NewExporter(reg *notch.Registry, cfg Config) (*Exporter, error) {
-	getenv := cfg.Getenv
-	if getenv == nil {
-		getenv = os.Getenv
-	}
-	return newExporter(reg, cfg, environment{getenv: getenv, warn: slog.Warn})
-}
-
-// newExporter is NewExporter with the environment env, whatever
-// cfg.Getenv.
-func newExporter(reg *notch.Registry, cfg Config, env environment) (*Exporter, error) {
 	if reg == nil {
 		return nil, fmt.Errorf("%w: nil registry", notch.ErrInvalid)
 	}
-	s, err := resolve(cfg, env)
+	s, err := resolve(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -250,7 +180,6 @@ func newExporter(reg *notch.Registry, cfg Config, env environment) (*Exporter, e
 		timeout:  s.timeout,
 		interval: s.interval,
 		gzip:     s.gzip,
-		json:     s.json,
 		atStart:  cfg.ExportAtStart,
 		maxSize:  cfg.MaxRequestSize,
 		mu:       make(gate, 1),
@@ -260,11 +189,7 @@ func newExporter(reg *notch.Registry, cfg Config, env environment) (*Exporter, e
 	version := moduleVersion()
 	e.life, e.stop = context.WithCancel(context.Background())
 	e.abort, e.abortRun = context.WithCancel(context.Background())
-	if e.json {
-		e.header.Set("Content-Type", jsonContentType)
-	} else {
-		e.header.Set("Content-Type", protobufContentType)
-	}
+	e.header.Set("Content-Type", protobufContentType)
 	if e.header.Get("User-Agent") == "" {
 		e.header.Set("User-Agent", userAgent(version))
 	}
@@ -285,18 +210,11 @@ func newExporter(reg *notch.Registry, cfg Config, env environment) (*Exporter, e
 			e.header["Idempotency-Key"] = nil
 		}
 		e.client = &http.Client{CheckRedirect: noRedirect}
-		if s.tls != nil {
-			e.transport = tlsTransport(s.tls, http.DefaultTransport)
-			e.client.Transport = e.transport
-		}
 	}
 	// The registry's recorded start, rather than a reading of the clock
 	// less the time since it, so start times are those of scrapes.
 	start, _ := link.Clock(reg)
 	e.enc = newEncoder(s.resource, modulePath, version, start)
-	if s.temporality != Cumulative {
-		e.enc.deltas = newDeltas(s.temporality == Delta)
-	}
 	return e, nil
 }
 
@@ -313,43 +231,6 @@ func userAgent(v string) string {
 		return "novabyte-notch-otlp"
 	}
 	return "novabyte-notch-otlp/" + strings.TrimPrefix(v, "v")
-}
-
-// tlsTransport returns a clone of base, http.DefaultTransport, whose TLS
-// configuration is a clone of its own with the trusted certificates and
-// client certificate of c, those the environment sets, or if a program
-// replaced it with another kind of round tripper, a transport with the
-// settings of the original http.DefaultTransport and c.
-func tlsTransport(c *tls.Config, base http.RoundTripper) *http.Transport {
-	t, ok := base.(*http.Transport)
-	if ok {
-		t = t.Clone()
-	} else {
-		t = &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
-			DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          100,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: time.Second,
-		}
-	}
-	// Clone cloned the TLS configuration too.
-	tc := t.TLSClientConfig
-	if tc == nil {
-		tc = new(tls.Config)
-	}
-	if c.RootCAs != nil {
-		tc.RootCAs = c.RootCAs
-	}
-	if len(c.Certificates) > 0 {
-		// It would replace the client certificate.
-		tc.GetClientCertificate = nil
-		tc.Certificates = c.Certificates
-	}
-	t.TLSClientConfig = tc
-	return t
 }
 
 // moduleVersion returns the version of this module the program was built
@@ -383,18 +264,12 @@ func buildVersion(bi *debug.BuildInfo) string {
 
 // AppendRequest appends the metrics of the registry to b as an OTLP
 // ExportMetricsServiceRequest in the binary protobuf encoding, and returns
-// the extended buffer, whatever the protocol of Export. It scrapes the
-// registry as Registry.AppendText does, and with a large enough buffer it
-// doesn't allocate either, once every series has its state (see the
-// package documentation). It suits other transports, such as OTLP/gRPC.
-// The request isn't byte for byte what a protobuf library would encode,
-// since the lengths of large messages are padded, but protobuf parsers
-// read it the same.
-//
-// With delta temporality, it sends the changes since the last successful
-// Export, and later deltas don't count from its values: calling it again
-// sends the same changes and the new ones, and so does the next Export.
-// So it can't send deltas on its own; it shows what Export would send.
+// the extended buffer. It scrapes the registry as Registry.AppendText does,
+// and with a large enough buffer it doesn't allocate either, once every
+// labeled series has its cached attributes. It suits other transports,
+// such as OTLP/gRPC. The request isn't byte for byte what a protobuf
+// library would encode, since the lengths of large messages are padded,
+// but protobuf parsers read it the same.
 func (e *Exporter) AppendRequest(b []byte) []byte {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -402,36 +277,16 @@ func (e *Exporter) AppendRequest(b []byte) []byte {
 	return b
 }
 
-// AppendJSON is AppendRequest in OTLP's JSON encoding, whatever the
-// protocol of Export: it appends the request on one line, without a line
-// feed, so a program writes a JSON Lines file, as OpenTelemetry's file
-// exporter does, by appending "\n" to each. It's what Export sends with
-// the protocol http/json, and it doesn't allocate in the same conditions.
-// With delta temporality too, it shows what Export would send, as
-// AppendRequest does.
-func (e *Exporter) AppendJSON(b []byte) []byte {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	b, _ = e.enc.encodeJSON(context.Background(), b, e.reg, time.Now(), false)
-	return b
-}
-
 // Export pushes the metrics of the registry once. It sends nothing if no
 // family has a series.
 //
-// It retries a request that failed to connect, lost its connection (an
-// HTTP/2 GOAWAY or stream reset of the server too) or got a 429, 502, 503
-// or 504 response, the status codes the OTLP specification says to retry,
-// after the delay the response's Retry-After header asks for, or else an
-// exponential backoff with jitter that starts at about a second. It
-// doesn't retry other responses, such as a 408. It stops when the next
-// attempt wouldn't start before the timeout or the deadline of ctx, or
-// without either, 5 minutes after its first attempt. A failed export isn't
-// carried over to the next one: cumulative values make the next export
-// send the totals, and deltas count from the values of the last successful
-// export, so the next one covers the gap. With deltas, an export that got
-// a *PartialSuccessError counts as successful (see the package
-// documentation).
+// It retries a request that failed to connect, lost its connection, timed
+// out or got a 429, 502, 503 or 504 response, the status codes the OTLP
+// specification says to retry, after the delay the response's Retry-After
+// header asks for, or else an exponential backoff with jitter that starts
+// at about a second. It doesn't retry other responses, such as a 408. It
+// stops when the next attempt wouldn't start before the timeout or the
+// deadline of ctx, or without either, 5 minutes after its first attempt.
 //
 // The error is a *StatusError if the endpoint answered with a status other
 // than 2xx, and a *PartialSuccessError if it accepted the request but
@@ -445,9 +300,9 @@ func (e *Exporter) AppendJSON(b []byte) []byte {
 //
 // Exports are serialized. If ctx is done while waiting for another
 // export, the encoder or the registry, Export returns an error wrapping
-// ctx.Err() without sending a request or advancing deltas. Export
-// is also how to flush: it sends the latest values when it's called, and
-// returns once the endpoint has answered.
+// ctx.Err() without sending a request. Export is also how to flush: it
+// sends the latest values when it's called, and returns once the endpoint
+// has answered.
 func (e *Exporter) Export(ctx context.Context) error {
 	_, err := e.export(ctx, false)
 	return err
@@ -485,6 +340,9 @@ func (e *Exporter) Run(ctx context.Context, onError func(error)) error {
 	}
 	defer e.running.Store(false)
 	if e.atStart {
+		if ctx.Err() != nil {
+			return nil
+		}
 		e.runExport(ctx, time.Now(), onError)
 	}
 	t := time.NewTicker(e.interval)
@@ -543,12 +401,8 @@ func (e *Exporter) runExport(ctx context.Context, now time.Time, onError func(er
 // progress, and waits for those exports to end, unless ctx is done first:
 // it then returns an error wrapping ctx's, without exporting, and cancels
 // the request of Run in progress, if any. Then it exports as Export does,
-// with ctx and Config.Timeout, and returns the error of that export, so
-// with delta temporality, it sends the changes since the last successful
-// export. Last, it closes the idle connections of the transport
-// NewExporter made for certificates from the environment, if it made one,
-// and leaves http.DefaultTransport and a Config.Client's alone. After it,
-// Export, Run and Shutdown do nothing, and Export and Shutdown return
+// with ctx and Config.Timeout, and returns the error of that export. After
+// it, Export, Run and Shutdown do nothing, and Export and Shutdown return
 // ErrShutdown.
 func (e *Exporter) Shutdown(ctx context.Context) error {
 	if !e.shut.CompareAndSwap(false, true) {
@@ -557,8 +411,5 @@ func (e *Exporter) Shutdown(ctx context.Context) error {
 	e.stop()
 	defer e.abortRun()
 	_, err := e.export(ctx, true)
-	if e.transport != nil {
-		e.transport.CloseIdleConnections()
-	}
 	return err
 }

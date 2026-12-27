@@ -28,8 +28,8 @@ var ErrRequestTooLarge = errors.New("notch: otlp: request too large")
 type StatusError struct {
 	// StatusCode is the status code of the response.
 	StatusCode int
-	// Message is the message of the google.rpc.Status in the response, in
-	// protobuf or JSON, or else the start of the response.
+	// Message is the message of the google.rpc.Status in the response,
+	// or else the start of the response.
 	Message string
 	// RetryAfter is the delay in the Retry-After header, or 0.
 	RetryAfter time.Duration

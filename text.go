@@ -178,7 +178,7 @@ func (r *Registry) appendExposition(ctx context.Context, b []byte, lb *lazyBuffe
 		}
 		// ls is the registry's, so it's only touched under the scrape's
 		// slot, and it keeps no series of this scrape alive.
-		ls.LabelValues, ls.Ref = nil, nil
+		ls.LabelValues = nil
 	})
 	if !ok {
 		return b, false

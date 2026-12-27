@@ -55,7 +55,7 @@ func NewDiscard(opts ...RegistryOption) *Scope {
 		root Scope
 	})
 	r := &d.reg
-	r.registryOptions.init(opts)
+	r.init(opts)
 	r.root = &d.root
 	r.root.reg = r
 	r.seed = maphash.MakeSeed()

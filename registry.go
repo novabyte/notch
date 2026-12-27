@@ -130,7 +130,7 @@ func NewRegistry(opts ...RegistryOption) *Registry {
 		collectors:    make(map[string]*collector),
 		scrapeSlot:    make(chan struct{}, 1),
 	}
-	r.registryOptions.init(opts)
+	r.init(opts)
 	r.root = &Scope{reg: r}
 	return r
 }
