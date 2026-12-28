@@ -270,8 +270,8 @@ func TestUnregisterFunc(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if u, err := r.Scope().GaugeFunc("f", "Help.", func() float64 { return 2 }); !errors.Is(err, ErrConflict) || u != nil {
-		t.Fatalf("second GaugeFunc: %v", err)
+	if u, err2 := r.Scope().GaugeFunc("f", "Help.", func() float64 { return 2 }); !errors.Is(err2, ErrConflict) || u != nil {
+		t.Fatalf("second GaugeFunc: %v", err2)
 	}
 	unregister()
 	unregister()
@@ -287,10 +287,10 @@ func TestUnregisterFunc(t *testing.T) {
 	}
 	// The family stays registered.
 	unregister()
-	if _, err := r.Scope().GaugeFunc("f", "Other help.", func() float64 { return 3 }); !errors.Is(err, ErrConflict) {
+	if _, err = r.Scope().GaugeFunc("f", "Other help.", func() float64 { return 3 }); !errors.Is(err, ErrConflict) {
 		t.Errorf("GaugeFunc with other help after unregister: %v", err)
 	}
-	if _, err := r.Scope().CounterFunc("f", "Help.", func() float64 { return 3 }); err == nil {
+	if _, err = r.Scope().CounterFunc("f", "Help.", func() float64 { return 3 }); err == nil {
 		t.Error("CounterFunc of a gauge func's name succeeded")
 	}
 
@@ -300,7 +300,7 @@ func TestUnregisterFunc(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Scope().CounterFunc("app_ticks_total", "", func() float64 { return 5 }); !errors.Is(err, ErrConflict) {
+	if _, err = r.Scope().CounterFunc("app_ticks_total", "", func() float64 { return 5 }); !errors.Is(err, ErrConflict) {
 		t.Errorf("CounterFunc of the same full name: %v", err)
 	}
 	unregister()

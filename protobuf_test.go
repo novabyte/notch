@@ -295,7 +295,13 @@ func TestProtoNegativeTimestamp(t *testing.T) {
 	} {
 		b := r.appendProtoTimestamp(nil, pbCounterCreated, tc.created)
 		var got string
-		pbFields(b, nil, func(f pbField) { got = decodeTimestamp(f.data) })
+		if err := pbFields(b, nil, func(f pbField) error {
+			var err error
+			got, err = decodeTimestamp(f.data)
+			return err
+		}); err != nil {
+			t.Fatalf("created %d: %v", tc.created, err)
+		}
 		if got != tc.want {
 			t.Errorf("created %d: %s, want %s", tc.created, got, tc.want)
 		}

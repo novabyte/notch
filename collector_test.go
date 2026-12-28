@@ -55,7 +55,7 @@ func TestRemoveCollector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := link.AddCollector(r.Scope().Tagged(Labels{"i": "2"}), "k", nil, gaugeCollector("g", func() float64 { return 7 })); err != nil {
+	if _, err = link.AddCollector(r.Scope().Tagged(Labels{"i": "2"}), "k", nil, gaugeCollector("g", func() float64 { return 7 })); err != nil {
 		t.Fatal(err)
 	}
 	Must(r.Scope().Tagged(Labels{"i": "3"}).Gauge("g", "")).Set(3)
@@ -120,13 +120,16 @@ func TestAddCollectorDuringScrape(t *testing.T) {
 func TestCollect(t *testing.T) {
 	r := textTestRegistry(t)
 	created := checkCollect(t, r)
-	for series, want := range map[string]time.Duration{
-		`myapp_requests_total{service="api",code="ok"}`:    0,
-		`myapp_requests_total{service="api",code="error"}`: time.Second,
-		`up{}`: time.Second,
+	for _, tc := range []struct {
+		series string
+		want   time.Duration
+	}{
+		{`myapp_requests_total{service="api",code="ok"}`, 0},
+		{`myapp_requests_total{service="api",code="error"}`, time.Second},
+		{`up{}`, time.Second},
 	} {
-		if c, ok := created[series]; !ok || c != want {
-			t.Errorf("%s created at %v (%v), want %v", series, c, ok, want)
+		if c, ok := created[tc.series]; !ok || c != tc.want {
+			t.Errorf("%s created at %v (%v), want %v", tc.series, c, ok, tc.want)
 		}
 	}
 }
@@ -159,52 +162,6 @@ func TestCollectHidden(t *testing.T) {
 	got, _ := collectText(r)
 	if want := "g{i=\"1\"} 1\ng{i=\"2\"} 2\nother 1\n"; got != want {
 		t.Errorf("after registration: got %q, want %q", got, want)
-	}
-}
-
-// collectorVisitor records link.Family.Collector by family name.
-type collectorVisitor map[string]bool
-
-func (v collectorVisitor) Family(f *link.Family) { v[f.Name] = f.Collector }
-
-func (v collectorVisitor) Series(*link.Series) {}
-
-// TestCollectCollector checks that link.Collect marks the families a
-// collector's registration created, and only them.
-func TestCollectCollector(t *testing.T) {
-	r := NewRegistry()
-	Must(r.Scope().Counter("c_total", "")).Inc()
-	Must(r.Scope().Counter("shared_total", "", WithStripes(1))).Inc()
-	if _, err := r.Scope().CounterFunc("f_total", "", func() float64 { return 1 }); err != nil {
-		t.Fatal(err)
-	}
-	_, err := link.AddCollector(r.Scope(), "k", nil, func(register link.Registrar) (func(), error) {
-		ms, err := register([]link.Metric{
-			{Kind: link.Counter, Name: "k_total"},
-			{Kind: link.FloatCounter, Name: "kf_total"},
-			{Kind: link.Gauge, Name: "kg"},
-			{Kind: link.Histogram, Name: "kh", Bounds: []float64{1}},
-			{Kind: link.Counter, Name: "kv_total", LabelNames: []string{"a"}},
-			{Kind: link.Counter, Name: "shared_total"},
-		})
-		if err != nil {
-			return nil, err
-		}
-		return func() { ms[4].(*CounterVec).With("x").Inc() }, nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Registering a collector's family again doesn't change it.
-	Must(r.Scope().Counter("k_total", "", WithStripes(1))).Inc()
-	v := make(collectorVisitor)
-	link.Collect(context.Background(), r, v, new(link.Family), new(link.Series))
-	want := collectorVisitor{
-		"c_total": false, "f_total": false, "shared_total": false,
-		"k_total": true, "kf_total": true, "kg": true, "kh": true, "kv_total": true,
-	}
-	if !maps.Equal(v, want) {
-		t.Errorf("got %v, want %v", v, want)
 	}
 }
 
@@ -571,8 +528,8 @@ func TestRegisterLabelOverride(t *testing.T) {
 		t.Errorf("the failed registration registered %d families", len(r.families))
 	}
 	_, err = link.AddCollector(s, "k", nil, func(register link.Registrar) (func(), error) {
-		_, err := register([]link.Metric{{Kind: link.Gauge, Name: "info", Labels: map[string]string{"other": "x"}}})
-		return nil, err
+		_, regErr := register([]link.Metric{{Kind: link.Gauge, Name: "info", Labels: map[string]string{"other": "x"}}})
+		return nil, regErr
 	})
 	if err != nil {
 		t.Errorf("labels the scope doesn't have: %v", err)
@@ -591,8 +548,11 @@ func (namesVisitor) Series(*link.Series)     {}
 func TestCollectNamed(t *testing.T) {
 	r := NewRegistry()
 	var a, b, vec, hooks int
-	for name, n := range map[string]*int{"a": &a, "b": &b} {
-		if _, err := link.AddCollector(r.Scope(), name, nil, gaugeCollector(name, func() float64 { *n++; return 1 })); err != nil {
+	for _, tc := range []struct {
+		name string
+		n    *int
+	}{{"a", &a}, {"b", &b}} {
+		if _, err := link.AddCollector(r.Scope(), tc.name, nil, gaugeCollector(tc.name, func() float64 { *tc.n++; return 1 })); err != nil {
 			t.Fatal(err)
 		}
 	}

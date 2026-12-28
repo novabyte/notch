@@ -21,6 +21,7 @@ func scrapeOpenMetrics(r *Registry, created bool) string {
 // openMetricsTestRegistry returns the registry TestAppendOpenMetrics and
 // TestAppendOpenMetrics2 read.
 func openMetricsTestRegistry(t *testing.T) *Registry {
+	t.Helper()
 	r := NewRegistry()
 	now := fakeClock(r)
 	r.startUnixNano = 1_700_000_000_000_000_000

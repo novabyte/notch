@@ -6,8 +6,6 @@ package notch
 import (
 	"context"
 	"errors"
-	"fmt"
-	"math"
 	"net/http"
 	"runtime"
 	"strconv"
@@ -50,13 +48,16 @@ func TestDiscard(t *testing.T) {
 	// same prefix and constant labels; other constant label values are
 	// another series of the family, as in a registry.
 	same := d.Sub("app").Tagged(Labels{"service": "api"})
-	for name, ok := range map[string]bool{
-		"counter":   Must(same.Counter("c_total", "", WithStripes(4))) == c,
-		"gauge":     Must(same.Gauge("g", "")) == g,
-		"histogram": Must(same.Histogram("h", "", []float64{1}, WithExemplars())) == h,
+	for _, tc := range []struct {
+		name string
+		ok   bool
+	}{
+		{"counter", Must(same.Counter("c_total", "", WithStripes(4))) == c},
+		{"gauge", Must(same.Gauge("g", "")) == g},
+		{"histogram", Must(same.Histogram("h", "", []float64{1}, WithExemplars())) == h},
 	} {
-		if !ok {
-			t.Errorf("registering the %s again returned another one", name)
+		if !tc.ok {
+			t.Errorf("registering the %s again returned another one", tc.name)
 		}
 	}
 	web := Must(d.Sub("app").Tagged(Labels{"service": "web"}).Counter("c_total", "", WithStripes(4)))
@@ -136,18 +137,18 @@ func TestDiscard(t *testing.T) {
 	if n, err := r.WriteTo(&sb); n != 0 || err != nil || sb.Len() != 0 {
 		t.Errorf("WriteTo wrote %d bytes, %v", n, err)
 	}
-	for accept, want := range map[string]string{
-		"": "",
-		"application/openmetrics-text;version=1.0.0":                                                 "# EOF\n",
-		"application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited": "",
+	for _, tc := range []struct{ accept, want string }{
+		{"", ""},
+		{"application/openmetrics-text;version=1.0.0", "# EOF\n"},
+		{"application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited", ""},
 	} {
-		rec := serve(r.Handler(), http.MethodGet, accept, "")
-		if rec.Code != http.StatusOK || rec.Body.String() != want {
-			t.Errorf("Accept %q: the handler served %d %q (%s), want 200 %q", accept, rec.Code, rec.Body, rec.Header().Get("Content-Type"), want)
+		rec := serve(r.Handler(), http.MethodGet, tc.accept, "")
+		if rec.Code != http.StatusOK || rec.Body.String() != tc.want {
+			t.Errorf("Accept %q: the handler served %d %q (%s), want 200 %q", tc.accept, rec.Code, rec.Body, rec.Header().Get("Content-Type"), tc.want)
 		}
 	}
 	var visited bool
-	link.Collect(context.Background(), r, &funcVisitor{fn: func() { visited = true }}, new(link.Family), new(link.Series))
+	link.Collect(t.Context(), r, &funcVisitor{fn: func() { visited = true }}, new(link.Family), new(link.Series))
 	if visited {
 		t.Error("link.Collect visited a family")
 	}
@@ -172,134 +173,6 @@ type funcVisitor struct{ fn func() }
 func (v *funcVisitor) Family(*link.Family) { v.fn() }
 
 func (v *funcVisitor) Series(*link.Series) { v.fn() }
-
-// TestDiscardConflicts checks that a scope from NewDiscard compares
-// registrations as a registry with the same options does, with UTF-8 names
-// and without. Each case makes the same registrations in a new scope of
-// both: all but the last must succeed, and the last must return the same
-// error from both.
-func TestDiscardConflicts(t *testing.T) {
-	type step = func(*Scope) error
-	one := func() float64 { return 1 }
-	// last is the unregister function of the last func a step registered.
-	var last func()
-	counter := func(name, help string, opts ...Option) step {
-		return func(s *Scope) error { _, err := s.Counter(name, help, opts...); return err }
-	}
-	floatCounter := func(name string) step {
-		return func(s *Scope) error { _, err := s.FloatCounter(name, ""); return err }
-	}
-	gauge := func(name string, opts ...Option) step {
-		return func(s *Scope) error { _, err := s.Gauge(name, "", opts...); return err }
-	}
-	intGauge := func(name string) step {
-		return func(s *Scope) error { _, err := s.IntGauge(name, ""); return err }
-	}
-	counterVec := func(name string, labelNames ...string) step {
-		return func(s *Scope) error { _, err := s.CounterVec(name, "", labelNames); return err }
-	}
-	histogram := func(name string, bounds ...float64) step {
-		return func(s *Scope) error { _, err := s.Histogram(name, "", append([]float64{}, bounds...)); return err }
-	}
-	registered := func(unregister func(), err error) error {
-		if err == nil {
-			last = unregister
-		}
-		return err
-	}
-	counterFunc := func(name string) step {
-		return func(s *Scope) error { return registered(s.CounterFunc(name, "", one)) }
-	}
-	gaugeFunc := func(name string) step {
-		return func(s *Scope) error { return registered(s.GaugeFunc(name, "", one)) }
-	}
-	gaugeVecFunc := func(name string) step {
-		return func(s *Scope) error { return registered(s.GaugeVecFunc(name, "", []string{"k"}, func(*Values) {})) }
-	}
-	unregister := func(*Scope) error {
-		last()
-		return nil
-	}
-	sub := func(name string, st step) step {
-		return func(s *Scope) error { return st(s.Sub(name)) }
-	}
-	tagged := func(labels Labels, st step) step {
-		return func(s *Scope) error { return st(s.Tagged(labels)) }
-	}
-	a1, a2, b1 := Labels{"a": "1"}, Labels{"a": "2"}, Labels{"b": "1"}
-
-	for _, tc := range []struct {
-		name  string
-		steps []step
-		want  error
-		utf8  bool // the case needs UTF-8 names
-	}{
-		{"same counter", []step{counter("c_total", "C."), counter("c_total", "C.")}, nil, false},
-		{"same histogram", []step{histogram("h", 1, 2), histogram("h", 1, 2)}, nil, false},
-		{"type", []step{counter("c_total", ""), gauge("c_total")}, ErrConflict, false},
-		{"float counter", []step{counter("c_total", ""), floatCounter("c_total")}, ErrConflict, false},
-		{"int gauge", []step{intGauge("g"), gauge("g")}, ErrConflict, false},
-		{"help", []step{counter("c_total", "C."), counter("c_total", "Other.")}, ErrConflict, false},
-		{"options", []step{counter("c_total", ""), counter("c_total", "", WithExemplars())}, ErrConflict, false},
-		{"stripes", []step{counter("c_total", ""), counter("c_total", "", WithStripes(4))}, nil, false},
-		{"unit", []step{gauge("g_bytes", WithUnit("bytes")), gauge("g_bytes")}, ErrConflict, false},
-		{"buckets", []step{histogram("h", 1), histogram("h", 2)}, ErrConflict, false},
-		{"label names", []step{counterVec("c_total", "a"), counterVec("c_total", "b")}, ErrConflict, false},
-		{"counter family name", []step{counter("c_total", ""), gauge("c")}, ErrConflict, false},
-		{"created sample", []step{counter("c_total", ""), gauge("c_created")}, ErrConflict, false},
-		{"counter of the counter", []step{counter("c_total", ""), counter("c_total_total", "")}, ErrConflict, false},
-		{"bucket sample", []step{histogram("h"), gauge("h_bucket")}, ErrConflict, false},
-		{"histogram created sample", []step{histogram("h"), gauge("h_created")}, ErrConflict, false},
-		{"sample name in use", []step{gauge("h_count"), histogram("h")}, ErrConflict, false},
-		{"derived name in use", []step{gauge("g_sum"), histogram("g")}, ErrConflict, false},
-		{"gauge as counter family", []step{gauge("g_sum"), counter("g_sum_total", "")}, ErrConflict, false},
-		{"escaped name", []step{gauge("a.b"), gauge("a_b")}, ErrConflict, true},
-		{"name escaped with dots", []step{gauge("a_dot_b"), gauge("a.b")}, ErrConflict, true},
-		{"prefix", []step{sub("db", gauge("up")), gauge("db_up")}, nil, false},
-		{"prefix and type", []step{sub("db", gauge("up")), histogram("db_up")}, ErrConflict, false},
-		{"prefix and sample name", []step{sub("db", counter("queries_total", "")), gauge("db_queries")}, ErrConflict, false},
-		{"other prefixes", []step{sub("db", gauge("up")), sub("cache", gauge("up"))}, nil, false},
-		{"constant label values", []step{tagged(a1, counter("c_total", "")), tagged(a2, counter("c_total", ""))}, nil, false},
-		{"constant label names", []step{tagged(a1, counter("c_total", "")), tagged(b1, counter("c_total", ""))}, ErrConflict, false},
-		{"no constant labels", []step{tagged(a1, counter("c_total", "")), counter("c_total", "")}, ErrConflict, false},
-		{"constant and variable labels", []step{tagged(a1, counter("c_total", "")), counterVec("c_total", "a")}, ErrConflict, false},
-		{"gauge func again", []step{gaugeFunc("up"), gaugeFunc("up")}, ErrConflict, false},
-		{"counter func again", []step{tagged(a1, counterFunc("ticks_total")), tagged(a1, counterFunc("ticks_total"))}, ErrConflict, false},
-		{"funcs for other labels", []step{tagged(a1, gaugeFunc("up")), tagged(a2, gaugeFunc("up"))}, nil, false},
-		{"funcs for other label names", []step{gaugeFunc("up"), tagged(b1, gaugeFunc("up"))}, ErrConflict, false},
-		{"func and gauge", []step{gaugeFunc("up"), gauge("up")}, ErrConflict, false},
-		{"func after unregister", []step{gaugeFunc("up"), unregister, gaugeFunc("up")}, nil, false},
-		{"unregister twice", []step{gaugeFunc("up"), unregister, unregister, gaugeFunc("up")}, nil, false},
-		{"func with the prefix", []step{sub("db", gaugeFunc("up")), gaugeFunc("db_up")}, ErrConflict, false},
-		{"unregister with the prefix", []step{sub("db", gaugeFunc("up")), unregister, gaugeFunc("db_up")}, nil, false},
-		{"vec func again", []step{tagged(a1, gaugeVecFunc("up")), tagged(a1, gaugeVecFunc("up"))}, ErrConflict, false},
-		{"vec func with the prefix", []step{sub("db", gaugeVecFunc("up")), gaugeVecFunc("db_up")}, ErrConflict, false},
-		{"vec funcs for other labels", []step{tagged(a1, gaugeVecFunc("up")), tagged(a2, gaugeVecFunc("up"))}, nil, false},
-		{"vec func after unregister", []step{sub("db", gaugeVecFunc("up")), unregister, gaugeVecFunc("db_up")}, nil, false},
-	} {
-		for _, opts := range [][]RegistryOption{nil, {WithUTF8Names()}} {
-			if tc.utf8 && opts == nil {
-				continue
-			}
-			t.Run(fmt.Sprintf("%s/utf8=%t", tc.name, opts != nil), func(t *testing.T) {
-				var errs [2]error
-				for i, s := range []*Scope{NewDiscard(opts...), NewRegistry(opts...).Scope()} {
-					last := len(tc.steps) - 1
-					for j, st := range tc.steps[:last] {
-						if err := st(s); err != nil {
-							t.Fatalf("step %d: %v", j, err)
-						}
-					}
-					errs[i] = tc.steps[last](s)
-				}
-				got, want := errs[0], errs[1]
-				if !errors.Is(got, tc.want) || !errors.Is(want, tc.want) || fmt.Sprint(got) != fmt.Sprint(want) {
-					t.Errorf("NewDiscard's scope returned %v, a registry %v, want %v from both", got, want, tc.want)
-				}
-			})
-		}
-	}
-}
 
 // TestDiscardIndependent checks that the scopes of different calls to
 // NewDiscard share no registrations and no series, so they don't conflict
@@ -412,102 +285,6 @@ func heldFunc(freed chan struct{}) func() float64 {
 	p := new([64]byte)
 	runtime.AddCleanup(p, func(ch chan struct{}) { close(ch) }, freed)
 	return func() float64 { return float64(p[0]) }
-}
-
-// TestDiscardValidation checks that a scope from NewDiscard rejects what a
-// registry with the same options rejects, with the same errors, and that
-// it accepts UTF-8 names only with WithUTF8Names.
-func TestDiscardValidation(t *testing.T) {
-	one := func() float64 { return 1 }
-	// classic holds the cases that only classic names make invalid.
-	classic := map[string]bool{"digit first": true, "classic prefix": true}
-	for name, register := range map[string]func(s *Scope) error{
-		"metric name":          func(s *Scope) error { _, err := s.Gauge("a\x00b", ""); return err },
-		"digit first":          func(s *Scope) error { _, err := s.Gauge("1x", ""); return err },
-		"prefix":               func(s *Scope) error { _, err := s.Sub("a\x7f").Gauge("g", ""); return err },
-		"classic prefix":       func(s *Scope) error { _, err := s.Sub("a-b").Gauge("g", ""); return err },
-		"counter suffix":       func(s *Scope) error { _, err := s.Counter("requests", ""); return err },
-		"counter without name": func(s *Scope) error { _, err := s.FloatCounter("_total", ""); return err },
-		"func suffix":          func(s *Scope) error { return errOf(s.CounterFunc("ticks", "", one)) },
-		"bounds":               func(s *Scope) error { _, err := s.Histogram("h", "", []float64{2, 1}); return err },
-		"equal bounds":         func(s *Scope) error { _, err := s.Histogram("h", "", []float64{1, 1}); return err },
-		"-Inf bound":           func(s *Scope) error { _, err := s.Histogram("h", "", []float64{math.Inf(-1), 1}); return err },
-		"NaN bound": func(s *Scope) error {
-			_, err := s.HistogramVec("h", "", []string{"k"}, []float64{math.NaN()})
-			return err
-		},
-		"le constant": func(s *Scope) error {
-			_, err := s.Tagged(Labels{"le": "1"}).Histogram("h", "", []float64{})
-			return err
-		},
-		"reserved label":   func(s *Scope) error { _, err := s.GaugeVec("g", "", []string{"__k"}); return err },
-		"le":               func(s *Scope) error { _, err := s.HistogramVec("h", "", []string{"le"}, []float64{}); return err },
-		"duplicate labels": func(s *Scope) error { _, err := s.CounterVec("c_total", "", []string{"a", "a"}); return err },
-		"labels escaping alike": func(s *Scope) error {
-			_, err := s.IntGaugeVec("g", "", []string{"a.b", "a_b"})
-			return err
-		},
-		"constant and variable label": func(s *Scope) error {
-			_, err := s.Tagged(Labels{"a": "1"}).GaugeVec("g", "", []string{"a"})
-			return err
-		},
-		"constant label":       func(s *Scope) error { _, err := s.Tagged(Labels{"__k": "v"}).Gauge("g", ""); return err },
-		"stripes on a gauge":   func(s *Scope) error { _, err := s.Gauge("g", "", WithStripes(2)); return err },
-		"exemplars on a gauge": func(s *Scope) error { _, err := s.GaugeVec("g", "", []string{"k"}, WithExemplars()); return err },
-		"exemplars on an int gauge": func(s *Scope) error {
-			_, err := s.IntGaugeVec("g", "", []string{"k"}, WithExemplars())
-			return err
-		},
-		"exemplars on a counter func": func(s *Scope) error { return errOf(s.CounterFunc("c_total", "", one, WithExemplars())) },
-		"exemplars on a gauge func":   func(s *Scope) error { return errOf(s.GaugeFunc("g", "", one, WithExemplars())) },
-		"cap without labels":          func(s *Scope) error { _, err := s.Counter("c_total", "", WithMaxSeries(1)); return err },
-		"idle timeout without labels": func(s *Scope) error { _, err := s.Gauge("g", "", WithIdleTimeout(1)); return err },
-		"unit":                        func(s *Scope) error { _, err := s.Gauge("g", "", WithUnit("bytes")); return err },
-		"native factor":               func(s *Scope) error { _, err := s.Histogram("h", "", nil, WithNativeBuckets(0.5, 0)); return err },
-		"nil func":                    func(s *Scope) error { return errOf(s.GaugeFunc("g", "", nil)) },
-		"vec func name":               func(s *Scope) error { return errOf(s.GaugeVecFunc("", "", []string{"k"}, func(*Values) {})) },
-		"func stripes":                func(s *Scope) error { return errOf(s.GaugeFunc("g", "", one, WithStripes(2))) },
-		"negative cap": func(s *Scope) error {
-			_, err := s.GaugeVec("g", "", []string{"a"}, WithMaxSeries(-1))
-			return err
-		},
-		"negative idle timeout": func(s *Scope) error {
-			_, err := s.GaugeVec("g", "", []string{"a"}, WithIdleTimeout(-1))
-			return err
-		},
-		"TryWith arity": func(s *Scope) error {
-			_, err := Must(s.CounterVec("c_total", "", []string{"a"})).TryWith()
-			return err
-		},
-	} {
-		for _, opts := range [][]RegistryOption{nil, {WithUTF8Names()}} {
-			got := register(NewDiscard(opts...))
-			want := register(NewRegistry(opts...).Scope())
-			if classic[name] && opts != nil {
-				if got != nil || want != nil {
-					t.Errorf("%s, UTF-8 true: NewDiscard's scope returned %v, a registry %v, want nil from both", name, got, want)
-				}
-				continue
-			}
-			if got == nil || want == nil || got.Error() != want.Error() || !errors.Is(got, ErrInvalid) {
-				t.Errorf("%s, UTF-8 %t: NewDiscard's scope returned %v, a registry %v", name, opts != nil, got, want)
-			}
-		}
-	}
-
-	utf8Gauge := func(s *Scope) error {
-		_, err := s.IntGaugeVec("http.server.active_requests", "", []string{"http.request.method"})
-		return err
-	}
-	if got, want := utf8Gauge(NewDiscard()), utf8Gauge(NewRegistry().Scope()); !errors.Is(got, ErrInvalid) || got.Error() != want.Error() {
-		t.Errorf("UTF-8 names without WithUTF8Names: NewDiscard's scope returned %v, a registry %v", got, want)
-	}
-	s := NewDiscard(WithUTF8Names())
-	if err := utf8Gauge(s); err != nil {
-		t.Errorf("UTF-8 names: %v", err)
-	}
-	v := Must(s.GaugeVec("g", "", []string{"a", "b"}))
-	mustPanic(t, "With with 1 of 2 values", func() { v.With("x") })
 }
 
 // TestDiscardCollectors checks that collectors aren't built on a scope

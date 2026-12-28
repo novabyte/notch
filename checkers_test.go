@@ -15,6 +15,56 @@ import (
 	"unicode/utf8"
 )
 
+const (
+	om2MinSchema  = -4
+	om2MaxSchema  = 8
+	om2MaxSpanGap = 2
+)
+
+var (
+	omClassicMetricRe = regexp.MustCompile(`^[a-zA-Z_:][a-zA-Z0-9_:]*$`)
+	omClassicLabelRe  = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+)
+
+func omClassicRune(r rune, i int, label bool) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '_' || r >= '0' && r <= '9' && i > 0 || r == ':' && !label
+}
+
+func omClassicName(name string, label bool) bool {
+	if label {
+		return omClassicLabelRe.MatchString(name)
+	}
+	return omClassicMetricRe.MatchString(name)
+}
+
+func omValidUTF8Name(name string) bool {
+	if name == "" || !utf8.ValidString(name) {
+		return false
+	}
+	for _, r := range name {
+		if r < 0x20 || (r >= 0x7f && r < 0xa0) {
+			return false
+		}
+	}
+	return true
+}
+
+func omCanonicalFloat(v float64) string {
+	switch {
+	case math.IsNaN(v):
+		return "NaN"
+	case math.IsInf(v, 1):
+		return "+Inf"
+	case math.IsInf(v, -1):
+		return "-Inf"
+	}
+	s := strconv.FormatFloat(v, 'g', -1, 64)
+	if !strings.ContainsAny(s, ".eE") {
+		s += ".0"
+	}
+	return s
+}
+
 // unescape reverses the escaping of a label value (quote set) or a help
 // text, and reports whether s was escaped as the text format requires.
 func unescape(s string, quote bool) (string, bool) {
@@ -154,11 +204,11 @@ func (fs *omFamilies) metadata(line string, c omLineChecker) error {
 		if fs.meta != "TYPE,UNIT," {
 			return errors.New("UNIT not right after TYPE")
 		}
-		if value == "" || !validMetricName("a"+value) {
+		if value == "" || !omClassicMetricRe.MatchString("a"+value) {
 			return fmt.Errorf("unit %q", value)
 		}
 		// In OpenMetrics 2.0, a counter's family has the counter's name.
-		if !strings.HasSuffix(name, "_"+value) && !(fs.om2 && fs.typ == "counter" && strings.HasSuffix(name, "_"+value+"_total")) {
+		if !strings.HasSuffix(name, "_"+value) && (!fs.om2 || fs.typ != "counter" || !strings.HasSuffix(name, "_"+value+"_total")) {
 			return fmt.Errorf("family %s doesn't end with its unit %s", name, value)
 		}
 	case "HELP":
@@ -202,7 +252,7 @@ func (fs *omFamilies) sampleName(line string) (name string, labels []string, res
 		return "", nil, "", errors.New("sample without a name")
 	}
 	name, rest = line[:i], line[i:]
-	if !validMetricName(name) {
+	if !omClassicMetricRe.MatchString(name) {
 		return "", nil, "", fmt.Errorf("metric name %q", name)
 	}
 	if rest[0] == '{' {
@@ -323,7 +373,7 @@ func (c *omChecker) sample(line string) error {
 		if err != nil || math.IsNaN(b) {
 			return fmt.Errorf("le %q", le)
 		}
-		if canonical := string(appendOpenMetricsFloat(nil, b)); le != canonical {
+		if canonical := omCanonicalFloat(b); le != canonical {
 			return fmt.Errorf("le %q isn't canonical (%s)", le, canonical)
 		}
 		n, err := strconv.ParseUint(value, 10, 64)
@@ -449,20 +499,20 @@ func omName(s string, label bool) (name, rest string, ok bool) {
 			return "", "", false
 		}
 		name, ok = unescape(q[:end], true)
-		if !ok || !validUTF8Name(name) || classicName(name, label) || label && strings.HasPrefix(name, "__") {
+		if !ok || !omValidUTF8Name(name) || omClassicName(name, label) || label && strings.HasPrefix(name, "__") {
 			return "", "", false
 		}
 		return name, q[end+1:], true
 	}
 	end := 0
-	for end < len(s) && classicRune(rune(s[end]), end, label) {
+	for end < len(s) && omClassicRune(rune(s[end]), end, label) {
 		end++
 	}
 	name = s[:end]
 	if label {
-		return name, s[end:], validLabelName(name)
+		return name, s[end:], omClassicLabelRe.MatchString(name) && !strings.HasPrefix(name, "__")
 	}
-	return name, s[end:], validMetricName(name)
+	return name, s[end:], omClassicMetricRe.MatchString(name)
 }
 
 // omNumber reports whether s is a number of the ABNF, in this package's
@@ -662,7 +712,7 @@ func om2Histogram(value string, exemplars []float64) error {
 
 	if _, native := fields["schema"]; native {
 		schema, err := strconv.Atoi(fields["schema"])
-		if err != nil || strconv.Itoa(schema) != fields["schema"] || schema < minSchema || schema > maxSchema {
+		if err != nil || strconv.Itoa(schema) != fields["schema"] || schema < om2MinSchema || schema > om2MaxSchema {
 			return fmt.Errorf("schema %q", fields["schema"])
 		}
 		if zt := fields["zero_threshold"]; !om2Float(zt) || omFloat(zt) < 0 || math.IsInf(omFloat(zt), 0) || math.IsNaN(omFloat(zt)) {
@@ -760,7 +810,7 @@ func om2Spans(spans, counts string) (uint64, error) {
 	for i, span := range strings.Split(spans, ",") {
 		o, l, _ := strings.Cut(span, ":")
 		offset, err := strconv.Atoi(o)
-		if err != nil || strconv.Itoa(offset) != o || i > 0 && offset <= maxSpanGap {
+		if err != nil || strconv.Itoa(offset) != o || i > 0 && offset <= om2MaxSpanGap {
 			return 0, fmt.Errorf("span %q: offset %q", spans, o)
 		}
 		length, ok := om2Uint(l)
@@ -776,8 +826,8 @@ func om2Spans(spans, counts string) (uint64, error) {
 			if zeros = zeros + 1; n != 0 {
 				zeros = 0
 			}
-			if zeros > maxSpanGap {
-				return 0, fmt.Errorf("spans %q cover more than %d empty buckets in %q", spans, maxSpanGap, counts)
+			if zeros > om2MaxSpanGap {
+				return 0, fmt.Errorf("spans %q cover more than %d empty buckets in %q", spans, om2MaxSpanGap, counts)
 			}
 		}
 		covered += int(length)
@@ -808,7 +858,7 @@ func om2Uint(s string) (uint64, bool) {
 // with a point or an exponent, or +Inf, -Inf or NaN.
 func om2Float(s string) bool {
 	v, err := strconv.ParseFloat(s, 64)
-	return err == nil && omNumber(s) && string(appendOpenMetricsFloat(nil, v)) == s
+	return err == nil && omNumber(s) && omCanonicalFloat(v) == s
 }
 
 // om2Timestamp reports whether s is a finite timestamp without an

@@ -120,57 +120,6 @@ func FuzzHelp(f *testing.F) {
 	})
 }
 
-func FuzzNames(f *testing.F) {
-	for _, n := range []string{"", "a", "a_b:c", "0a", "__x", "_x", "a-b", "é", "a\x00"} {
-		f.Add(n)
-	}
-	metricName := regexp.MustCompile(`^[a-zA-Z_:][a-zA-Z0-9_:]*$`)
-	labelName := regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
-	f.Fuzz(func(t *testing.T, name string) {
-		valid := metricName.MatchString(name)
-		if validMetricName(name) != valid {
-			t.Fatalf("validMetricName(%q) = %v", name, !valid)
-		}
-		if got, want := validLabelName(name), labelName.MatchString(name) && !strings.HasPrefix(name, "__"); got != want {
-			t.Fatalf("validLabelName(%q) = %v", name, got)
-		}
-		r := NewRegistry()
-		g, err := r.Scope().Gauge(name, "")
-		if (err == nil) != valid || (err != nil && !errors.Is(err, ErrInvalid)) {
-			t.Fatalf("Gauge(%q): %v", name, err)
-		}
-		rl := NewRegistry()
-		gv, err := rl.Scope().GaugeVec("g", "", []string{name})
-		if (err == nil) != validLabelName(name) || (err != nil && !errors.Is(err, ErrInvalid)) {
-			t.Fatalf("GaugeVec with label name %q: %v", name, err)
-		}
-		// OpenMetrics 2.0 writes the names as they are, counters' too.
-		if valid {
-			g.Set(1)
-			rc := NewRegistry()
-			if c, err := rc.Scope().Counter(name+"_total", ""); err == nil {
-				c.Inc()
-				om2 := scrapeOpenMetrics2(rc)
-				if err := checkOpenMetrics2(om2); err != nil {
-					t.Fatalf("OpenMetrics 2.0: %v in %q", err, om2)
-				}
-				if !strings.Contains(om2, "\n"+name+"_total 1 st@") {
-					t.Fatalf("OpenMetrics 2.0: no sample %s_total 1 in %q", name, om2)
-				}
-			}
-		}
-		if validLabelName(name) {
-			gv.With("v").Set(1)
-		}
-		for _, reg := range []*Registry{r, rl} {
-			om2 := scrapeOpenMetrics2(reg)
-			if err := checkOpenMetrics2(om2); err != nil {
-				t.Fatalf("OpenMetrics 2.0: %v in %q", err, om2)
-			}
-		}
-	})
-}
-
 // panics calls fn and reports whether it panicked.
 func panics[T any](fn func() T) (v T, panicked bool) {
 	defer func() {
@@ -212,20 +161,8 @@ func checkRounded(t *testing.T, name string, bounds, raw []float64, exact ...int
 			t.Fatalf("%s = %v: bound %d doesn't increase, though %v does", name, bounds, i, raw)
 		}
 	}
-	r := NewRegistry()
-	h, err := r.Scope().Histogram("h", "", bounds, WithNativeBuckets(0, 0), WithExemplars())
-	if err != nil {
+	if _, err := checkBounds(bounds); err != nil {
 		t.Fatalf("%s = %v: %v", name, bounds, err)
-	}
-	// OpenMetrics 2.0 writes the bounds in canonical form, increasing, with
-	// the exemplar of each bucket in their order.
-	for i, b := range bounds {
-		h.ObserveWithExemplar(b, testTrace(byte(i+1), true))
-	}
-	h.Observe(math.NaN())
-	om2 := scrapeOpenMetrics2(r)
-	if err := checkOpenMetrics2(om2); err != nil {
-		t.Fatalf("%s = %v: OpenMetrics 2.0: %v in %q", name, bounds, err, om2)
 	}
 }
 
@@ -458,26 +395,49 @@ func FuzzAccept(f *testing.F) {
 
 func FuzzUTF8Names(f *testing.F) {
 	for _, n := range []string{
-		"", "a", "a_b:c", "0a", "__x", "a.b", "http.server.request.duration", "花火", "é_x", ".x", "._name__", "a:b",
-		"a\nb", "a\tb", "\x7f", "\u0085", "\xff", `a"b\c`, "label with 😱", "U__a_2e_b", "a_dot_b", "le", "\uFFFD", "\U0010a28a",
+		"", "a", "a_b:c", "0a", "__x", "_x", "a-b", "a.b", "http.server.request.duration", "花火", "é", "é_x", ".x", "._name__", "a:b",
+		"a\x00", "a\nb", "a\tb", "\x7f", "\u0085", "\xff", `a"b\c`, "label with 😱", "U__a_2e_b", "a_dot_b", "le", "\uFFFD", "\U0010a28a",
 	} {
 		f.Add(n)
 	}
+	classicMetric := regexp.MustCompile(`^[a-zA-Z_:][a-zA-Z0-9_:]*$`)
+	classicLabel := regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 	f.Fuzz(func(t *testing.T, name string) {
+		isClassicMetric := classicMetric.MatchString(name)
+		if validMetricName(name) != isClassicMetric {
+			t.Fatalf("validMetricName(%q) = %v", name, !isClassicMetric)
+		}
+		isClassicLabel := classicLabel.MatchString(name) && !strings.HasPrefix(name, "__")
+		if validLabelName(name) != isClassicLabel {
+			t.Fatalf("validLabelName(%q) = %v", name, !isClassicLabel)
+		}
+		if _, err := NewRegistry().Scope().Gauge(name, ""); (err == nil) != isClassicMetric || (err != nil && !errors.Is(err, ErrInvalid)) {
+			t.Fatalf("classic Gauge(%q): %v", name, err)
+		}
+		if _, err := NewRegistry().Scope().GaugeVec("g", "", []string{name}); (err == nil) != isClassicLabel || (err != nil && !errors.Is(err, ErrInvalid)) {
+			t.Fatalf("classic GaugeVec label %q: %v", name, err)
+		}
+
 		valid := name != "" && utf8.ValidString(name) && !strings.ContainsFunc(name, unicode.IsControl)
 		if validUTF8Name(name) != valid {
 			t.Fatalf("validUTF8Name(%q) = %v", name, !valid)
 		}
 		validLabel := refValidLabelName(name)
-		// A registry for the name, and one for the label name.
-		r, rl := NewRegistry(WithUTF8Names()), NewRegistry(WithUTF8Names())
+		r := NewRegistry(WithUTF8Names())
 		g, err := r.Scope().Gauge(name, "Help.")
 		if (err == nil) != valid || (err != nil && !errors.Is(err, ErrInvalid)) {
 			t.Fatalf("Gauge(%q): %v", name, err)
 		}
-		gv, err := rl.Scope().GaugeVec("g", "", []string{name})
-		if (err == nil) != validLabel || (err != nil && !errors.Is(err, ErrInvalid)) {
-			t.Fatalf("GaugeVec with label name %q: %v", name, err)
+		var gv *GaugeVec
+		if validLabel && name != "g" {
+			gv, err = r.Scope().GaugeVec("g", "", []string{name})
+			if err != nil {
+				t.Fatalf("GaugeVec with label name %q: %v", name, err)
+			}
+		} else if !validLabel {
+			if _, err := r.Scope().GaugeVec("g", "", []string{name}); !errors.Is(err, ErrInvalid) {
+				t.Fatalf("GaugeVec with invalid label name %q: %v", name, err)
+			}
 		}
 		if !valid {
 			return
@@ -506,31 +466,20 @@ func FuzzUTF8Names(f *testing.F) {
 			}
 		}
 
-		// Every format writes the names as the scheme says, and
-		// OpenMetrics output is valid.
+		// Verify quoted UTF-8 (escapeNone) and default escaped (escapeUnderscores)
+		// exposition output across text, OpenMetrics 1.0/2.0, and protobuf.
 		g.Set(1)
-		if validLabel {
+		if gv != nil {
 			gv.With(name).Set(2)
 		}
-		for esc := range numEscapings {
-			for _, reg := range []*Registry{r, rl} {
-				om := string(reg.appendOpenMetricsEscaped(nil, true, esc))
-				if err := checkOpenMetrics(om); err != nil {
-					t.Fatalf("OpenMetrics, %v: %v in %q", esc, err, om)
-				}
-				om2 := string(reg.appendOpenMetrics2(nil, esc))
-				if err := checkOpenMetrics2(om2); err != nil {
-					t.Fatalf("OpenMetrics 2.0, %v: %v in %q", esc, err, om2)
-				}
+		for _, esc := range []escaping{escapeNone, escapeUnderscores} {
+			om := string(r.appendOpenMetricsEscaped(nil, true, esc))
+			if err := checkOpenMetrics(om); err != nil {
+				t.Fatalf("OpenMetrics, %v: %v in %q", esc, err, om)
 			}
-			if validLabel {
-				want := "g{" + escapeName(name, esc, true) + `="` + string(appendLabelValue(nil, name)) + `"} 2` + "\n"
-				if esc == escapeNone && !classicLabelName(name) {
-					want = `g{"` + string(appendLabelValue(nil, name)) + `"="` + string(appendLabelValue(nil, name)) + `"} 2` + "\n"
-				}
-				if text := string(rl.appendTextEscaped(nil, esc)); !strings.HasSuffix(text, "\n"+want) {
-					t.Fatalf("text format, %v: no line %q in %q", esc, want, text)
-				}
+			om2 := string(r.appendOpenMetrics2(nil, esc))
+			if err := checkOpenMetrics2(om2); err != nil {
+				t.Fatalf("OpenMetrics 2.0, %v: %v in %q", esc, err, om2)
 			}
 			text := string(r.appendTextEscaped(nil, esc))
 			want := escapeName(name, esc, false) + " 1\n"

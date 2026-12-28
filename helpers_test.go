@@ -5,11 +5,9 @@ package notch
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"runtime"
 	"strconv"
@@ -21,6 +19,46 @@ import (
 
 	"github.com/novabyte/notch/internal/link"
 )
+
+// appendOpenMetricsEscaped is appendExposition in OpenMetrics 1.0, with
+// _created samples if created is set and the names that aren't classic
+// in the escaping scheme esc.
+func (r *Registry) appendOpenMetricsEscaped(b []byte, created bool, esc escaping) []byte {
+	b, _ = r.appendExposition(context.Background(), b, nil, formatOpenMetrics, esc, created)
+	return b
+}
+
+// appendOpenMetrics is appendOpenMetricsEscaped with the names that aren't
+// classic escaped with underscores.
+func (r *Registry) appendOpenMetrics(b []byte, created bool) []byte {
+	return r.appendOpenMetricsEscaped(b, created, escapeUnderscores)
+}
+
+// appendOpenMetrics2 is appendExposition in OpenMetrics 2.0, with the
+// names that aren't classic in the escaping scheme esc.
+func (r *Registry) appendOpenMetrics2(b []byte, esc escaping) []byte {
+	b, _ = r.appendExposition(context.Background(), b, nil, formatOpenMetrics2, esc, false)
+	return b
+}
+
+// appendProtoEscaped is appendProtoContext without a deadline.
+func (r *Registry) appendProtoEscaped(b []byte, esc escaping) []byte {
+	b, _ = r.appendProtoContext(context.Background(), b, nil, esc)
+	return b
+}
+
+// appendProto is appendProtoEscaped with the names that aren't classic
+// escaped with underscores.
+func (r *Registry) appendProto(b []byte) []byte {
+	return r.appendProtoEscaped(b, escapeUnderscores)
+}
+
+// negotiate is negotiateParams for a handler with the default options,
+// without the parameters.
+func negotiate(values []string) format {
+	f, _ := negotiateParams(values, false, false)
+	return f
+}
 
 // scrape returns what AppendText writes of r.
 func scrape(r *Registry) string {
@@ -318,43 +356,6 @@ func nativeOf(h *Histogram) link.Series {
 	return ls
 }
 
-// startedCount returns the observations of s, a histogram series with
-// native buckets, that counted themselves started in its stripes: in a
-// family with WithNativeReset, every observation since s was created.
-func startedCount(s *series) uint64 {
-	var n uint64
-	for i := len(s.fam.bounds) + 2; i < len(s.cells); i += s.fam.histStride {
-		n += s.cells[i+nativeStarted].Load() &^ (hotBit | closedBit)
-	}
-	return n
-}
-
-// classicCount returns the count of the classic buckets of s, a histogram
-// series, without the native mutex that Histogram.Count takes.
-func classicCount(s *series) uint64 {
-	var n uint64
-	for i := range len(s.fam.bounds) + 1 {
-		n += s.bucketCount(i)
-	}
-	return n
-}
-
-// checkNativeDone checks that every observation that started in a stripe
-// of s, a histogram series with native buckets that nothing observes
-// anymore, counted itself done in its hot state, and that no reset left a
-// stripe closed.
-func checkNativeDone(t *testing.T, s *series) {
-	t.Helper()
-	for i := len(s.fam.bounds) + 2; i < len(s.cells); i += s.fam.histStride {
-		w := s.cells[i : i+nativeWords]
-		started := w[nativeStarted].Load()
-		hot := started >> 63
-		if done, cold := w[nativeDone+hot].Load(), w[nativeDone+1-hot].Load(); started&closedBit != 0 || done != started&^hotBit || cold != 0 {
-			t.Errorf("%s{%s}: started word %#x, done %d in the hot state and %d in the cold one", s.fam.name, s.labels, started, done, cold)
-		}
-	}
-}
-
 // testTrace returns a trace context whose trace ID repeats the byte b, and
 // whose span ID repeats b+0x10 if span is set.
 func testTrace(b byte, span bool) TraceContext {
@@ -368,32 +369,6 @@ func testTrace(b byte, span bool) TraceContext {
 		}
 	}
 	return tc
-}
-
-// exemplarFrom returns the trace context and value an exemplar writer of
-// the soak test derives from x, so a reader can tell an exemplar one write
-// wrote from a mix of two.
-func exemplarFrom(x uint64) (TraceContext, uint64, float64) {
-	var tc TraceContext
-	binary.BigEndian.PutUint64(tc.TraceID[:8], x|1)
-	binary.BigEndian.PutUint64(tc.TraceID[8:], ^x)
-	binary.BigEndian.PutUint64(tc.SpanID[:], x*0x9e3779b97f4a7c15)
-	return tc, x%1000 + 1, float64(x%4096) / 1024
-}
-
-// checkExemplar checks that x, an exemplar of a series of kind k, is one
-// a writer of exemplarFrom wrote, at most at now on the registry's clock.
-func checkExemplar(x *link.Exemplar, k kind, now time.Duration) error {
-	tc, n, v := exemplarFrom(binary.BigEndian.Uint64(x.TraceID[8:]) ^ math.MaxUint64)
-	switch {
-	case tc.TraceID != x.TraceID || tc.SpanID != x.SpanID:
-		return fmt.Errorf("exemplar with the trace %x and span %x", x.TraceID, x.SpanID)
-	case k == kindCounter && x.Uint != n, k != kindCounter && x.Value != v:
-		return fmt.Errorf("exemplar of trace %x with the value %d or %v", x.TraceID, x.Uint, x.Value)
-	case x.Time < 0 || x.Time > now:
-		return fmt.Errorf("exemplar of trace %x recorded at %v, after %v", x.TraceID, x.Time, now)
-	}
-	return nil
 }
 
 // parseProtoExemplar parses an exemplar rendered by decodeProtoExemplar.
@@ -415,28 +390,6 @@ func parseProtoExemplar(s string, r *Registry) (x link.Exemplar, err error) {
 	return x, nil
 }
 
-// collectExemplars calls fn for each exemplar link.Collect reads.
-type collectExemplars struct {
-	k  kind
-	fn func(k kind, x *link.Exemplar)
-}
-
-func (c *collectExemplars) Family(f *link.Family) {
-	c.k = kindFloatCounter
-	switch f.Kind {
-	case link.Counter:
-		c.k = kindCounter
-	case link.Histogram:
-		c.k = kindHistogram
-	}
-}
-
-func (c *collectExemplars) Series(s *link.Series) {
-	for i := range s.Exemplars {
-		c.fn(c.k, &s.Exemplars[i])
-	}
-}
-
 // omExemplar is an exemplar of an OpenMetrics sample line: its label
 // pairs as written, its value and its timestamp, if it has one.
 type omExemplar struct {
@@ -454,7 +407,7 @@ func parseExemplars(s string) ([]omExemplar, error) {
 			return nil, fmt.Errorf("after the value: %q", s)
 		}
 		var x omExemplar
-		if r, ok := strings.CutPrefix(t, "}"); ok {
+		if r, empty := strings.CutPrefix(t, "}"); empty {
 			t = r
 		} else {
 			var err error

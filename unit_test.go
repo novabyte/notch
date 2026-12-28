@@ -99,10 +99,12 @@ func TestUnitValidation(t *testing.T) {
 
 	// A unit with a character other than a letter, a digit, '_' or ':' is
 	// invalid even when the name ends with it.
-	for name, unit := range map[string]string{"x_s/": "s/", "x_µs": "µs", "x_ s": " s", "x_s.x": "s.x"} {
-		err := checkUnit(name, unit, kindGauge)
-		if want := fmt.Sprintf("notch: invalid: unit %q (%q)", unit, name); err == nil || err.Error() != want {
-			t.Errorf("checkUnit(%q, %q) = %v, want %s", name, unit, err, want)
+	for _, tc := range []struct{ name, unit string }{
+		{"x_s/", "s/"}, {"x_µs", "µs"}, {"x_ s", " s"}, {"x_s.x", "s.x"},
+	} {
+		err := checkUnit(tc.name, tc.unit, kindGauge)
+		if want := fmt.Sprintf("notch: invalid: unit %q (%q)", tc.unit, tc.name); err == nil || err.Error() != want {
+			t.Errorf("checkUnit(%q, %q) = %v, want %s", tc.name, tc.unit, err, want)
 		}
 	}
 }
@@ -134,8 +136,8 @@ func TestUnitCollect(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = link.AddCollector(r.Scope(), "bad", nil, func(register link.Registrar) (func(), error) {
-		_, err := register([]link.Metric{{Kind: link.Gauge, Name: "heap", Unit: "bytes"}})
-		return func() {}, err
+		_, regErr := register([]link.Metric{{Kind: link.Gauge, Name: "heap", Unit: "bytes"}})
+		return func() {}, regErr
 	})
 	if !errors.Is(err, ErrInvalid) {
 		t.Errorf("a collector's metric without its unit in the name: got %v", err)

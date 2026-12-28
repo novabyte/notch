@@ -157,28 +157,37 @@ func TestPickSchema(t *testing.T) {
 			t.Errorf("pickSchema(%v) = %d, want %d", schemaFactor(s), got, s)
 		}
 	}
-	for factor, want := range map[float64]int8{1.1: 3, 1.2: 2, 2: 0, 4: -1, 17: -2, 1.0001: 8, 1e9: -4, math.Inf(1): -4} {
-		if got := pickSchema(factor); got != want {
-			t.Errorf("pickSchema(%v) = %d, want %d", factor, got, want)
+	for _, tc := range []struct {
+		factor float64
+		want   int8
+	}{
+		{1.1, 3}, {1.2, 2}, {2, 0}, {4, -1}, {17, -2}, {1.0001, 8}, {1e9, -4}, {math.Inf(1), -4},
+	} {
+		if got := pickSchema(tc.factor); got != tc.want {
+			t.Errorf("pickSchema(%v) = %d, want %d", tc.factor, got, tc.want)
 		}
 	}
 }
 
 func TestNativeOptions(t *testing.T) {
+	t.Parallel()
 	r := NewRegistry()
-	for name, err := range map[string]error{
-		"factor 1":        errOf(r.Scope().Histogram("a", "", nil, WithNativeBuckets(1, 0))),
-		"factor 0.5":      errOf(r.Scope().Histogram("b", "", nil, WithNativeBuckets(0.5, 0))),
-		"factor -2":       errOf(r.Scope().Histogram("c", "", nil, WithNativeBuckets(-2, 0))),
-		"factor NaN":      errOf(r.Scope().Histogram("d", "", nil, WithNativeBuckets(math.NaN(), 0))),
-		"negative max":    errOf(r.Scope().Histogram("e", "", nil, WithNativeBuckets(0, -1))),
-		"counter":         errOf(r.Scope().Counter("f_total", "", WithNativeBuckets(0, 0))),
-		"gauge":           errOf(r.Scope().Gauge("g", "", WithNativeBuckets(0, 0))),
-		"counter func":    errOf(r.Scope().CounterFunc("h_total", "", func() float64 { return 0 }, WithNativeBuckets(0, 0))),
-		"vec of counters": errOf(r.Scope().CounterVec("i_total", "", []string{"k"}, WithNativeBuckets(0, 0))),
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"factor 1", errOf(r.Scope().Histogram("a", "", nil, WithNativeBuckets(1, 0)))},
+		{"factor 0.5", errOf(r.Scope().Histogram("b", "", nil, WithNativeBuckets(0.5, 0)))},
+		{"factor -2", errOf(r.Scope().Histogram("c", "", nil, WithNativeBuckets(-2, 0)))},
+		{"factor NaN", errOf(r.Scope().Histogram("d", "", nil, WithNativeBuckets(math.NaN(), 0)))},
+		{"negative max", errOf(r.Scope().Histogram("e", "", nil, WithNativeBuckets(0, -1)))},
+		{"counter", errOf(r.Scope().Counter("f_total", "", WithNativeBuckets(0, 0)))},
+		{"gauge", errOf(r.Scope().Gauge("g", "", WithNativeBuckets(0, 0)))},
+		{"counter func", errOf(r.Scope().CounterFunc("h_total", "", func() float64 { return 0 }, WithNativeBuckets(0, 0)))},
+		{"vec of counters", errOf(r.Scope().CounterVec("i_total", "", []string{"k"}, WithNativeBuckets(0, 0)))},
 	} {
-		if !errors.Is(err, ErrInvalid) {
-			t.Errorf("%s: %v, want ErrInvalid", name, err)
+		if !errors.Is(tc.err, ErrInvalid) {
+			t.Errorf("%s: %v, want ErrInvalid", tc.name, tc.err)
 		}
 	}
 
@@ -318,21 +327,23 @@ func TestNativeExpiry(t *testing.T) {
 }
 
 func TestNativeResetOptions(t *testing.T) {
+	t.Parallel()
 	r := NewRegistry()
-	for name, tc := range map[string]struct {
+	for _, tc := range []struct {
+		name   string
 		err    error
 		prefix string
 	}{
-		"zero":              {errOf(r.Scope().Histogram("a", "", nil, WithNativeBuckets(0, 0), WithNativeReset(0))), "notch: invalid: native reset after 0s"},
-		"negative":          {errOf(r.Scope().Histogram("b", "", nil, WithNativeBuckets(0, 0), WithNativeReset(-time.Second))), ""},
-		"no native buckets": {errOf(r.Scope().Histogram("c", "", []float64{}, WithNativeReset(time.Hour))), ""},
-		"classic buckets":   {errOf(r.Scope().Histogram("d", "", DefaultBuckets(), WithNativeReset(time.Hour))), ""},
-		"counter":           {errOf(r.Scope().Counter("e_total", "", WithNativeReset(time.Hour))), ""},
-		"gauge vec":         {errOf(r.Scope().GaugeVec("f", "", []string{"k"}, WithNativeReset(time.Hour))), ""},
-		"discard":           {errOf(NewDiscard().Histogram("g", "", nil, WithNativeBuckets(0, 0), WithNativeReset(0))), ""},
+		{"zero", errOf(r.Scope().Histogram("a", "", nil, WithNativeBuckets(0, 0), WithNativeReset(0))), "notch: invalid: native reset after 0s"},
+		{"negative", errOf(r.Scope().Histogram("b", "", nil, WithNativeBuckets(0, 0), WithNativeReset(-time.Second))), ""},
+		{"no native buckets", errOf(r.Scope().Histogram("c", "", []float64{}, WithNativeReset(time.Hour))), ""},
+		{"classic buckets", errOf(r.Scope().Histogram("d", "", DefaultBuckets(), WithNativeReset(time.Hour))), ""},
+		{"counter", errOf(r.Scope().Counter("e_total", "", WithNativeReset(time.Hour))), ""},
+		{"gauge vec", errOf(r.Scope().GaugeVec("f", "", []string{"k"}, WithNativeReset(time.Hour))), ""},
+		{"discard", errOf(NewDiscard().Histogram("g", "", nil, WithNativeBuckets(0, 0), WithNativeReset(0))), ""},
 	} {
 		if !errors.Is(tc.err, ErrInvalid) || !strings.HasPrefix(fmt.Sprint(tc.err), tc.prefix) {
-			t.Errorf("%s: got %v, want ErrInvalid starting with %q", name, tc.err, tc.prefix)
+			t.Errorf("%s: got %v, want ErrInvalid starting with %q", tc.name, tc.err, tc.prefix)
 		}
 	}
 
@@ -341,18 +352,19 @@ func TestNativeResetOptions(t *testing.T) {
 		t.Errorf("same options: %p, %v, want the same histogram", got, err)
 	}
 	Must(r.Scope().Histogram("m", "", nil, WithNativeBuckets(0, 0)))
-	for name, tc := range map[string]struct {
-		name string
-		opts []Option
+	for _, tc := range []struct {
+		label string
+		name  string
+		opts  []Option
 	}{
-		"no reset":         {"n", []Option{WithNativeBuckets(0, 0)}},
-		"other duration":   {"n", []Option{WithNativeBuckets(0, 0), WithNativeReset(time.Minute)}},
-		"reset added":      {"m", []Option{WithNativeBuckets(0, 0), WithNativeReset(time.Hour)}},
-		"other max":        {"n", []Option{WithNativeBuckets(0, 100), WithNativeReset(time.Hour)}},
-		"no native at all": {"n", nil},
+		{"no reset", "n", []Option{WithNativeBuckets(0, 0)}},
+		{"other duration", "n", []Option{WithNativeBuckets(0, 0), WithNativeReset(time.Minute)}},
+		{"reset added", "m", []Option{WithNativeBuckets(0, 0), WithNativeReset(time.Hour)}},
+		{"other max", "n", []Option{WithNativeBuckets(0, 100), WithNativeReset(time.Hour)}},
+		{"no native at all", "n", nil},
 	} {
 		if _, err := r.Scope().Histogram(tc.name, "", []float64{}, tc.opts...); !errors.Is(err, ErrConflict) {
-			t.Errorf("%s: %v, want ErrConflict", name, err)
+			t.Errorf("%s: %v, want ErrConflict", tc.label, err)
 		}
 	}
 }

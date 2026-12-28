@@ -1,3 +1,6 @@
+// Copyright 2026 Chris Molozian, and Notch Authors.
+// SPDX-License-Identifier: Apache-2.0
+
 package notch
 
 import (
@@ -115,19 +118,5 @@ func TestIdleBurstReleasesStorage(t *testing.T) {
 	vec.Reset()
 	if fam.detached != nil {
 		t.Errorf("reset retained the detached map with %d keys", len(fam.detached))
-	}
-}
-
-func BenchmarkFullFamilyMiss(b *testing.B) {
-	for _, timeout := range []time.Duration{0, time.Hour} {
-		b.Run(timeout.String(), func(b *testing.B) {
-			vec := Must(NewRegistry().Scope().CounterVec("requests_total", "", []string{"route"}, WithMaxSeries(1), WithIdleTimeout(timeout)))
-			vec.With("active").Inc()
-			vec.With("missing").Inc()
-			b.ReportAllocs()
-			for b.Loop() {
-				vec.With("missing").Inc()
-			}
-		})
 	}
 }

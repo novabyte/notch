@@ -541,54 +541,61 @@ func TestMaxSeriesOverflowValues(t *testing.T) {
 // TestIdleTimeoutUpdates checks that every update method keeps its series
 // from expiring: a series updated between two sweeps stays.
 func TestIdleTimeoutUpdates(t *testing.T) {
+	t.Parallel()
 	tc := TraceContext{TraceID: [16]byte{1}, SpanID: [8]byte{2}}
-	for name, update := range map[string]func(r *Registry) func(){
-		"FloatCounter.Add": func(r *Registry) func() {
+	for _, c := range []struct {
+		name   string
+		update func(r *Registry) func()
+	}{
+		{"FloatCounter.Add", func(r *Registry) func() {
 			v := Must(r.Scope().FloatCounterVec("c_total", "", []string{"k"}, WithIdleTimeout(time.Second)))
 			return func() { v.With("x").Add(1) }
-		},
-		"FloatCounter.AddWithExemplar": func(r *Registry) func() {
+		}},
+		{"FloatCounter.AddWithExemplar", func(r *Registry) func() {
 			v := Must(r.Scope().FloatCounterVec("c_total", "", []string{"k"}, WithIdleTimeout(time.Second), WithExemplars()))
 			return func() { v.With("x").AddWithExemplar(1, tc) }
-		},
-		"Histogram.Observe": func(r *Registry) func() {
+		}},
+		{"Histogram.Observe", func(r *Registry) func() {
 			v := Must(r.Scope().HistogramVec("h", "", []string{"k"}, DefaultBuckets(), WithIdleTimeout(time.Second)))
 			return func() { v.With("x").Observe(1) }
-		},
-		"Histogram.ObserveWithExemplar": func(r *Registry) func() {
+		}},
+		{"Histogram.ObserveWithExemplar", func(r *Registry) func() {
 			v := Must(r.Scope().HistogramVec("h", "", []string{"k"}, DefaultBuckets(), WithIdleTimeout(time.Second), WithExemplars()))
 			return func() { v.With("x").ObserveWithExemplar(1, tc) }
-		},
-		"native Observe": func(r *Registry) func() {
+		}},
+		{"native Observe", func(r *Registry) func() {
 			v := Must(r.Scope().HistogramVec("h", "", []string{"k"}, nil, WithIdleTimeout(time.Second), WithNativeBuckets(0, 0)))
 			return func() { v.With("x").Observe(1) }
-		},
-		"native Observe of zero": func(r *Registry) func() {
+		}},
+		{"native Observe of zero", func(r *Registry) func() {
 			v := Must(r.Scope().HistogramVec("h", "", []string{"k"}, nil, WithIdleTimeout(time.Second), WithNativeBuckets(0, 0)))
 			return func() { v.With("x").Observe(0) }
-		},
-		"native reset Observe": func(r *Registry) func() {
+		}},
+		{"native reset Observe", func(r *Registry) func() {
 			v := Must(r.Scope().HistogramVec("h", "", []string{"k"}, nil, WithIdleTimeout(time.Second), WithNativeBuckets(0, 0), WithNativeReset(time.Hour)))
 			return func() { v.With("x").Observe(1) }
-		},
-		"native reset Observe of zero": func(r *Registry) func() {
+		}},
+		{"native reset Observe of zero", func(r *Registry) func() {
 			v := Must(r.Scope().HistogramVec("h", "", []string{"k"}, nil, WithIdleTimeout(time.Second), WithNativeBuckets(0, 0), WithNativeReset(time.Hour)))
 			return func() { v.With("x").Observe(0) }
-		},
+		}},
 	} {
-		r := NewRegistry()
-		clock := fakeClock(r)
-		update := update(r)
-		update()
-		for i := range 3 {
-			scrape(r)
-			clock.Add(int64(2 * time.Second))
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			r := NewRegistry()
+			clock := fakeClock(r)
+			update := c.update(r)
 			update()
-			if got := scrape(r); !strings.Contains(got, `k="x"`) {
-				t.Errorf("%s: the series updated before scrape %d expired", name, i+2)
-				break
+			for i := range 3 {
+				scrape(r)
+				clock.Add(int64(2 * time.Second))
+				update()
+				if got := scrape(r); !strings.Contains(got, `k="x"`) {
+					t.Errorf("%s: the series updated before scrape %d expired", c.name, i+2)
+					break
+				}
 			}
-		}
+		})
 	}
 }
 

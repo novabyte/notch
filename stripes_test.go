@@ -152,8 +152,8 @@ func TestStripesIdentity(t *testing.T) {
 		t.Errorf("a collector registering a striped counter: %v", err)
 	}
 	_, err = link.AddCollector(r.Scope(), "c", nil, func(reg link.Registrar) (func(), error) {
-		_, err := reg([]link.Metric{{Kind: link.Histogram, Name: "h", Bounds: []float64{}}})
-		return nil, err
+		_, regErr := reg([]link.Metric{{Kind: link.Histogram, Name: "h", Bounds: []float64{}}})
+		return nil, regErr
 	})
 	if !errors.Is(err, ErrConflict) || !strings.HasSuffix(err.Error(), "stripes auto, which a collector can't use") {
 		t.Errorf("a collector registering a histogram with the default stripes: %v", err)

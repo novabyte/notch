@@ -83,19 +83,20 @@ func TestRegisterBatch(t *testing.T) {
 		})
 		return handles, err
 	}
-	for name, tc := range map[string]struct {
-		ms  []link.Metric
-		err error
+	for _, tc := range []struct {
+		name string
+		ms   []link.Metric
+		err  error
 	}{
-		"taken name":         {[]link.Metric{{Kind: link.Counter, Name: "a_total"}, {Kind: link.Counter, Name: "taken_total"}}, ErrConflict},
-		"other help":         {[]link.Metric{{Kind: link.Counter, Name: "a_total"}, {Kind: link.Gauge, Name: "taken", Help: "Other."}}, ErrConflict},
-		"names in the batch": {[]link.Metric{{Kind: link.Gauge, Name: "b"}, {Kind: link.Counter, Name: "b_total"}}, ErrConflict},
-		"different twice":    {[]link.Metric{{Kind: link.Gauge, Name: "c", Help: "1"}, {Kind: link.Gauge, Name: "c", Help: "2"}}, ErrConflict},
-		"invalid name":       {[]link.Metric{{Kind: link.Gauge, Name: "d"}, {Kind: link.Counter, Name: "bad"}}, ErrInvalid},
-		"invalid kind":       {[]link.Metric{{Kind: link.Gauge, Name: "e"}, {Kind: 99, Name: "k"}}, ErrInvalid},
+		{"taken name", []link.Metric{{Kind: link.Counter, Name: "a_total"}, {Kind: link.Counter, Name: "taken_total"}}, ErrConflict},
+		{"other help", []link.Metric{{Kind: link.Counter, Name: "a_total"}, {Kind: link.Gauge, Name: "taken", Help: "Other."}}, ErrConflict},
+		{"names in the batch", []link.Metric{{Kind: link.Gauge, Name: "b"}, {Kind: link.Counter, Name: "b_total"}}, ErrConflict},
+		{"different twice", []link.Metric{{Kind: link.Gauge, Name: "c", Help: "1"}, {Kind: link.Gauge, Name: "c", Help: "2"}}, ErrConflict},
+		{"invalid name", []link.Metric{{Kind: link.Gauge, Name: "d"}, {Kind: link.Counter, Name: "bad"}}, ErrInvalid},
+		{"invalid kind", []link.Metric{{Kind: link.Gauge, Name: "e"}, {Kind: 99, Name: "k"}}, ErrInvalid},
 	} {
 		if _, err := register(tc.ms); !errors.Is(err, tc.err) {
-			t.Errorf("%s: got %v, want %v", name, err, tc.err)
+			t.Errorf("%s: got %v, want %v", tc.name, err, tc.err)
 		}
 	}
 	if got, want := scrape(r), "# TYPE x_taken gauge\nx_taken 0\n"; got != want {
@@ -200,16 +201,16 @@ x_h_seconds_count{a="1"} 1
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
 
-	if _, err := link.Register(s, []link.Spec{
+	if _, err = link.Register(s, []link.Spec{
 		{Kind: link.Counter, Name: "new_total", Help: "N."},
 		{Kind: link.Gauge, Name: "g", Help: "G."},
 	}); !errors.Is(err, ErrConflict) {
 		t.Errorf("a batch with a conflict: %v, want ErrConflict", err)
 	}
-	if _, err := s.Gauge("new_total", "N."); err != nil {
+	if _, err = s.Gauge("new_total", "N."); err != nil {
 		t.Errorf("a conflicting batch registered its other metrics: %v", err)
 	}
-	if _, err := link.Register(s, []link.Spec{{Kind: link.Kind(0), Name: "k"}}); !errors.Is(err, ErrInvalid) {
+	if _, err = link.Register(s, []link.Spec{{Kind: link.Kind(0), Name: "k"}}); !errors.Is(err, ErrInvalid) {
 		t.Errorf("an unknown kind: %v, want ErrInvalid", err)
 	}
 
@@ -263,29 +264,32 @@ func TestNilScope(t *testing.T) {
 	one := func() float64 { return 1 }
 	set := func(*Values) {}
 	for _, s := range []*Scope{nil, {}} {
-		for name, ctor := range map[string]func() (any, error){
-			"Counter":         func() (any, error) { return s.Counter("c_total", "") },
-			"CounterVec":      func() (any, error) { return s.CounterVec("c_total", "", []string{"k"}) },
-			"FloatCounter":    func() (any, error) { return s.FloatCounter("c_total", "") },
-			"FloatCounterVec": func() (any, error) { return s.FloatCounterVec("c_total", "", []string{"k"}) },
-			"Gauge":           func() (any, error) { return s.Gauge("g", "") },
-			"GaugeVec":        func() (any, error) { return s.GaugeVec("g", "", []string{"k"}) },
-			"IntGauge":        func() (any, error) { return s.IntGauge("g", "") },
-			"IntGaugeVec":     func() (any, error) { return s.IntGaugeVec("g", "", []string{"k"}) },
-			"Histogram":       func() (any, error) { return s.Histogram("h", "", nil) },
-			"HistogramVec":    func() (any, error) { return s.HistogramVec("h", "", []string{"k"}, nil) },
-			"CounterFunc":     func() (any, error) { return s.CounterFunc("c_total", "", one) },
-			"GaugeFunc":       func() (any, error) { return s.GaugeFunc("g", "", one) },
-			"CounterVecFunc":  func() (any, error) { return s.CounterVecFunc("c_total", "", []string{"k"}, set) },
-			"GaugeVecFunc":    func() (any, error) { return s.GaugeVecFunc("g", "", []string{"k"}, set) },
-			"nil func":        func() (any, error) { return s.GaugeFunc("g", "", nil) },
+		for _, tc := range []struct {
+			name string
+			ctor func() (any, error)
+		}{
+			{"Counter", func() (any, error) { return s.Counter("c_total", "") }},
+			{"CounterVec", func() (any, error) { return s.CounterVec("c_total", "", []string{"k"}) }},
+			{"FloatCounter", func() (any, error) { return s.FloatCounter("c_total", "") }},
+			{"FloatCounterVec", func() (any, error) { return s.FloatCounterVec("c_total", "", []string{"k"}) }},
+			{"Gauge", func() (any, error) { return s.Gauge("g", "") }},
+			{"GaugeVec", func() (any, error) { return s.GaugeVec("g", "", []string{"k"}) }},
+			{"IntGauge", func() (any, error) { return s.IntGauge("g", "") }},
+			{"IntGaugeVec", func() (any, error) { return s.IntGaugeVec("g", "", []string{"k"}) }},
+			{"Histogram", func() (any, error) { return s.Histogram("h", "", nil) }},
+			{"HistogramVec", func() (any, error) { return s.HistogramVec("h", "", []string{"k"}, nil) }},
+			{"CounterFunc", func() (any, error) { return s.CounterFunc("c_total", "", one) }},
+			{"GaugeFunc", func() (any, error) { return s.GaugeFunc("g", "", one) }},
+			{"CounterVecFunc", func() (any, error) { return s.CounterVecFunc("c_total", "", []string{"k"}, set) }},
+			{"GaugeVecFunc", func() (any, error) { return s.GaugeVecFunc("g", "", []string{"k"}, set) }},
+			{"nil func", func() (any, error) { return s.GaugeFunc("g", "", nil) }},
 		} {
-			h, err := ctor()
+			h, err := tc.ctor()
 			if !errors.Is(err, ErrInvalid) || err.Error() != "notch: invalid: nil or zero scope" {
-				t.Errorf("%s on a scope %v: %v, want ErrInvalid for the nil or zero scope", name, s, err)
+				t.Errorf("%s on a scope %v: %v, want ErrInvalid for the nil or zero scope", tc.name, s, err)
 			}
 			if v := reflect.ValueOf(h); v.IsValid() && !v.IsNil() {
-				t.Errorf("%s on a scope %v returned %v", name, s, h)
+				t.Errorf("%s on a scope %v returned %v", tc.name, s, h)
 			}
 		}
 		if s.Sub("a") != s || s.Tagged(Labels{"a": "1"}) != s {
@@ -304,16 +308,20 @@ func TestNilScope(t *testing.T) {
 // TestZeroRegistry checks that the zero Registry panics, rather than hangs
 // or returns a nil scope.
 func TestZeroRegistry(t *testing.T) {
+	t.Parallel()
 	var r Registry
-	for name, fn := range map[string]func(){
-		"Scope":      func() { r.Scope() },
-		"AppendText": func() { r.AppendText(nil) },
-		"WriteTo":    func() { _, _ = r.WriteTo(io.Discard) },
-		"OnCollect":  func() { r.OnCollect(func(context.Context) {}) },
-		"Handler":    func() { r.Handler() },
+	for _, tc := range []struct {
+		name string
+		fn   func()
+	}{
+		{"Scope", func() { r.Scope() }},
+		{"AppendText", func() { r.AppendText(nil) }},
+		{"WriteTo", func() { _, _ = r.WriteTo(io.Discard) }},
+		{"OnCollect", func() { r.OnCollect(func(context.Context) {}) }},
+		{"Handler", func() { r.Handler() }},
 	} {
-		if v := mustPanic(t, name, fn); v != "notch: a Registry must be created with NewRegistry" {
-			t.Errorf("%s panicked with %v", name, v)
+		if v := mustPanic(t, tc.name, tc.fn); v != "notch: a Registry must be created with NewRegistry" {
+			t.Errorf("%s panicked with %v", tc.name, v)
 		}
 	}
 }
@@ -363,16 +371,20 @@ n_count 1
 // another order, or split another way between constant and variable
 // labels, says how label names are ordered.
 func TestLabelOrderConflict(t *testing.T) {
+	t.Parallel()
 	s := NewRegistry().Scope()
 	Must(s.Tagged(Labels{"b": "1"}).CounterVec("c_total", "", []string{"a"}))
-	for name, err := range map[string]error{
-		"same order": errOf(s.CounterVec("c_total", "", []string{"b", "a"})),
-		"constant":   errOf(s.Tagged(Labels{"a": "1", "b": "1"}).Counter("c_total", "")),
-		"split":      errOf(s.Tagged(Labels{"a": "1"}).CounterVec("c_total", "", []string{"b"})),
-		"var order":  errOf(s.CounterVec("c_total", "", []string{"a", "b"})),
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"same order", errOf(s.CounterVec("c_total", "", []string{"b", "a"}))},
+		{"constant", errOf(s.Tagged(Labels{"a": "1", "b": "1"}).Counter("c_total", ""))},
+		{"split", errOf(s.Tagged(Labels{"a": "1"}).CounterVec("c_total", "", []string{"b"}))},
+		{"var order", errOf(s.CounterVec("c_total", "", []string{"a", "b"}))},
 	} {
-		if !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "constant labels come first, sorted, then the variable ones") {
-			t.Errorf("%s: %v, want an ErrConflict that explains the order", name, err)
+		if !errors.Is(tc.err, ErrConflict) || !strings.Contains(tc.err.Error(), "constant labels come first, sorted, then the variable ones") {
+			t.Errorf("%s: %v, want an ErrConflict that explains the order", tc.name, tc.err)
 		}
 	}
 	if err := errOf(s.CounterVec("c_total", "", []string{"x", "y"})); !errors.Is(err, ErrConflict) || strings.Contains(err.Error(), "come first") {
@@ -388,25 +400,29 @@ func TestMust(t *testing.T) {
 }
 
 func TestBuckets(t *testing.T) {
+	t.Parallel()
 	// The bounds are exactly the literals, not off by the error of
 	// repeated addition or multiplication.
-	for name, tc := range map[string]struct{ got, want []float64 }{
-		"linear":          {LinearBuckets(1, 2, 3), []float64{1, 3, 5}},
-		"exponential 2":   {ExponentialBuckets(1, 2, 4), []float64{1, 2, 4, 8}},
-		"range decades":   {ExponentialBucketsRange(1, 1000, 4), []float64{1, 10, 100, 1000}},
-		"duration":        {DurationBuckets(5e6, 1e9), []float64{0.005, 1}},
-		"linear decimal":  {LinearBuckets(0.1, 0.1, 10), []float64{0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1}},
-		"linear offset":   {LinearBuckets(0.05, 0.05, 4), []float64{0.05, 0.1, 0.15, 0.2}},
-		"exponential":     {ExponentialBuckets(0.001, 10, 5), []float64{0.001, 0.01, 0.1, 1, 10}},
-		"exponential 1.1": {ExponentialBuckets(1, 1.1, 4), []float64{1, 1.1, 1.21, 1.331}},
-		"range":           {ExponentialBucketsRange(0.001, 10, 5), []float64{0.001, 0.01, 0.1, 1, 10}},
-		"range thirds":    {ExponentialBucketsRange(1, 8, 4), []float64{1, 2, 4, 8}},
-		"linear one":      {LinearBuckets(5, 1, 1), []float64{5}},
-		"exponential one": {ExponentialBuckets(2, 3, 1), []float64{2}},
-		"range two":       {ExponentialBucketsRange(1, 10, 2), []float64{1, 10}},
+	for _, tc := range []struct {
+		name      string
+		got, want []float64
+	}{
+		{"linear", LinearBuckets(1, 2, 3), []float64{1, 3, 5}},
+		{"exponential 2", ExponentialBuckets(1, 2, 4), []float64{1, 2, 4, 8}},
+		{"range decades", ExponentialBucketsRange(1, 1000, 4), []float64{1, 10, 100, 1000}},
+		{"duration", DurationBuckets(5e6, 1e9), []float64{0.005, 1}},
+		{"linear decimal", LinearBuckets(0.1, 0.1, 10), []float64{0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1}},
+		{"linear offset", LinearBuckets(0.05, 0.05, 4), []float64{0.05, 0.1, 0.15, 0.2}},
+		{"exponential", ExponentialBuckets(0.001, 10, 5), []float64{0.001, 0.01, 0.1, 1, 10}},
+		{"exponential 1.1", ExponentialBuckets(1, 1.1, 4), []float64{1, 1.1, 1.21, 1.331}},
+		{"range", ExponentialBucketsRange(0.001, 10, 5), []float64{0.001, 0.01, 0.1, 1, 10}},
+		{"range thirds", ExponentialBucketsRange(1, 8, 4), []float64{1, 2, 4, 8}},
+		{"linear one", LinearBuckets(5, 1, 1), []float64{5}},
+		{"exponential one", ExponentialBuckets(2, 3, 1), []float64{2}},
+		{"range two", ExponentialBucketsRange(1, 10, 2), []float64{1, 10}},
 	} {
 		if !slices.Equal(tc.got, tc.want) {
-			t.Errorf("%s = %v, want %v", name, tc.got, tc.want)
+			t.Errorf("%s = %v, want %v", tc.name, tc.got, tc.want)
 		}
 	}
 	// Rounding never merges bounds (FuzzBuckets' seeds check more cases).
@@ -426,16 +442,19 @@ func TestBuckets(t *testing.T) {
 	if DefaultBuckets()[0] != 0.005 {
 		t.Error("DefaultBuckets shares its slice")
 	}
-	for name, fn := range map[string]func(){
-		"linear count":       func() { LinearBuckets(0, 1, 0) },
-		"linear width":       func() { LinearBuckets(0, 0, 1) },
-		"exponential start":  func() { ExponentialBuckets(0, 2, 1) },
-		"exponential factor": func() { ExponentialBuckets(1, 1, 1) },
-		"range count":        func() { ExponentialBucketsRange(1, 2, 1) },
-		"range order":        func() { ExponentialBucketsRange(2, 1, 2) },
-		"range zero":         func() { ExponentialBucketsRange(0, 1, 3) },
+	for _, tc := range []struct {
+		name string
+		fn   func()
+	}{
+		{"linear count", func() { LinearBuckets(0, 1, 0) }},
+		{"linear width", func() { LinearBuckets(0, 0, 1) }},
+		{"exponential start", func() { ExponentialBuckets(0, 2, 1) }},
+		{"exponential factor", func() { ExponentialBuckets(1, 1, 1) }},
+		{"range count", func() { ExponentialBucketsRange(1, 2, 1) }},
+		{"range order", func() { ExponentialBucketsRange(2, 1, 2) }},
+		{"range zero", func() { ExponentialBucketsRange(0, 1, 3) }},
 	} {
-		mustPanic(t, name, fn)
+		mustPanic(t, tc.name, tc.fn)
 	}
 }
 
@@ -495,4 +514,246 @@ func TestNameCharacters(t *testing.T) {
 	if got := string(r.AppendText(nil)); !strings.Contains(got, `h{x_y="1"} 1`) {
 		t.Errorf("label name x:y escaped with underscores:\n%s", got)
 	}
+}
+
+// TestRegistrationConflicts checks conflict detection across NewRegistry
+// and NewDiscard, with UTF-8 names and without. Each case runs the same
+// registrations on a fresh scope of both: all but the last must succeed,
+// and the last must return the same error from both.
+func TestRegistrationConflicts(t *testing.T) {
+	t.Parallel()
+	type step = func(s *Scope, last *func()) error
+	one := func() float64 { return 1 }
+	counter := func(name, help string, opts ...Option) step {
+		return func(s *Scope, _ *func()) error { _, err := s.Counter(name, help, opts...); return err }
+	}
+	floatCounter := func(name string) step {
+		return func(s *Scope, _ *func()) error { _, err := s.FloatCounter(name, ""); return err }
+	}
+	gauge := func(name string, opts ...Option) step {
+		return func(s *Scope, _ *func()) error { _, err := s.Gauge(name, "", opts...); return err }
+	}
+	intGauge := func(name string) step {
+		return func(s *Scope, _ *func()) error { _, err := s.IntGauge(name, ""); return err }
+	}
+	counterVec := func(name string, labelNames ...string) step {
+		return func(s *Scope, _ *func()) error { _, err := s.CounterVec(name, "", labelNames); return err }
+	}
+	histogram := func(name string, bounds ...float64) step {
+		return func(s *Scope, _ *func()) error {
+			_, err := s.Histogram(name, "", append([]float64{}, bounds...))
+			return err
+		}
+	}
+	registered := func(last *func(), unregister func(), err error) error {
+		if err == nil {
+			*last = unregister
+		}
+		return err
+	}
+	counterFunc := func(name string) step {
+		return func(s *Scope, last *func()) error {
+			u, err := s.CounterFunc(name, "", one)
+			return registered(last, u, err)
+		}
+	}
+	gaugeFunc := func(name string) step {
+		return func(s *Scope, last *func()) error {
+			u, err := s.GaugeFunc(name, "", one)
+			return registered(last, u, err)
+		}
+	}
+	gaugeVecFunc := func(name string) step {
+		return func(s *Scope, last *func()) error {
+			u, err := s.GaugeVecFunc(name, "", []string{"k"}, func(*Values) {})
+			return registered(last, u, err)
+		}
+	}
+	unregister := func(_ *Scope, last *func()) error {
+		(*last)()
+		return nil
+	}
+	sub := func(name string, st step) step {
+		return func(s *Scope, last *func()) error { return st(s.Sub(name), last) }
+	}
+	tagged := func(labels Labels, st step) step {
+		return func(s *Scope, last *func()) error { return st(s.Tagged(labels), last) }
+	}
+	a1, a2, b1 := Labels{"a": "1"}, Labels{"a": "2"}, Labels{"b": "1"}
+
+	for _, tc := range []struct {
+		name  string
+		steps []step
+		want  error
+		utf8  bool
+	}{
+		{"same counter", []step{counter("c_total", "C."), counter("c_total", "C.")}, nil, false},
+		{"same histogram", []step{histogram("h", 1, 2), histogram("h", 1, 2)}, nil, false},
+		{"type", []step{counter("c_total", ""), gauge("c_total")}, ErrConflict, false},
+		{"float counter", []step{counter("c_total", ""), floatCounter("c_total")}, ErrConflict, false},
+		{"int gauge", []step{intGauge("g"), gauge("g")}, ErrConflict, false},
+		{"help", []step{counter("c_total", "C."), counter("c_total", "Other.")}, ErrConflict, false},
+		{"options", []step{counter("c_total", ""), counter("c_total", "", WithExemplars())}, ErrConflict, false},
+		{"stripes", []step{counter("c_total", ""), counter("c_total", "", WithStripes(4))}, nil, false},
+		{"unit", []step{gauge("g_bytes", WithUnit("bytes")), gauge("g_bytes")}, ErrConflict, false},
+		{"buckets", []step{histogram("h", 1), histogram("h", 2)}, ErrConflict, false},
+		{"label names", []step{counterVec("c_total", "a"), counterVec("c_total", "b")}, ErrConflict, false},
+		{"counter family name", []step{counter("c_total", ""), gauge("c")}, ErrConflict, false},
+		{"created sample", []step{counter("c_total", ""), gauge("c_created")}, ErrConflict, false},
+		{"counter of the counter", []step{counter("c_total", ""), counter("c_total_total", "")}, ErrConflict, false},
+		{"bucket sample", []step{histogram("h"), gauge("h_bucket")}, ErrConflict, false},
+		{"histogram created sample", []step{histogram("h"), gauge("h_created")}, ErrConflict, false},
+		{"sample name in use", []step{gauge("h_count"), histogram("h")}, ErrConflict, false},
+		{"derived name in use", []step{gauge("g_sum"), histogram("g")}, ErrConflict, false},
+		{"gauge as counter family", []step{gauge("g_sum"), counter("g_sum_total", "")}, ErrConflict, false},
+		{"escaped name", []step{gauge("a.b"), gauge("a_b")}, ErrConflict, true},
+		{"name escaped with dots", []step{gauge("a_dot_b"), gauge("a.b")}, ErrConflict, true},
+		{"prefix", []step{sub("db", gauge("up")), gauge("db_up")}, nil, false},
+		{"prefix and type", []step{sub("db", gauge("up")), histogram("db_up")}, ErrConflict, false},
+		{"prefix and sample name", []step{sub("db", counter("queries_total", "")), gauge("db_queries")}, ErrConflict, false},
+		{"other prefixes", []step{sub("db", gauge("up")), sub("cache", gauge("up"))}, nil, false},
+		{"constant label values", []step{tagged(a1, counter("c_total", "")), tagged(a2, counter("c_total", ""))}, nil, false},
+		{"constant label names", []step{tagged(a1, counter("c_total", "")), tagged(b1, counter("c_total", ""))}, ErrConflict, false},
+		{"no constant labels", []step{tagged(a1, counter("c_total", "")), counter("c_total", "")}, ErrConflict, false},
+		{"constant and variable labels", []step{tagged(a1, counter("c_total", "")), counterVec("c_total", "a")}, ErrConflict, false},
+		{"gauge func again", []step{gaugeFunc("up"), gaugeFunc("up")}, ErrConflict, false},
+		{"counter func again", []step{tagged(a1, counterFunc("ticks_total")), tagged(a1, counterFunc("ticks_total"))}, ErrConflict, false},
+		{"funcs for other labels", []step{tagged(a1, gaugeFunc("up")), tagged(a2, gaugeFunc("up"))}, nil, false},
+		{"funcs for other label names", []step{gaugeFunc("up"), tagged(b1, gaugeFunc("up"))}, ErrConflict, false},
+		{"func and gauge", []step{gaugeFunc("up"), gauge("up")}, ErrConflict, false},
+		{"func after unregister", []step{gaugeFunc("up"), unregister, gaugeFunc("up")}, nil, false},
+		{"unregister twice", []step{gaugeFunc("up"), unregister, unregister, gaugeFunc("up")}, nil, false},
+		{"func with the prefix", []step{sub("db", gaugeFunc("up")), gaugeFunc("db_up")}, ErrConflict, false},
+		{"unregister with the prefix", []step{sub("db", gaugeFunc("up")), unregister, gaugeFunc("db_up")}, nil, false},
+		{"vec func again", []step{tagged(a1, gaugeVecFunc("up")), tagged(a1, gaugeVecFunc("up"))}, ErrConflict, false},
+		{"vec func with the prefix", []step{sub("db", gaugeVecFunc("up")), gaugeVecFunc("db_up")}, ErrConflict, false},
+		{"vec funcs for other labels", []step{tagged(a1, gaugeVecFunc("up")), tagged(a2, gaugeVecFunc("up"))}, nil, false},
+		{"vec func after unregister", []step{sub("db", gaugeVecFunc("up")), unregister, gaugeVecFunc("db_up")}, nil, false},
+	} {
+		for _, opts := range [][]RegistryOption{nil, {WithUTF8Names()}} {
+			if tc.utf8 && opts == nil {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s/utf8=%t", tc.name, opts != nil), func(t *testing.T) {
+				t.Parallel()
+				var errs [2]error
+				for i, s := range []*Scope{NewDiscard(opts...), NewRegistry(opts...).Scope()} {
+					var lastUnreg func()
+					end := len(tc.steps) - 1
+					for j, st := range tc.steps[:end] {
+						if err := st(s, &lastUnreg); err != nil {
+							t.Fatalf("step %d: %v", j, err)
+						}
+					}
+					errs[i] = tc.steps[end](s, &lastUnreg)
+				}
+				got, want := errs[0], errs[1]
+				if !errors.Is(got, tc.want) || !errors.Is(want, tc.want) || fmt.Sprint(got) != fmt.Sprint(want) {
+					t.Errorf("NewDiscard's scope returned %v, a registry %v, want %v from both", got, want, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// TestRegistrationValidation checks that NewRegistry and NewDiscard reject
+// the same invalid registrations with identical ErrInvalid errors, and
+// accept UTF-8 names only with WithUTF8Names.
+func TestRegistrationValidation(t *testing.T) {
+	t.Parallel()
+	one := func() float64 { return 1 }
+	for _, tc := range []struct {
+		name        string
+		classicOnly bool
+		register    func(s *Scope) error
+	}{
+		{"metric name", false, func(s *Scope) error { _, err := s.Gauge("a\x00b", ""); return err }},
+		{"digit first", true, func(s *Scope) error { _, err := s.Gauge("1x", ""); return err }},
+		{"prefix", false, func(s *Scope) error { _, err := s.Sub("a\x7f").Gauge("g", ""); return err }},
+		{"classic prefix", true, func(s *Scope) error { _, err := s.Sub("a-b").Gauge("g", ""); return err }},
+		{"counter suffix", false, func(s *Scope) error { _, err := s.Counter("requests", ""); return err }},
+		{"counter without name", false, func(s *Scope) error { _, err := s.FloatCounter("_total", ""); return err }},
+		{"func suffix", false, func(s *Scope) error { return errOf(s.CounterFunc("ticks", "", one)) }},
+		{"bounds", false, func(s *Scope) error { _, err := s.Histogram("h", "", []float64{2, 1}); return err }},
+		{"equal bounds", false, func(s *Scope) error { _, err := s.Histogram("h", "", []float64{1, 1}); return err }},
+		{"-Inf bound", false, func(s *Scope) error { _, err := s.Histogram("h", "", []float64{math.Inf(-1), 1}); return err }},
+		{"NaN bound", false, func(s *Scope) error {
+			_, err := s.HistogramVec("h", "", []string{"k"}, []float64{math.NaN()})
+			return err
+		}},
+		{"le constant", false, func(s *Scope) error {
+			_, err := s.Tagged(Labels{"le": "1"}).Histogram("h", "", []float64{})
+			return err
+		}},
+		{"reserved label", false, func(s *Scope) error { _, err := s.GaugeVec("g", "", []string{"__k"}); return err }},
+		{"le", false, func(s *Scope) error { _, err := s.HistogramVec("h", "", []string{"le"}, []float64{}); return err }},
+		{"duplicate labels", false, func(s *Scope) error { _, err := s.CounterVec("c_total", "", []string{"a", "a"}); return err }},
+		{"labels escaping alike", false, func(s *Scope) error {
+			_, err := s.IntGaugeVec("g", "", []string{"a.b", "a_b"})
+			return err
+		}},
+		{"constant and variable label", false, func(s *Scope) error {
+			_, err := s.Tagged(Labels{"a": "1"}).GaugeVec("g", "", []string{"a"})
+			return err
+		}},
+		{"constant label", false, func(s *Scope) error { _, err := s.Tagged(Labels{"__k": "v"}).Gauge("g", ""); return err }},
+		{"stripes on a gauge", false, func(s *Scope) error { _, err := s.Gauge("g", "", WithStripes(2)); return err }},
+		{"exemplars on a gauge", false, func(s *Scope) error { _, err := s.GaugeVec("g", "", []string{"k"}, WithExemplars()); return err }},
+		{"exemplars on an int gauge", false, func(s *Scope) error {
+			_, err := s.IntGaugeVec("g", "", []string{"k"}, WithExemplars())
+			return err
+		}},
+		{"exemplars on a counter func", false, func(s *Scope) error { return errOf(s.CounterFunc("c_total", "", one, WithExemplars())) }},
+		{"exemplars on a gauge func", false, func(s *Scope) error { return errOf(s.GaugeFunc("g", "", one, WithExemplars())) }},
+		{"cap without labels", false, func(s *Scope) error { _, err := s.Counter("c_total", "", WithMaxSeries(1)); return err }},
+		{"idle timeout without labels", false, func(s *Scope) error { _, err := s.Gauge("g", "", WithIdleTimeout(1)); return err }},
+		{"unit", false, func(s *Scope) error { _, err := s.Gauge("g", "", WithUnit("bytes")); return err }},
+		{"native factor", false, func(s *Scope) error { _, err := s.Histogram("h", "", nil, WithNativeBuckets(0.5, 0)); return err }},
+		{"nil func", false, func(s *Scope) error { return errOf(s.GaugeFunc("g", "", nil)) }},
+		{"vec func name", false, func(s *Scope) error { return errOf(s.GaugeVecFunc("", "", []string{"k"}, func(*Values) {})) }},
+		{"func stripes", false, func(s *Scope) error { return errOf(s.GaugeFunc("g", "", one, WithStripes(2))) }},
+		{"negative cap", false, func(s *Scope) error {
+			_, err := s.GaugeVec("g", "", []string{"a"}, WithMaxSeries(-1))
+			return err
+		}},
+		{"negative idle timeout", false, func(s *Scope) error {
+			_, err := s.GaugeVec("g", "", []string{"a"}, WithIdleTimeout(-1))
+			return err
+		}},
+		{"TryWith arity", false, func(s *Scope) error {
+			_, err := Must(s.CounterVec("c_total", "", []string{"a"})).TryWith()
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			for _, opts := range [][]RegistryOption{nil, {WithUTF8Names()}} {
+				got := tc.register(NewDiscard(opts...))
+				want := tc.register(NewRegistry(opts...).Scope())
+				if tc.classicOnly && opts != nil {
+					if got != nil || want != nil {
+						t.Errorf("UTF-8 true: NewDiscard returned %v, registry %v, want nil from both", got, want)
+					}
+					continue
+				}
+				if got == nil || want == nil || got.Error() != want.Error() || !errors.Is(got, ErrInvalid) {
+					t.Errorf("UTF-8 %t: NewDiscard returned %v, registry %v", opts != nil, got, want)
+				}
+			}
+		})
+	}
+
+	utf8Gauge := func(s *Scope) error {
+		_, err := s.IntGaugeVec("http.server.active_requests", "", []string{"http.request.method"})
+		return err
+	}
+	if got, want := utf8Gauge(NewDiscard()), utf8Gauge(NewRegistry().Scope()); !errors.Is(got, ErrInvalid) || got.Error() != want.Error() {
+		t.Errorf("UTF-8 names without WithUTF8Names: NewDiscard returned %v, registry %v", got, want)
+	}
+	s := NewDiscard(WithUTF8Names())
+	if err := utf8Gauge(s); err != nil {
+		t.Errorf("UTF-8 names: %v", err)
+	}
+	v := Must(s.GaugeVec("g", "", []string{"a", "b"}))
+	mustPanic(t, "With with 1 of 2 values", func() { v.With("x") })
 }

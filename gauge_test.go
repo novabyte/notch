@@ -98,18 +98,21 @@ func (v *intVisitor) Series(s *link.Series) {
 func TestIntGaugeIdle(t *testing.T) {
 	r := NewRegistry()
 	v := Must(r.Scope().IntGaugeVec("g", "", []string{"k"}, WithIdleTimeout(time.Minute)))
-	for name, update := range map[string]func(*IntGauge){
-		"Set": func(g *IntGauge) { g.Set(1) },
-		"Add": func(g *IntGauge) { g.Add(1) },
-		"Sub": func(g *IntGauge) { g.Sub(1) },
-		"Inc": func(g *IntGauge) { g.Inc() },
-		"Dec": func(g *IntGauge) { g.Dec() },
+	for _, tc := range []struct {
+		name   string
+		update func(*IntGauge)
+	}{
+		{"Set", func(g *IntGauge) { g.Set(1) }},
+		{"Add", func(g *IntGauge) { g.Add(1) }},
+		{"Sub", func(g *IntGauge) { g.Sub(1) }},
+		{"Inc", func(g *IntGauge) { g.Inc() }},
+		{"Dec", func(g *IntGauge) { g.Dec() }},
 	} {
-		g := v.With(name)
+		g := v.With(tc.name)
 		g.s.touched.Store(0)
-		update(g)
+		tc.update(g)
 		if g.s.touched.Load() == 0 {
-			t.Errorf("%s didn't touch the series", name)
+			t.Errorf("%s didn't touch the series", tc.name)
 		}
 	}
 }

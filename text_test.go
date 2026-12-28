@@ -19,6 +19,7 @@ import (
 // textTestRegistry returns the registry TestAppendText and TestCollect
 // read.
 func textTestRegistry(t *testing.T) *Registry {
+	t.Helper()
 	r := NewRegistry()
 	now := fakeClock(r)
 	api := r.Scope().Sub("myapp").Tagged(Labels{"service": "api"})

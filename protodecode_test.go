@@ -5,6 +5,8 @@ package notch
 
 import (
 	"encoding/binary"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -17,7 +19,7 @@ import (
 
 // The decoded form of the Prometheus protobuf format. Decoding is strict:
 // a field the encoder shouldn't write, a field out of order, a value that
-// doesn't add up or a missing field fails the test.
+// doesn't add up or a missing field returns an error.
 type (
 	pbFamily struct {
 		name, help, unit string
@@ -56,60 +58,55 @@ type pbField struct {
 	data     []byte
 }
 
-// pbFailure is the problem a decoding function found: it panics with it,
-// and decodeProtoErr recovers it, so the decoding stops at the first one
-// without calling t.Fatal, which goroutines other than the test's can't.
-type pbFailure struct{ err error }
-
-func pbFailf(format string, args ...any) {
-	panic(pbFailure{fmt.Errorf(format, args...)})
-}
-
-// pbFields calls fn for each field of the message b, and fails if they
-// don't come in the order of their numbers, as the Prometheus Go client
-// writes them, or if a field that isn't repeated comes twice.
-func pbFields(b []byte, repeated map[int]bool, fn func(f pbField)) {
+// pbFields calls fn for each field of the message b, returning an error if
+// fields aren't ordered by number (as the Prometheus Go client writes them)
+// or if a non-repeated field appears twice.
+func pbFields(b []byte, repeated map[int]bool, fn func(f pbField) error) error {
 	last := 0
 	for len(b) > 0 {
 		tag, n := binary.Uvarint(b)
 		if n <= 0 || tag>>3 == 0 {
-			pbFailf("malformed tag: %x", b)
+			return fmt.Errorf("malformed tag: %x", b)
 		}
 		b = b[n:]
 		f := pbField{num: int(tag >> 3), typ: int(tag & 7)}
 		switch f.typ {
 		case wire.Varint:
 			if f.v, n = binary.Uvarint(b); n <= 0 {
-				pbFailf("malformed varint: %x", b)
+				return fmt.Errorf("malformed varint: %x", b)
 			}
 		case wire.Fixed64:
 			if len(b) < 8 {
-				pbFailf("short fixed64: %x", b)
+				return fmt.Errorf("short fixed64: %x", b)
 			}
 			f.v, n = binary.LittleEndian.Uint64(b), 8
 		case wire.Bytes:
 			size, m := binary.Uvarint(b)
 			if m <= 0 || size > uint64(len(b)-m) {
-				pbFailf("malformed length: %x", b)
+				return fmt.Errorf("malformed length: %x", b)
 			}
 			n = m + int(size)
 			f.data = b[m:n]
 		default:
-			pbFailf("field %d of wire type %d", f.num, f.typ)
+			return fmt.Errorf("field %d of wire type %d", f.num, f.typ)
 		}
 		b = b[n:]
 		if f.num < last || (f.num == last && !repeated[f.num]) {
-			pbFailf("field %d after field %d", f.num, last)
+			return fmt.Errorf("field %d after field %d", f.num, last)
 		}
 		last = f.num
-		fn(f)
+		if err := fn(f); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
-func pbWant(f pbField, typ int, msg string) {
+func pbWant(f pbField, typ int, msg string) error {
 	if f.typ != typ {
-		pbFailf("%s: field %d of wire type %d, want %d", msg, f.num, f.typ, typ)
+		return fmt.Errorf("%s: field %d of wire type %d, want %d", msg, f.num, f.typ, typ)
 	}
+	return nil
 }
 
 func unzigzag(v uint64) int64 {
@@ -127,67 +124,83 @@ func decodeProto(t *testing.T, b []byte) []pbFamily {
 	return fams
 }
 
-// decodeProtoErr is decodeProto for goroutines other than the test's: it
-// returns the first problem as an error.
-func decodeProtoErr(b []byte) (fams []pbFamily, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			f, ok := r.(pbFailure)
-			if !ok {
-				panic(r)
-			}
-			fams, err = nil, f.err
-		}
-	}()
+// decodeProtoErr decodes delimited MetricFamily messages and returns the
+// first problem as an error.
+func decodeProtoErr(b []byte) ([]pbFamily, error) {
+	var fams []pbFamily
 	for len(b) > 0 {
 		size, n := binary.Uvarint(b)
 		if n <= 0 || size > uint64(len(b)-n) {
-			pbFailf("malformed delimiter: %x", b)
+			return nil, fmt.Errorf("malformed delimiter: %x", b)
 		}
-		fams = append(fams, decodeFamily(b[n:n+int(size)]))
+		fam, err := decodeFamily(b[n : n+int(size)])
+		if err != nil {
+			return nil, err
+		}
+		fams = append(fams, fam)
 		b = b[n+int(size):]
 	}
 	return fams, nil
 }
 
-func decodeFamily(b []byte) pbFamily {
+func decodeFamily(b []byte) (pbFamily, error) {
 	var f pbFamily
 	seen := make(map[int]bool)
-	pbFields(b, map[int]bool{pbFamilyMetric: true}, func(fd pbField) {
+	err := pbFields(b, map[int]bool{pbFamilyMetric: true}, func(fd pbField) error {
 		seen[fd.num] = true
 		switch fd.num {
 		case pbFamilyName:
-			pbWant(fd, wire.Bytes, "MetricFamily")
+			if err := pbWant(fd, wire.Bytes, "MetricFamily"); err != nil {
+				return err
+			}
 			f.name = string(fd.data)
 		case pbFamilyHelp:
-			pbWant(fd, wire.Bytes, "MetricFamily")
+			if err := pbWant(fd, wire.Bytes, "MetricFamily"); err != nil {
+				return err
+			}
 			f.help = string(fd.data)
 		case pbFamilyType:
-			pbWant(fd, wire.Varint, "MetricFamily")
+			if err := pbWant(fd, wire.Varint, "MetricFamily"); err != nil {
+				return err
+			}
 			f.typ = fd.v
 		case pbFamilyMetric:
-			pbWant(fd, wire.Bytes, "MetricFamily")
-			f.metrics = append(f.metrics, decodeMetric(fd.data, f.typ))
+			if err := pbWant(fd, wire.Bytes, "MetricFamily"); err != nil {
+				return err
+			}
+			m, err := decodeMetric(fd.data, f.typ)
+			if err != nil {
+				return err
+			}
+			f.metrics = append(f.metrics, m)
 		case pbFamilyUnit:
-			pbWant(fd, wire.Bytes, "MetricFamily")
+			if err := pbWant(fd, wire.Bytes, "MetricFamily"); err != nil {
+				return err
+			}
 			f.unit = string(fd.data)
 		default:
-			pbFailf("MetricFamily: unexpected field %d", fd.num)
+			return fmt.Errorf("MetricFamily: unexpected field %d", fd.num)
 		}
+		return nil
 	})
-	if !seen[pbFamilyName] || !seen[pbFamilyHelp] || !seen[pbFamilyType] || len(f.metrics) == 0 {
-		pbFailf("MetricFamily %q without its name, help, type or metrics", f.name)
+	if err != nil {
+		return pbFamily{}, err
 	}
-	return f
+	if !seen[pbFamilyName] || !seen[pbFamilyHelp] || !seen[pbFamilyType] || len(f.metrics) == 0 {
+		return pbFamily{}, fmt.Errorf("MetricFamily %q without its name, help, type or metrics", f.name)
+	}
+	return f, nil
 }
 
 // decodeLabelPair decodes a LabelPair, which must have both its name and
 // its value, as name=value.
-func decodeLabelPair(b []byte) string {
+func decodeLabelPair(b []byte) (string, error) {
 	var name, value string
 	n := 0
-	pbFields(b, nil, func(l pbField) {
-		pbWant(l, wire.Bytes, "LabelPair")
+	err := pbFields(b, nil, func(l pbField) error {
+		if err := pbWant(l, wire.Bytes, "LabelPair"); err != nil {
+			return err
+		}
 		n++
 		switch l.num {
 		case pbLabelName:
@@ -195,88 +208,134 @@ func decodeLabelPair(b []byte) string {
 		case pbLabelValue:
 			value = string(l.data)
 		default:
-			pbFailf("LabelPair: unexpected field %d", l.num)
+			return fmt.Errorf("LabelPair: unexpected field %d", l.num)
 		}
+		return nil
 	})
-	if n != 2 {
-		pbFailf("LabelPair with %d fields", n)
+	if err != nil {
+		return "", err
 	}
-	return name + "=" + value
+	if n != 2 {
+		return "", fmt.Errorf("LabelPair with %d fields", n)
+	}
+	return name + "=" + value, nil
 }
 
-func decodeMetric(b []byte, typ uint64) pbMetric {
+func decodeMetric(b []byte, typ uint64) (pbMetric, error) {
 	m := pbMetric{created: "-"}
-	pbFields(b, map[int]bool{pbMetricLabel: true}, func(fd pbField) {
-		pbWant(fd, wire.Bytes, "Metric")
+	err := pbFields(b, map[int]bool{pbMetricLabel: true}, func(fd pbField) error {
+		if err := pbWant(fd, wire.Bytes, "Metric"); err != nil {
+			return err
+		}
 		switch {
 		case fd.num == pbMetricLabel:
-			m.labels = append(m.labels, decodeLabelPair(fd.data))
+			lp, err := decodeLabelPair(fd.data)
+			if err != nil {
+				return err
+			}
+			m.labels = append(m.labels, lp)
 		case fd.num == pbMetricGauge && typ == pbGauge:
 			m.kind = "gauge"
 			n := 0
-			pbFields(fd.data, nil, func(v pbField) {
+			if err := pbFields(fd.data, nil, func(v pbField) error {
 				if v.num != pbValue {
-					pbFailf("Gauge: unexpected field %d", v.num)
+					return fmt.Errorf("Gauge: unexpected field %d", v.num)
 				}
-				pbWant(v, wire.Fixed64, "Gauge")
+				if err := pbWant(v, wire.Fixed64, "Gauge"); err != nil {
+					return err
+				}
 				m.value = math.Float64frombits(v.v)
 				n++
-			})
+				return nil
+			}); err != nil {
+				return err
+			}
 			if n != 1 {
-				pbFailf("Gauge without a value")
+				return errors.New("Gauge without a value")
 			}
 		case fd.num == pbMetricCounter && typ == pbCounter:
 			m.kind = "counter"
 			n := 0
-			pbFields(fd.data, nil, func(v pbField) {
+			if err := pbFields(fd.data, nil, func(v pbField) error {
 				switch v.num {
 				case pbValue:
-					pbWant(v, wire.Fixed64, "Counter")
+					if err := pbWant(v, wire.Fixed64, "Counter"); err != nil {
+						return err
+					}
 					m.value = math.Float64frombits(v.v)
 					n++
 				case pbCounterExemplar:
-					pbWant(v, wire.Bytes, "Counter")
-					m.exemplar = decodeProtoExemplar(v.data)
+					if err := pbWant(v, wire.Bytes, "Counter"); err != nil {
+						return err
+					}
+					ex, err := decodeProtoExemplar(v.data)
+					if err != nil {
+						return err
+					}
+					m.exemplar = ex
 				case pbCounterCreated:
-					pbWant(v, wire.Bytes, "Counter")
-					m.created = decodeTimestamp(v.data)
+					if err := pbWant(v, wire.Bytes, "Counter"); err != nil {
+						return err
+					}
+					ts, err := decodeTimestamp(v.data)
+					if err != nil {
+						return err
+					}
+					m.created = ts
 				default:
-					pbFailf("Counter: unexpected field %d", v.num)
+					return fmt.Errorf("Counter: unexpected field %d", v.num)
 				}
-			})
+				return nil
+			}); err != nil {
+				return err
+			}
 			if n != 1 {
-				pbFailf("Counter without a value")
+				return errors.New("Counter without a value")
 			}
 		case fd.num == pbMetricHistogram && typ == pbHistogram:
 			m.kind = "histogram"
-			m.hist, m.created = decodeHist(fd.data)
+			h, created, err := decodeHist(fd.data)
+			if err != nil {
+				return err
+			}
+			m.hist, m.created = h, created
 		default:
-			pbFailf("Metric: unexpected field %d of a family of type %d", fd.num, typ)
+			return fmt.Errorf("Metric: unexpected field %d of a family of type %d", fd.num, typ)
 		}
+		return nil
 	})
-	if m.kind == "" {
-		pbFailf("Metric without a value")
+	if err != nil {
+		return pbMetric{}, err
 	}
-	return m
+	if m.kind == "" {
+		return pbMetric{}, errors.New("Metric without a value")
+	}
+	return m, nil
 }
 
-func decodeTimestamp(b []byte) string {
+func decodeTimestamp(b []byte) (string, error) {
 	var sec, ns int64
-	pbFields(b, nil, func(f pbField) {
-		pbWant(f, wire.Varint, "Timestamp")
+	err := pbFields(b, nil, func(f pbField) error {
+		if err := pbWant(f, wire.Varint, "Timestamp"); err != nil {
+			return err
+		}
 		switch f.num {
 		case pbSeconds:
 			sec = int64(f.v)
 		case pbNanos:
 			ns = int64(f.v)
 			if ns <= 0 || ns >= 1e9 {
-				pbFailf("Timestamp with %d nanoseconds", ns)
+				return fmt.Errorf("Timestamp with %d nanoseconds", ns)
 			}
 		default:
-			pbFailf("Timestamp: unexpected field %d", f.num)
+			return fmt.Errorf("Timestamp: unexpected field %d", f.num)
 		}
+		return nil
 	})
-	return fmt.Sprintf("%d.%09d", sec, ns)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%d.%09d", sec, ns), nil
 }
 
 // parseProtoTime returns the nanoseconds since the epoch of a time
@@ -294,11 +353,68 @@ func parseProtoTime(s string) (int64, error) {
 	return a*1e9 + b, nil
 }
 
+// decodeProtoExemplar decodes an Exemplar of the protobuf format, which
+// must have the label trace_id, perhaps span_id, a value and a timestamp,
+// and renders it as trace:span=value@timestamp.
+func decodeProtoExemplar(b []byte) (string, error) {
+	var labels []string
+	var value, ts string
+	err := pbFields(b, map[int]bool{pbExemplarLabel: true}, func(f pbField) error {
+		switch f.num {
+		case pbExemplarLabel:
+			if err := pbWant(f, wire.Bytes, "Exemplar"); err != nil {
+				return err
+			}
+			lp, err := decodeLabelPair(f.data)
+			if err != nil {
+				return err
+			}
+			labels = append(labels, lp)
+		case pbExemplarValue:
+			if err := pbWant(f, wire.Fixed64, "Exemplar"); err != nil {
+				return err
+			}
+			value = fmt.Sprint(math.Float64frombits(f.v))
+		case pbExemplarTimestamp:
+			if err := pbWant(f, wire.Bytes, "Exemplar"); err != nil {
+				return err
+			}
+			t, err := decodeTimestamp(f.data)
+			if err != nil {
+				return err
+			}
+			ts = t
+		default:
+			return fmt.Errorf("Exemplar: unexpected field %d", f.num)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	var trace, span string
+	switch {
+	case len(labels) == 1 && strings.HasPrefix(labels[0], "trace_id="):
+		trace = labels[0][len("trace_id="):]
+	case len(labels) == 2 && strings.HasPrefix(labels[0], "trace_id=") && strings.HasPrefix(labels[1], "span_id="):
+		trace, span = labels[0][len("trace_id="):], labels[1][len("span_id="):]
+	default:
+		return "", fmt.Errorf("Exemplar with the labels %q", labels)
+	}
+	if _, err := hex.DecodeString(trace + span); err != nil || len(trace) != 32 || (span != "" && len(span) != 16) {
+		return "", fmt.Errorf("Exemplar with the trace ID %q and span ID %q", trace, span)
+	}
+	if value == "" || ts == "" {
+		return "", errors.New("Exemplar without its value or timestamp")
+	}
+	return trace + ":" + span + "=" + value + "@" + ts, nil
+}
+
 // decodeHist decodes a Histogram, and checks that its counts add up: the
 // classic buckets are cumulative, up to the count, and the native buckets
 // add up to the count (at most, if the sum is NaN). It also checks its
 // exemplars (see checkHistExemplars).
-func decodeHist(b []byte) (pbHist, string) {
+func decodeHist(b []byte) (pbHist, string, error) {
 	var h pbHist
 	created := "-"
 	var uppers []float64
@@ -307,67 +423,99 @@ func decodeHist(b []byte) (pbHist, string) {
 	var negLen, posLen int64
 	seen := make(map[int]bool)
 	repeated := map[int]bool{pbHistBucket: true, pbHistNegativeSpan: true, pbHistNegativeDelta: true, pbHistPositiveSpan: true, pbHistPositiveDelta: true, pbHistExemplars: true}
-	pbFields(b, repeated, func(f pbField) {
+	err := pbFields(b, repeated, func(f pbField) error {
 		seen[f.num] = true
 		switch f.num {
 		case pbHistCount:
-			pbWant(f, wire.Varint, "Histogram")
+			if err := pbWant(f, wire.Varint, "Histogram"); err != nil {
+				return err
+			}
 			h.count = f.v
 		case pbHistSum:
-			pbWant(f, wire.Fixed64, "Histogram")
+			if err := pbWant(f, wire.Fixed64, "Histogram"); err != nil {
+				return err
+			}
 			h.sum = math.Float64frombits(f.v)
 		case pbHistBucket:
-			pbWant(f, wire.Bytes, "Histogram")
+			if err := pbWant(f, wire.Bytes, "Histogram"); err != nil {
+				return err
+			}
 			var cum uint64
 			var upper float64
 			var exemplar string
 			n := 0
-			pbFields(f.data, nil, func(g pbField) {
+			if err := pbFields(f.data, nil, func(g pbField) error {
 				n++
 				switch g.num {
 				case pbBucketCount:
-					pbWant(g, wire.Varint, "Bucket")
+					if err := pbWant(g, wire.Varint, "Bucket"); err != nil {
+						return err
+					}
 					cum = g.v
 				case pbBucketUpper:
-					pbWant(g, wire.Fixed64, "Bucket")
+					if err := pbWant(g, wire.Fixed64, "Bucket"); err != nil {
+						return err
+					}
 					upper = math.Float64frombits(g.v)
 				case pbBucketExemplar:
-					pbWant(g, wire.Bytes, "Bucket")
-					exemplar = decodeProtoExemplar(g.data)
+					if err := pbWant(g, wire.Bytes, "Bucket"); err != nil {
+						return err
+					}
+					ex, err := decodeProtoExemplar(g.data)
+					if err != nil {
+						return err
+					}
+					exemplar = ex
 					n--
 				default:
-					pbFailf("Bucket: unexpected field %d", g.num)
+					return fmt.Errorf("Bucket: unexpected field %d", g.num)
 				}
-			})
+				return nil
+			}); err != nil {
+				return err
+			}
 			if n != 2 {
-				pbFailf("Bucket with %d fields", n)
+				return fmt.Errorf("Bucket with %d fields", n)
 			}
 			uppers, cums = append(uppers, upper), append(cums, cum)
 			h.buckets = append(h.buckets, fmt.Sprintf("%v:%d", upper, cum))
 			h.bucketExemplars = append(h.bucketExemplars, exemplar)
 		case pbHistSchema:
-			pbWant(f, wire.Varint, "Histogram")
+			if err := pbWant(f, wire.Varint, "Histogram"); err != nil {
+				return err
+			}
 			h.schema = int32(unzigzag(f.v))
 		case pbHistZeroThreshold:
-			pbWant(f, wire.Fixed64, "Histogram")
+			if err := pbWant(f, wire.Fixed64, "Histogram"); err != nil {
+				return err
+			}
 			h.zt = math.Float64frombits(f.v)
 		case pbHistZeroCount:
-			pbWant(f, wire.Varint, "Histogram")
+			if err := pbWant(f, wire.Varint, "Histogram"); err != nil {
+				return err
+			}
 			h.zero = f.v
 		case pbHistNegativeSpan, pbHistPositiveSpan:
-			pbWant(f, wire.Bytes, "Histogram")
+			if err := pbWant(f, wire.Bytes, "Histogram"); err != nil {
+				return err
+			}
 			var offset, length int64
-			pbFields(f.data, nil, func(g pbField) {
-				pbWant(g, wire.Varint, "BucketSpan")
+			if err := pbFields(f.data, nil, func(g pbField) error {
+				if err := pbWant(g, wire.Varint, "BucketSpan"); err != nil {
+					return err
+				}
 				switch g.num {
 				case pbSpanOffset:
 					offset = unzigzag(g.v)
 				case pbSpanLength:
 					length = int64(g.v)
 				default:
-					pbFailf("BucketSpan: unexpected field %d", g.num)
+					return fmt.Errorf("BucketSpan: unexpected field %d", g.num)
 				}
-			})
+				return nil
+			}); err != nil {
+				return err
+			}
 			s := fmt.Sprintf("%d:%d", offset, length)
 			if f.num == pbHistNegativeSpan {
 				h.negSpans = append(h.negSpans, s)
@@ -377,37 +525,59 @@ func decodeHist(b []byte) (pbHist, string) {
 				posLen += length
 			}
 		case pbHistNegativeDelta:
-			pbWant(f, wire.Varint, "Histogram")
+			if err := pbWant(f, wire.Varint, "Histogram"); err != nil {
+				return err
+			}
 			negDeltas = append(negDeltas, unzigzag(f.v))
 		case pbHistPositiveDelta:
-			pbWant(f, wire.Varint, "Histogram")
+			if err := pbWant(f, wire.Varint, "Histogram"); err != nil {
+				return err
+			}
 			posDeltas = append(posDeltas, unzigzag(f.v))
 		case pbHistCreated:
-			pbWant(f, wire.Bytes, "Histogram")
-			created = decodeTimestamp(f.data)
+			if err := pbWant(f, wire.Bytes, "Histogram"); err != nil {
+				return err
+			}
+			ts, err := decodeTimestamp(f.data)
+			if err != nil {
+				return err
+			}
+			created = ts
 		case pbHistExemplars:
-			pbWant(f, wire.Bytes, "Histogram")
-			h.exemplars = append(h.exemplars, decodeProtoExemplar(f.data))
+			if err := pbWant(f, wire.Bytes, "Histogram"); err != nil {
+				return err
+			}
+			ex, err := decodeProtoExemplar(f.data)
+			if err != nil {
+				return err
+			}
+			h.exemplars = append(h.exemplars, ex)
 		default:
-			pbFailf("Histogram: unexpected field %d", f.num)
+			return fmt.Errorf("Histogram: unexpected field %d", f.num)
 		}
+		return nil
 	})
+	if err != nil {
+		return pbHist{}, "", err
+	}
 	if !seen[pbHistCount] || !seen[pbHistSum] {
-		pbFailf("Histogram without its count or sum")
+		return pbHist{}, "", errors.New("Histogram without its count or sum")
 	}
 	h.native = seen[pbHistSchema]
 	if h.native != seen[pbHistZeroThreshold] || h.native != seen[pbHistZeroCount] || (!h.native && (negLen > 0 || posLen > 0)) {
-		pbFailf("Histogram with some of the native fields: %v", seen)
+		return pbHist{}, "", fmt.Errorf("Histogram with some of the native fields: %v", seen)
 	}
 	if int64(len(negDeltas)) != negLen || int64(len(posDeltas)) != posLen {
-		pbFailf("spans of %d and %d buckets, %d and %d deltas", negLen, posLen, len(negDeltas), len(posDeltas))
+		return pbHist{}, "", fmt.Errorf("spans of %d and %d buckets, %d and %d deltas", negLen, posLen, len(negDeltas), len(posDeltas))
 	}
 	for i, n := range cums {
 		if n > h.count || i > 0 && (n < cums[i-1] || !(uppers[i] > uppers[i-1])) {
-			pbFailf("classic buckets %v with the count %d", h.buckets, h.count)
+			return pbHist{}, "", fmt.Errorf("classic buckets %v with the count %d", h.buckets, h.count)
 		}
 	}
-	checkHistExemplars(h, uppers, cums)
+	if err := checkHistExemplars(h, uppers, cums); err != nil {
+		return pbHist{}, "", err
+	}
 	if h.native {
 		total := h.zero
 		for _, ds := range []struct {
@@ -418,41 +588,36 @@ func decodeHist(b []byte) (pbHist, string) {
 			for _, d := range ds.deltas {
 				c += d
 				if c < 0 {
-					pbFailf("native bucket with the count %d", c)
+					return pbHist{}, "", fmt.Errorf("native bucket with the count %d", c)
 				}
 				*ds.counts = append(*ds.counts, c)
 				total += uint64(c)
 			}
 		}
 		if total != h.count && !(math.IsNaN(h.sum) && total < h.count) {
-			pbFailf("native buckets add up to %d, but the count is %d (sum %v)", total, h.count, h.sum)
+			return pbHist{}, "", fmt.Errorf("native buckets add up to %d, but the count is %d (sum %v)", total, h.count, h.sum)
 		}
 	}
-	return h, created
+	return h, created, nil
 }
 
 // checkHistExemplars checks the +Inf bucket and the exemplars of h, whose
 // classic buckets have the upper bounds uppers and the counts cums, as the
-// Prometheus Go client writes them. The +Inf bucket, which the count
-// implies, is written only to carry an exemplar, with the count: the +Inf
-// bucket's, or, in a histogram with native buckets only, which has no
-// other bucket, the latest of its exemplars, so a scraper that reads it as
-// a classic histogram gets one. Only native histograms have exemplars of
-// their own, and those with classic buckets too have the buckets'.
-func checkHistExemplars(h pbHist, uppers []float64, cums []uint64) {
+// Prometheus Go client writes them.
+func checkHistExemplars(h pbHist, uppers []float64, cums []uint64) error {
 	n := len(uppers)
 	inf := n > 0 && math.IsInf(uppers[n-1], 1)
 	if inf && (cums[n-1] != h.count || h.bucketExemplars[n-1] == "") {
-		pbFailf("+Inf bucket %s with the exemplar %q, and the count %d", h.buckets[n-1], h.bucketExemplars[n-1], h.count)
+		return fmt.Errorf("+Inf bucket %s with the exemplar %q, and the count %d", h.buckets[n-1], h.bucketExemplars[n-1], h.count)
 	}
 	switch {
 	case !h.native:
 		if len(h.exemplars) > 0 {
-			pbFailf("classic histogram with the exemplars %v", h.exemplars)
+			return fmt.Errorf("classic histogram with the exemplars %v", h.exemplars)
 		}
 	case n == 0 || n == 1 && inf:
 		if (len(h.exemplars) > 0) != inf {
-			pbFailf("histogram with native buckets only, the buckets %v and the exemplars %v", h.buckets, h.exemplars)
+			return fmt.Errorf("histogram with native buckets only, the buckets %v and the exemplars %v", h.buckets, h.exemplars)
 		}
 		if inf {
 			latest, lt := "", int64(0)
@@ -460,14 +625,14 @@ func checkHistExemplars(h pbHist, uppers []float64, cums []uint64) {
 				_, ts, _ := strings.Cut(x, "@")
 				at, err := parseProtoTime(ts)
 				if err != nil {
-					pbFailf("exemplar %q: %v", x, err)
+					return fmt.Errorf("exemplar %q: %w", x, err)
 				}
 				if latest == "" || at > lt {
 					latest, lt = x, at
 				}
 			}
 			if h.bucketExemplars[0] != latest {
-				pbFailf("+Inf bucket with the exemplar %s, but the latest of %v is %s", h.bucketExemplars[0], h.exemplars, latest)
+				return fmt.Errorf("+Inf bucket with the exemplar %s, but the latest of %v is %s", h.bucketExemplars[0], h.exemplars, latest)
 			}
 		}
 	default:
@@ -478,9 +643,10 @@ func checkHistExemplars(h pbHist, uppers []float64, cums []uint64) {
 			}
 		}
 		if !slices.Equal(xs, h.exemplars) {
-			pbFailf("buckets with the exemplars %v, histogram with %v", xs, h.exemplars)
+			return fmt.Errorf("buckets with the exemplars %v, histogram with %v", xs, h.exemplars)
 		}
 	}
+	return nil
 }
 
 // render writes h in a form that's easy to compare.

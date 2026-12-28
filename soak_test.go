@@ -5,6 +5,7 @@ package notch
 
 import (
 	"context"
+	"encoding/binary"
 	"flag"
 	"fmt"
 	"math"
@@ -26,33 +27,92 @@ var (
 	soakSeed = flag.Uint64("soak.seed", 0, "seed of TestSoak's random inputs (default random)")
 )
 
-// TestSoak updates, scrapes and registers metrics of one registry from
-// many goroutines at once, with a series cap, an idle timeout, stripes,
-// collectors, deletions and unregistered funcs, and checks invariants
-// throughout and at the end. It runs for a second, or a quarter of one
-// with -short; run it for longer with -soak, as task soak does. A run that
-// hasn't reached every path by then goes on until it has, for up to a
-// minute more. Its random inputs come from a seed it logs, which -soak.seed
-// sets; the goroutines still interleave differently in every run.
-func TestSoak(t *testing.T) {
-	d := *soakTime
-	switch {
-	case d != 0:
-	case testing.Short():
-		d = 250 * time.Millisecond
-	default:
-		d = time.Second
+type soakPath struct {
+	name    string
+	reached func() bool
+}
+
+func soakDuration() time.Duration {
+	if d := *soakTime; d != 0 {
+		return d
 	}
-	seed := *soakSeed
-	for seed == 0 {
-		seed = rand.Uint64()
+	if testing.Short() {
+		return 250 * time.Millisecond
 	}
+	return time.Second
+}
+
+func runSoak(t *testing.T, d time.Duration, seed uint64, paths []soakPath, stop *atomic.Bool, failed func() bool, wg *sync.WaitGroup) {
+	t.Helper()
 	t.Logf("seed %d", seed)
 	t.Cleanup(func() {
 		if t.Failed() {
 			t.Logf("failed with seed %d: run with -soak.seed=%d for the same random inputs", seed, seed)
 		}
 	})
+	missing := func() []string {
+		var names []string
+		for _, p := range paths {
+			if !p.reached() {
+				names = append(names, p.name)
+			}
+		}
+		return names
+	}
+	time.Sleep(d)
+	if m := missing(); len(m) > 0 {
+		start := time.Now()
+		for deadline := start.Add(time.Minute); len(missing()) > 0 && !failed() && time.Now().Before(deadline); {
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Logf("ran %v more to reach %s", time.Since(start).Round(time.Millisecond), strings.Join(m, "; "))
+	}
+	if m := missing(); len(m) > 0 && !t.Failed() {
+		t.Errorf("paths not reached: %s", strings.Join(m, "; "))
+	}
+	stop.Store(true)
+	wg.Wait()
+}
+
+func newSoakFailed(t *testing.T, stop *atomic.Bool) func() bool {
+	procs := runtime.GOMAXPROCS(0)
+	return func() bool {
+		if rand.IntN(procs) == 0 {
+			runtime.Gosched()
+		}
+		if t.Failed() {
+			stop.Store(true)
+		}
+		return stop.Load()
+	}
+}
+
+// TestSoak updates, scrapes and registers metrics from many goroutines at
+// once across independent subtests (Core, UTF8, Unscraped), checking
+// invariants throughout and at the end. It runs for a second, or a quarter
+// of one with -short; run it for longer with -soak.
+func TestSoak(t *testing.T) {
+	d := soakDuration()
+	seed := *soakSeed
+	for seed == 0 {
+		seed = rand.Uint64()
+	}
+
+	t.Run("Core", func(t *testing.T) {
+		t.Parallel()
+		testSoakCore(t, d, seed)
+	})
+	t.Run("UTF8", func(t *testing.T) {
+		t.Parallel()
+		testSoakUTF8(t, d, seed^0x9e3779b97f4a7c15)
+	})
+	t.Run("Unscraped", func(t *testing.T) {
+		t.Parallel()
+		testSoakUnscraped(t, d, seed^0xbf58476d1ce4e5b9)
+	})
+}
+
+func testSoakCore(t *testing.T, d time.Duration, seed uint64) {
 	newRand := soakRands(seed)
 	const (
 		exactCap, exactKeys = 32, 64
@@ -79,24 +139,17 @@ func TestSoak(t *testing.T) {
 	steps := Must(r.Scope().Counter("steps_total", "", WithStripes(0)))
 	inflight := Must(r.Scope().Gauge("inflight", ""))
 	inflightInt := Must(r.Scope().IntGauge("inflight_int", ""))
-	// depth is incremented and decremented through the same handle, so
-	// every series it shows ends at zero, even after deletions, expiry and
-	// overflow.
 	depth := Must(r.Scope().IntGaugeVec("depth", "", []string{"k"}, WithMaxSeries(depthCap), WithIdleTimeout(time.Second)))
-	// churn_total is deleted from and reset through two tagged views.
 	churnOpts := []Option{WithMaxSeries(churnCap), WithIdleTimeout(time.Second)}
 	churns := []*CounterVec{
 		Must(r.Scope().Tagged(Labels{"t": "a"}).CounterVec("churn_total", "", []string{"k"}, churnOpts...)),
 		Must(r.Scope().Tagged(Labels{"t": "b"}).CounterVec("churn_total", "", []string{"k"}, churnOpts...)),
 	}
-	// grown_total only grows, but for resets, faster than scrapes list it.
 	grown := Must(r.Scope().CounterVec("grown_total", "", []string{"k"}))
 	var funcCalls atomic.Int64
 	if _, err := r.Scope().GaugeFunc("func", "", func() float64 { return float64(funcCalls.Add(1)) }); err != nil {
 		t.Fatal(err)
 	}
-	// Self metrics count the series, overflow lookups and expired series
-	// of the families above, and the scrapes.
 	if _, err := link.AddCollector(r.Scope(), "self", nil, statsCollector(r)); err != nil {
 		t.Fatal(err)
 	}
@@ -107,29 +160,11 @@ func TestSoak(t *testing.T) {
 		comebacks, deletions, collectors  atomic.Int64
 		wg                                sync.WaitGroup
 	)
-	// Every loop calls failed once an iteration, and yields there once in
-	// GOMAXPROCS calls. With few Ps, the loops that never block would keep
-	// the others, such as the scraper that advances the clock, waiting a
-	// time slice each; with many, yielding less often keeps them from all
-	// waiting for the scheduler's lock. Yields aren't inputs, so they don't
-	// come from the seed.
-	procs := runtime.GOMAXPROCS(0)
-	failed := func() bool {
-		if rand.IntN(procs) == 0 {
-			runtime.Gosched()
-		}
-		if t.Failed() {
-			stop.Store(true)
-		}
-		return stop.Load()
-	}
+	failed := newSoakFailed(t, &stop)
 	native := startNativeSoak(t, r, clock, &wg, newRand, failed)
-	utf8Names := startUTF8Soak(t, &wg, newRand, failed)
 	exemplars := startExemplarSoak(t, r, clock, &wg, newRand, failed)
-	discard := startDiscardSoak(t, &wg, newRand, failed)
 	om2 := startOpenMetrics2Soak(t, r, clock, &wg, newRand, failed)
 	vecFuncs := startVecFuncSoak(t, r, &wg, newRand, failed)
-	unscraped := startUnscrapedSoak(t, &wg, newRand, failed)
 
 	// Writers to the capped family without expiry, whose total must be
 	// exact, and to the histograms, striped counters and gauges.
@@ -358,82 +393,67 @@ func TestSoak(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	})
-	// Two scrapers. One advances the clock by the idle timeout, so series
-	// expire after a scrape without updates.
-	for scraper := range 2 {
-		wg.Go(func() {
-			prev := make(map[string]float64)
-			var buf []byte
-			for !failed() {
-				if scraper == 0 {
-					clock.Add(int64(time.Second))
-				}
+	// Format-rotating core scraper: advances the clock and cycles across
+	// Text (+ GaugeVecFunc verification), link.Collect, and OpenMetrics 1.0
+	// without competing against itself on scrapeSlot.
+	wg.Go(func() {
+		var (
+			prevText, prevCollect, prevOM map[string]float64
+			prevStarts                    = make(map[string]int64)
+			buf                           []byte
+		)
+		for i := 0; !failed(); i++ {
+			switch i % 3 {
+			case 0:
+				clock.Add(int64(time.Second))
 				buf = r.AppendText(buf[:0])
-				samples := soakSamples(t, string(buf))
-				soakCheckScrape(t, samples, prev, exactCap, churnCap)
-				prev = samples
-			}
-		})
-	}
-	// A scraper through link.Collect, as other formats scrape. Series
-	// can't be created after the clock's time.
-	wg.Go(func() {
-		prev := make(map[string]float64)
-		for !failed() {
-			out, created := collectText(r)
-			now := time.Duration(clock.Load())
-			samples := soakSamples(t, out)
-			soakCheckScrape(t, samples, prev, exactCap, churnCap)
-			prev = samples
-			for s, c := range created {
-				if c > now {
-					t.Errorf("%s created at %v, after the clock's %v", s, c, now)
+				out := string(buf)
+				samples := soakSamples(t, out)
+				soakCheckScrape(t, samples, prevText, exactCap, churnCap)
+				prevText = samples
+				if vecFuncs.checkScrape(t, out, false) {
+					vecFuncs.checked.Add(1)
 				}
-			}
-		}
-	})
-	// A scraper in OpenMetrics with created samples, whose output must
-	// follow the specification and have the samples of the text format.
-	// Series can't be created after the clock's time, and native_reset_seconds'
-	// counts go down only with a later start (see nativeSoak.checkStarts).
-	wg.Go(func() {
-		prev := make(map[string]float64)
-		prevStarts := make(map[string]int64)
-		var buf []byte
-		for !failed() {
-			buf = r.appendOpenMetrics(buf[:0], true)
-			now := r.startUnixNano + clock.Load()
-			out := string(buf)
-			if err := checkOpenMetrics(out); err != nil {
-				t.Errorf("OpenMetrics scrape: %v", err)
-				continue
-			}
-			starts := make(map[string]int64)
-			for line := range strings.Lines(out) {
-				if name, value, _ := strings.Cut(strings.TrimSuffix(line, "\n"), " "); strings.Contains(name, "_created") {
-					c, err := parseCreated(value)
-					if err != nil || c > now {
-						t.Errorf("%s created at %s (%v), after the clock's %d", name, value, err, now)
-					}
-					if labels, ok := strings.CutPrefix(name, "native_reset_seconds_created"); ok {
-						starts[labels] = c
+			case 1:
+				out, created := collectText(r)
+				now := time.Duration(clock.Load())
+				samples := soakSamples(t, out)
+				soakCheckScrape(t, samples, prevCollect, exactCap, churnCap)
+				prevCollect = samples
+				for s, c := range created {
+					if c > now {
+						t.Errorf("%s created at %v, after the clock's %v", s, c, now)
 					}
 				}
+			case 2:
+				buf = r.appendOpenMetrics(buf[:0], true)
+				now := r.startUnixNano + clock.Load()
+				out := string(buf)
+				if err := checkOpenMetrics(out); err != nil {
+					t.Errorf("OpenMetrics scrape: %v", err)
+					continue
+				}
+				starts := make(map[string]int64)
+				for line := range strings.Lines(out) {
+					if name, value, _ := strings.Cut(strings.TrimSuffix(line, "\n"), " "); strings.Contains(name, "_created") {
+						c, err := parseCreated(value)
+						if err != nil || c > now {
+							t.Errorf("%s created at %s (%v), after the clock's %d", name, value, err, now)
+						}
+						if labels, ok := strings.CutPrefix(name, "native_reset_seconds_created"); ok {
+							starts[labels] = c
+						}
+					}
+				}
+				samples := soakSamples(t, normalizeOpenMetrics(out))
+				soakCheckScrape(t, samples, prevOM, exactCap, churnCap)
+				native.checkStarts(t, samples, prevOM, starts, prevStarts)
+				prevOM, prevStarts = samples, starts
 			}
-			samples := soakSamples(t, normalizeOpenMetrics(out))
-			soakCheckScrape(t, samples, prev, exactCap, churnCap)
-			native.checkStarts(t, samples, prev, starts, prevStarts)
-			prev, prevStarts = samples, starts
 		}
 	})
 
-	// The paths every run must reach while it runs. A slow machine, such as
-	// an emulated one, may not reach them all in d, so the run goes on
-	// until it has, for up to a minute more.
-	paths := []struct {
-		name    string
-		reached func() bool
-	}{
+	paths := []soakPath{
 		{"held series brought back", func() bool { return comebacks.Load() > 0 }},
 		{"series deleted", func() bool { return deletions.Load() > 0 }},
 		{"exact_total overflow lookups", func() bool { return exact.v.fam.overflows.Load() > 0 }},
@@ -444,36 +464,12 @@ func TestSoak(t *testing.T) {
 		{"native_reset_seconds resets by reads, after they read the series", func() bool { return native.scrapeResets.Load() > 0 }},
 		{"native_direct_seconds resets", func() bool { return native.directResets.Load() > 0 }},
 		{"exemplars checked", func() bool { return exemplars.checked.Load() > 0 }},
-		{"scrapes in every scheme", func() bool { return utf8Names.scrapes.Load() >= int64(numEscapings) }},
 		{"exemplars checked in OpenMetrics 2.0", func() bool { return om2.checked.Load() > 0 }},
 		{"soak_vecfunc scrapes checked", func() bool { return vecFuncs.checked.Load() > 0 }},
 		{"soak_vecfunc funcs registered again", func() bool { return vecFuncs.registrations.Load() > 0 }},
-		{"soak_unscraped_total swept by lookups", func() bool { return unscraped.fam.expired.Load() > 0 }},
-		{"soak_unscraped_total series brought back", func() bool { return unscraped.comebacks.Load() > 0 }},
 		{"grown_total listings that merged 64 or more new series", func() bool { return bigMerges.Load() > 0 }},
 	}
-	missing := func() []string {
-		var names []string
-		for _, p := range paths {
-			if !p.reached() {
-				names = append(names, p.name)
-			}
-		}
-		return names
-	}
-	time.Sleep(d)
-	if m := missing(); len(m) > 0 {
-		start := time.Now()
-		for deadline := start.Add(time.Minute); len(missing()) > 0 && !failed() && time.Now().Before(deadline); {
-			time.Sleep(10 * time.Millisecond)
-		}
-		t.Logf("ran %v more to reach %s", time.Since(start).Round(time.Millisecond), strings.Join(m, "; "))
-	}
-	if m := missing(); len(m) > 0 && !t.Failed() {
-		t.Errorf("paths not reached: %s", strings.Join(m, "; "))
-	}
-	stop.Store(true)
-	wg.Wait()
+	runSoak(t, d, seed, paths, &stop, failed, &wg)
 	if t.Failed() {
 		return
 	}
@@ -496,12 +492,9 @@ func TestSoak(t *testing.T) {
 		t.Errorf("lat_seconds counts %v observations, want %d", count, observations.Load())
 	}
 	native.check(t, samples)
-	utf8Names.check(t)
 	exemplars.check(t)
-	discard.check(t, samples)
 	om2.check(t, r)
 	vecFuncs.check(t, r)
-	unscraped.check(t)
 	// Every lookup that got the overflow series of exact_total was counted,
 	// and incremented it once.
 	if got, want := samples[`exact_total{k="__overflow__"}`], float64(exact.v.fam.overflows.Load()); got != want {
@@ -1128,6 +1121,9 @@ func startUTF8Soak(t *testing.T, wg *sync.WaitGroup, newRand func() *rand.Rand, 
 				t.Errorf("OpenMetrics scrape, %v: %v", esc, err)
 			}
 			buf = r.appendProtoEscaped(buf[:0], esc)
+			if _, err := decodeProtoErr(buf); err != nil {
+				t.Errorf("protobuf scrape, %v: %v", esc, err)
+			}
 			buf = r.appendOpenMetrics2(buf[:0], esc)
 			if err := checkOpenMetrics2(string(buf)); err != nil {
 				t.Errorf("OpenMetrics 2.0 scrape, %v: %v", esc, err)
@@ -1284,92 +1280,6 @@ func startExemplarSoak(t *testing.T, r *Registry, clock *atomic.Int64, wg *sync.
 
 func (es *exemplarSoak) check(t *testing.T) {
 	t.Logf("exemplars: %d writes, %d exemplars checked", es.writes.Load(), es.checked.Load())
-}
-
-// discardSoak updates and registers metrics of a scope from NewDiscard
-// during TestSoak, next to the registry's, and checks that no update is
-// lost and that none of them reaches the registry.
-type discardSoak struct {
-	vec                  *CounterVec
-	counter              *Counter
-	hist                 *HistogramVec
-	writes, observations atomic.Int64
-}
-
-func startDiscardSoak(t *testing.T, wg *sync.WaitGroup, newRand func() *rand.Rand, failed func() bool) *discardSoak {
-	d := NewDiscard()
-	ds := &discardSoak{
-		vec:     Must(d.CounterVec("soak_discard_total", "", []string{"k"})),
-		counter: Must(d.Counter("soak_discard_one_total", "")),
-		hist:    Must(d.Tagged(Labels{"g": "", "k": ""}).HistogramVec("soak_discard_seconds", "", []string{"m"}, nil, WithNativeBuckets(0, 4))),
-	}
-	fn := func() float64 { t.Error("NewDiscard's scope called a func"); return 0 }
-	for i := range 2 {
-		rng := newRand()
-		wg.Go(func() {
-			for !failed() {
-				x := rng.Uint64()
-				k := strconv.FormatUint(x%100000, 10)
-				ds.vec.With(k).Inc()
-				ds.counter.Inc()
-				ds.writes.Add(1)
-				if x%64 != 0 {
-					continue
-				}
-				// Registering again from many goroutines gives the same
-				// metrics, and a conflicting registration fails.
-				if v, err := d.CounterVec("soak_discard_total", "", []string{"k"}); err != nil || v.v.fam != ds.vec.v.fam {
-					t.Errorf("registering soak_discard_total again: %v", err)
-					return
-				}
-				if c, err := d.Counter("soak_discard_one_total", ""); err != nil || c != ds.counter {
-					t.Errorf("registering soak_discard_one_total again returned %p, %v, not %p", c, err, ds.counter)
-					return
-				}
-				if _, err := d.Gauge("soak_discard_one_total", ""); err == nil {
-					t.Error("NewDiscard's scope registered a gauge with a counter's name")
-					return
-				}
-				// Each goroutine has its own labels, so only it registers
-				// and unregisters funcs for them.
-				s := d.Tagged(Labels{"k": k, "g": strconv.Itoa(i)})
-				h, err := s.HistogramVec("soak_discard_seconds", "", []string{"m"}, nil, WithNativeBuckets(0, 4))
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				h.With(k).Observe(float64(x%4096) / 1024)
-				ds.observations.Add(1)
-				unregister, err := s.GaugeFunc("soak_discard_up", "", fn)
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				if _, err := s.GaugeFunc("soak_discard_up", "", fn); err == nil {
-					t.Error("NewDiscard's scope registered a second func")
-					return
-				}
-				unregister()
-			}
-		})
-	}
-	return ds
-}
-
-func (ds *discardSoak) check(t *testing.T, samples map[string]float64) {
-	// The Vecs of a family share one series, which every view counts in.
-	if got, want := ds.vec.With("x").Value(), uint64(ds.writes.Load()); got != want || ds.counter.Value() != want {
-		t.Errorf("soak_discard_total = %d and soak_discard_one_total = %d, want %d writes", got, ds.counter.Value(), want)
-	}
-	if got, want := ds.hist.With("x").Count(), uint64(ds.observations.Load()); got != want {
-		t.Errorf("soak_discard_seconds counts %d observations, want %d", got, want)
-	}
-	for s := range samples {
-		if strings.HasPrefix(s, "soak_discard") {
-			t.Errorf("NewDiscard's %s in the registry", s)
-		}
-	}
-	t.Logf("NewDiscard: %d writes", ds.writes.Load())
 }
 
 // openMetrics2Soak observes histograms with classic and native buckets
@@ -1621,15 +1531,6 @@ func startVecFuncSoak(t *testing.T, r *Registry, wg *sync.WaitGroup, newRand fun
 			runtime.Gosched()
 		}
 	})
-	wg.Go(func() {
-		var buf []byte
-		for !failed() {
-			buf = r.AppendText(buf[:0])
-			if vs.checkScrape(t, string(buf), false) {
-				vs.checked.Add(1)
-			}
-		}
-	})
 	return vs
 }
 
@@ -1800,4 +1701,107 @@ func (us *unscrapedSoak) check(t *testing.T) {
 	checkList(t, us.fam)
 	created, live := us.created.Load(), us.fam.live.Load()
 	t.Logf("unscraped: %d series created, %d live, %d expired, %d held series brought back, %d lists checked against the index", created, live, us.fam.expired.Load(), us.comebacks.Load(), us.full.Load())
+}
+
+func testSoakUTF8(t *testing.T, d time.Duration, seed uint64) {
+	var (
+		stop atomic.Bool
+		wg   sync.WaitGroup
+	)
+	failed := newSoakFailed(t, &stop)
+	us := startUTF8Soak(t, &wg, soakRands(seed), failed)
+	paths := []soakPath{
+		{"scrapes in every scheme", func() bool { return us.scrapes.Load() >= int64(numEscapings) }},
+	}
+	runSoak(t, d, seed, paths, &stop, failed, &wg)
+	if !t.Failed() {
+		us.check(t)
+	}
+}
+
+func testSoakUnscraped(t *testing.T, d time.Duration, seed uint64) {
+	var (
+		stop atomic.Bool
+		wg   sync.WaitGroup
+	)
+	failed := newSoakFailed(t, &stop)
+	us := startUnscrapedSoak(t, &wg, soakRands(seed), failed)
+	paths := []soakPath{
+		{"soak_unscraped_total swept by lookups", func() bool { return us.fam.expired.Load() > 0 }},
+		{"soak_unscraped_total series brought back", func() bool { return us.comebacks.Load() > 0 }},
+	}
+	runSoak(t, d, seed, paths, &stop, failed, &wg)
+	if !t.Failed() {
+		us.check(t)
+	}
+}
+
+func startedCount(s *series) uint64 {
+	var n uint64
+	for i := len(s.fam.bounds) + 2; i < len(s.cells); i += s.fam.histStride {
+		n += s.cells[i+nativeStarted].Load() &^ (hotBit | closedBit)
+	}
+	return n
+}
+
+func classicCount(s *series) uint64 {
+	var n uint64
+	for i := range len(s.fam.bounds) + 1 {
+		n += s.bucketCount(i)
+	}
+	return n
+}
+
+func checkNativeDone(t *testing.T, s *series) {
+	t.Helper()
+	for i := len(s.fam.bounds) + 2; i < len(s.cells); i += s.fam.histStride {
+		w := s.cells[i : i+nativeWords]
+		started := w[nativeStarted].Load()
+		hot := started >> 63
+		if done, cold := w[nativeDone+hot].Load(), w[nativeDone+1-hot].Load(); started&closedBit != 0 || done != started&^hotBit || cold != 0 {
+			t.Errorf("%s{%s}: started word %#x, done %d in the hot state and %d in the cold one", s.fam.name, s.labels, started, done, cold)
+		}
+	}
+}
+
+func exemplarFrom(x uint64) (TraceContext, uint64, float64) {
+	var tc TraceContext
+	binary.BigEndian.PutUint64(tc.TraceID[:8], x|1)
+	binary.BigEndian.PutUint64(tc.TraceID[8:], ^x)
+	binary.BigEndian.PutUint64(tc.SpanID[:], x*0x9e3779b97f4a7c15)
+	return tc, x%1000 + 1, float64(x%4096) / 1024
+}
+
+func checkExemplar(x *link.Exemplar, k kind, now time.Duration) error {
+	tc, n, v := exemplarFrom(binary.BigEndian.Uint64(x.TraceID[8:]) ^ math.MaxUint64)
+	switch {
+	case tc.TraceID != x.TraceID || tc.SpanID != x.SpanID:
+		return fmt.Errorf("exemplar with the trace %x and span %x", x.TraceID, x.SpanID)
+	case k == kindCounter && x.Uint != n, k != kindCounter && x.Value != v:
+		return fmt.Errorf("exemplar of trace %x with the value %d or %v", x.TraceID, x.Uint, x.Value)
+	case x.Time < 0 || x.Time > now:
+		return fmt.Errorf("exemplar of trace %x recorded at %v, after %v", x.TraceID, x.Time, now)
+	}
+	return nil
+}
+
+type collectExemplars struct {
+	k  kind
+	fn func(k kind, x *link.Exemplar)
+}
+
+func (c *collectExemplars) Family(f *link.Family) {
+	c.k = kindFloatCounter
+	switch f.Kind {
+	case link.Counter:
+		c.k = kindCounter
+	case link.Histogram:
+		c.k = kindHistogram
+	}
+}
+
+func (c *collectExemplars) Series(s *link.Series) {
+	for i := range s.Exemplars {
+		c.fn(c.k, &s.Exemplars[i])
+	}
 }

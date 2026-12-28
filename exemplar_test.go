@@ -4,14 +4,11 @@
 package notch
 
 import (
-	"encoding/hex"
 	"fmt"
 	"math"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/novabyte/notch/internal/wire"
 )
 
 // exemplarRegistry returns a registry with exemplars of every kind,
@@ -228,12 +225,16 @@ func TestExemplarsProtoNativeOnly(t *testing.T) {
 }
 
 func TestNativeExemplarSlot(t *testing.T) {
-	for v, want := range map[float64]int{
-		1: 0, 3.9: 0, -2: 0, 4: 1, 15.9: 1, 16: 2, 0.25: 7, 0.999: 7, 0.0625: 6,
-		65536: 0, 1 << 20: 2, 0: 7, math.Inf(1): 7, math.NaN(): 7,
+	t.Parallel()
+	for _, tc := range []struct {
+		v    float64
+		want int
+	}{
+		{1, 0}, {3.9, 0}, {-2, 0}, {4, 1}, {15.9, 1}, {16, 2}, {0.25, 7}, {0.999, 7}, {0.0625, 6},
+		{65536, 0}, {1 << 20, 2}, {0, 7}, {math.Inf(1), 7}, {math.NaN(), 7},
 	} {
-		if got := nativeExemplarSlot(v); got != want {
-			t.Errorf("nativeExemplarSlot(%v) = %d, want %d", v, got, want)
+		if got := nativeExemplarSlot(tc.v); got != tc.want {
+			t.Errorf("nativeExemplarSlot(%v) = %d, want %d", tc.v, got, tc.want)
 		}
 	}
 }
@@ -285,45 +286,6 @@ func TestExemplarsIdleAndDelete(t *testing.T) {
 	if got := exemplars(); got != "03" {
 		t.Errorf("exemplars of the new series: %q", got)
 	}
-}
-
-// decodeProtoExemplar decodes an Exemplar of the protobuf format, which
-// must have the label trace_id, perhaps span_id, a value and a timestamp,
-// and renders it as trace:span=value@timestamp.
-func decodeProtoExemplar(b []byte) string {
-	var labels []string
-	var value, ts string
-	pbFields(b, map[int]bool{pbExemplarLabel: true}, func(f pbField) {
-		switch f.num {
-		case pbExemplarLabel:
-			pbWant(f, wire.Bytes, "Exemplar")
-			labels = append(labels, decodeLabelPair(f.data))
-		case pbExemplarValue:
-			pbWant(f, wire.Fixed64, "Exemplar")
-			value = fmt.Sprint(math.Float64frombits(f.v))
-		case pbExemplarTimestamp:
-			pbWant(f, wire.Bytes, "Exemplar")
-			ts = decodeTimestamp(f.data)
-		default:
-			pbFailf("Exemplar: unexpected field %d", f.num)
-		}
-	})
-	var trace, span string
-	switch {
-	case len(labels) == 1 && strings.HasPrefix(labels[0], "trace_id="):
-		trace = labels[0][len("trace_id="):]
-	case len(labels) == 2 && strings.HasPrefix(labels[0], "trace_id=") && strings.HasPrefix(labels[1], "span_id="):
-		trace, span = labels[0][len("trace_id="):], labels[1][len("span_id="):]
-	default:
-		pbFailf("Exemplar with the labels %q", labels)
-	}
-	if _, err := hex.DecodeString(trace + span); err != nil || len(trace) != 32 || (span != "" && len(span) != 16) {
-		pbFailf("Exemplar with the trace ID %q and span ID %q", trace, span)
-	}
-	if value == "" || ts == "" {
-		pbFailf("Exemplar without its value or timestamp")
-	}
-	return trace + ":" + span + "=" + value + "@" + ts
 }
 
 func BenchmarkAddWithExemplar(b *testing.B) {

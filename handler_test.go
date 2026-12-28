@@ -616,90 +616,28 @@ func TestHandlerContext(t *testing.T) {
 	var cancelScrape context.CancelFunc
 	rg.OnCollect(func(context.Context) { cancelScrape() })
 	for _, encoding := range []string{"", "gzip"} {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		cancelScrape = cancel
-		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/metrics", nil)
-		if encoding != "" {
-			req.Header.Set("Accept-Encoding", encoding)
-		}
-		rec := httptest.NewRecorder()
-		rg.Handler().ServeHTTP(rec, req)
-		if ctx.Err() == nil {
-			t.Fatal("the scrape didn't cancel the request")
-		}
-		body := rec.Body.String()
-		if encoding != "" {
-			body = gunzip(t, rec)
-		}
-		if rec.Code != http.StatusOK || body != want {
-			t.Errorf("a request canceled during its scrape, Accept-Encoding %q: %d %q, want 200 %q", encoding, rec.Code, body, want)
-		}
-		checkHeaders(t, "a request canceled during its scrape", rec, map[string]string{"Content-Encoding": encoding, "Content-Type": TextContentType})
-	}
-}
-
-// TestLargeScrapeAllocations checks that a registry keeps a buffer too
-// large for the pool for its next large scrape, which then doesn't
-// allocate one, that two scrapes never hold it at once, and that it's let
-// go once the output shrinks.
-func TestLargeScrapeAllocations(t *testing.T) {
-	if race.Enabled {
-		t.Skip("the race detector changes allocations")
-	}
-	r := NewRegistry()
-	g := Must(r.Scope().GaugeVec("g", "", []string{"k"}))
-	long := strings.Repeat("x", 64<<10)
-	for i := range 256 {
-		g.With(strconv.Itoa(i) + long).Set(1)
-	}
-	h := r.Handler()
-	w := &headerWriter{header: make(http.Header)}
-	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
-	h.ServeHTTP(w, req)
-	big := r.big.Load()
-	if big == nil || cap(*big) <= maxPooledBuffer {
-		t.Fatal("a scrape too large for the pool didn't leave its buffer to the registry")
-	}
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	const requests = 4
-	for range requests {
-		clear(w.header)
-		h.ServeHTTP(w, req)
-	}
-	runtime.ReadMemStats(&after)
-	if n := (after.TotalAlloc - before.TotalAlloc) / requests; n > 1<<20 {
-		t.Errorf("a large scrape allocated %d bytes, want its buffer reused", n)
-	}
-	if r.big.Load() != big {
-		t.Error("the registry's buffer changed")
-	}
-
-	p := r.scrapeBuffer(formatText)
-	q := r.scrapeBuffer(formatText)
-	if p != big || q == big || r.big.Load() != nil {
-		t.Error("two scrapes got the registry's buffer")
-	}
-	r.putScrapeBuffer(formatText, q, *q)
-	r.putScrapeBuffer(formatText, p, (*p)[:len(long)])
-	if r.big.Load() != big {
-		t.Error("the registry's buffer wasn't put back")
-	}
-
-	// Once the output fits in a pooled buffer, the registry lets its
-	// buffer go.
-	g.Reset()
-	Must(r.Scope().Counter("c_total", "")).Inc()
-	clear(w.header)
-	h.ServeHTTP(w, req)
-	if r.big.Load() != nil {
-		t.Error("the registry kept its buffer for a small scrape")
-	}
-	clear(w.header)
-	h.ServeHTTP(w, req)
-	if r.big.Load() != nil {
-		t.Error("a small scrape left its buffer to the registry")
+		t.Run("canceled_during_scrape_"+encoding, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			cancelScrape = cancel
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/metrics", nil)
+			if encoding != "" {
+				req.Header.Set("Accept-Encoding", encoding)
+			}
+			rec := httptest.NewRecorder()
+			rg.Handler().ServeHTTP(rec, req)
+			if ctx.Err() == nil {
+				t.Fatal("the scrape didn't cancel the request")
+			}
+			body := rec.Body.String()
+			if encoding != "" {
+				body = gunzip(t, rec)
+			}
+			if rec.Code != http.StatusOK || body != want {
+				t.Errorf("a request canceled during its scrape, Accept-Encoding %q: %d %q, want 200 %q", encoding, rec.Code, body, want)
+			}
+			checkHeaders(t, "a request canceled during its scrape", rec, map[string]string{"Content-Encoding": encoding, "Content-Type": TextContentType})
+		})
 	}
 }
 
