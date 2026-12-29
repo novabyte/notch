@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log/slog"
 	"maps"
 	"math"
 	"net/http"
@@ -32,23 +31,11 @@ import (
 // wrote to the same servers.
 var started = strconv.FormatInt(time.Now().UnixNano(), 36)
 
-func TestMain(m *testing.M) {
-	// The exporters of the tests read the OpenTelemetry variables, so only
-	// the tests that set them have any.
-	for _, kv := range os.Environ() {
-		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "OTEL_") {
-			os.Unsetenv(k)
-		}
-	}
-	os.Exit(m.Run())
-}
-
 type servers struct {
 	collector         string
 	collectorAuth     string
 	prometheus        string
-	main, auth, jsonl *collectorFile
-	in                string
+	main, auth        *collectorFile
 	collectorVersion  string
 	prometheusVersion string
 }
@@ -80,11 +67,6 @@ func setup(t *testing.T) *servers {
 		data := cmp.Or(os.Getenv("NOTCH_E2E_OTLP_DATA"), "testdata")
 		srv.main = &collectorFile{path: filepath.Join(data, "main.json")}
 		srv.auth = &collectorFile{path: filepath.Join(data, "auth.json")}
-		srv.jsonl = &collectorFile{path: filepath.Join(data, "jsonl.json")}
-		srv.in = filepath.Join(data, "in")
-		if setupErr = os.MkdirAll(srv.in, 0o755); setupErr != nil {
-			return
-		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		for _, u := range []string{health, srv.prometheus + "/-/ready"} {
@@ -204,40 +186,6 @@ var (
 func runID(t *testing.T) string {
 	id, _ := runIDs.LoadOrStore(t, fmt.Sprintf("%s.%s.%d", strings.NewReplacer("/", ".", " ", "_").Replace(t.Name()), started, runSeq.Add(1)))
 	return id.(string)
-}
-
-// warnings captures the records logged through the default logger of
-// log/slog, where NewExporter warns of invalid variables.
-type warnings struct {
-	mu   sync.Mutex
-	msgs []string
-}
-
-func captureWarnings(t *testing.T) *warnings {
-	w := new(warnings)
-	old := slog.Default()
-	slog.SetDefault(slog.New(w))
-	t.Cleanup(func() { slog.SetDefault(old) })
-	return w
-}
-
-func (w *warnings) Enabled(context.Context, slog.Level) bool { return true }
-func (w *warnings) WithAttrs([]slog.Attr) slog.Handler       { return w }
-func (w *warnings) WithGroup(string) slog.Handler            { return w }
-
-func (w *warnings) Handle(_ context.Context, r slog.Record) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.msgs = append(w.msgs, r.Level.String()+" "+r.Message)
-	return nil
-}
-
-func (w *warnings) take() []string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	m := w.msgs
-	w.msgs = nil
-	return m
 }
 
 // collectorFile reads what a file exporter of the Collector wrote, a JSON

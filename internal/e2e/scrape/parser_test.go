@@ -367,25 +367,30 @@ func checkParsedStarts(t *testing.T, x *expected, fams map[string]*dto.MetricFam
 // cgroup's have no start).
 func checkParsedCollectors(t *testing.T, fams map[string]*dto.MetricFamily) {
 	t.Helper()
-	for name, typ := range map[string]dto.MetricType{
-		"go_goroutines":                        dto.MetricType_GAUGE,
-		"go_gc_gogc_percent":                   dto.MetricType_GAUGE,
-		"go_gc_cycles_total_gc_cycles_total":   dto.MetricType_COUNTER,
-		"go_memstats_alloc_bytes_total":        dto.MetricType_COUNTER,
-		"go_sched_latencies_seconds":           dto.MetricType_HISTOGRAM,
-		"go_build_info":                        dto.MetricType_GAUGE,
-		"process_cpu_seconds_total":            dto.MetricType_COUNTER,
-		"notch_scrapes_total":                  dto.MetricType_COUNTER,
-		"http_server_request_duration_seconds": dto.MetricType_HISTOGRAM,
+	for _, tc := range []struct {
+		name string
+		typ  dto.MetricType
+	}{
+		{"go_goroutines", dto.MetricType_GAUGE},
+		{"go_gc_gogc_percent", dto.MetricType_GAUGE},
+		{"go_gc_cycles_total_gc_cycles_total", dto.MetricType_COUNTER},
+		{"go_memstats_alloc_bytes_total", dto.MetricType_COUNTER},
+		{"go_sched_latencies_seconds", dto.MetricType_HISTOGRAM},
+		{"go_build_info", dto.MetricType_GAUGE},
+		{"notch_scrapes_total", dto.MetricType_COUNTER},
+		{"http_server_request_duration_seconds", dto.MetricType_HISTOGRAM},
 	} {
-		if f := fams[name]; f.GetType() != typ || len(f.GetMetric()) == 0 {
-			t.Errorf("%s: %v, want a %v", name, f, typ)
+		if f := fams[tc.name]; f.GetType() != tc.typ || len(f.GetMetric()) == 0 {
+			t.Errorf("%s: %v, want a %v", tc.name, f, tc.typ)
 		}
 	}
 	switch runtime.GOOS {
-	case "linux", "darwin", "windows":
+	case "linux", "windows":
 	default:
 		return
+	}
+	if f := fams["process_cpu_seconds_total"]; f.GetType() != dto.MetricType_COUNTER || len(f.GetMetric()) == 0 {
+		t.Errorf("process_cpu_seconds_total: %v, want a COUNTER", f)
 	}
 	counters := []string{"process_cpu_seconds_total", "go_gc_cycles_total_gc_cycles_total", "go_memstats_alloc_bytes_total", "go_sync_mutex_wait_total_seconds_total"}
 	start := parsedMetric(fams, "process_start_time_seconds", nil).GetGauge().GetValue()

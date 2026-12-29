@@ -8,11 +8,11 @@
 // Prometheus answers queries.
 //
 // The tests skip unless NOTCH_E2E=1. The Collector appends what it
-// receives to files in testdata, and reads the tests' input files from
-// testdata/in, which down -v leaves in place, so remove them before each
-// run, as task e2e and the E2E workflow do. From the repository root:
+// receives to files in testdata, which down -v leaves in place, so remove
+// them before each run, as task e2e and the E2E workflow do. From the
+// repository root:
 //
-//	rm -rf internal/e2e/otlp/testdata/*.json internal/e2e/otlp/testdata/in
+//	rm -rf internal/e2e/otlp/testdata/*.json
 //	docker compose -f internal/e2e/otlp/compose.yaml up -d --wait
 //	NOTCH_E2E=1 go -C internal/e2e test -count=1 -v ./otlp/
 //	docker compose -f internal/e2e/otlp/compose.yaml down -v

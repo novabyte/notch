@@ -667,9 +667,9 @@ func (e *env) checkStartTimestamps(t *testing.T) {
 
 func (e *env) checkCollectorStarts(t *testing.T) {
 	switch runtime.GOOS {
-	case "linux", "darwin", "windows":
+	case "linux", "windows":
 	default:
-		t.Skip("the collectors' counters start at process_start_time_seconds only on Linux, macOS and Windows")
+		t.Skip("the collectors' counters start at process_start_time_seconds only on Linux and Windows")
 	}
 	counters := []string{"process_cpu_seconds_total", "go_gc_cycles_total_gc_cycles_total", "go_memstats_alloc_bytes_total", "go_sync_mutex_wait_total_seconds_total"}
 	srv := e.servers[e.mustJob(t, "v2-created").server]
@@ -872,15 +872,10 @@ func (e *env) checkCollectorsJob(t *testing.T, j job) {
 	for _, q := range []string{
 		"go_goroutines", "go_threads", "go_memstats_heap_alloc_bytes", "go_memstats_sys_bytes", "go_memstats_heap_objects",
 		"go_memstats_next_gc_bytes", "go_gc_heap_goal_bytes", "go_sched_gomaxprocs_threads", "go_gc_gogc_percent", "go_gc_gomemlimit_bytes",
-		"process_max_fds", "process_open_fds",
 	} {
 		check(q+sel, "a positive value", positive)
 	}
-	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
-		check("process_virtual_memory_max_bytes"+sel, "a positive value", positive)
-	}
 	check("rate(go_memstats_alloc_bytes_total"+sel+w+")", "a positive rate", positive)
-	check("rate(process_cpu_seconds_total"+sel+w+")", "a positive rate", positive)
 	check("increase(go_gc_cycles_total_gc_cycles_total"+sel+w+")", "2 or more", func(v float64) bool { return v >= 2 })
 	check("time() - go_memstats_last_gc_time_seconds"+sel, fmt.Sprintf("0 or more and less than the %.1f s since the test started", elapsed), func(v float64) bool { return v >= 0 && v < elapsed })
 	check("go_memstats_sys_bytes"+sel+" - go_memstats_heap_alloc_bytes"+sel, "a positive value", positive)
@@ -896,9 +891,15 @@ func (e *env) checkCollectorsJob(t *testing.T, j job) {
 		}
 	}
 	switch runtime.GOOS {
-	case "linux", "darwin", "windows":
+	case "linux", "windows":
 	default:
 		return
+	}
+	check("process_max_fds"+sel, "a positive value", positive)
+	check("process_open_fds"+sel, "a positive value", positive)
+	check("rate(process_cpu_seconds_total"+sel+w+")", "a positive rate", positive)
+	if runtime.GOOS == "linux" {
+		check("process_virtual_memory_max_bytes"+sel, "a positive value", positive)
 	}
 	check("process_resident_memory_bytes"+sel, "more than 1e6", func(v float64) bool { return v > 1e6 })
 	check("process_virtual_memory_bytes"+sel, "a positive value", positive)

@@ -14,8 +14,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/novabyte/notch/otlp"
 )
 
 // A window is the ticks from+1 to to: what a series recorded in them is a
@@ -184,23 +182,9 @@ func collectorFamily(name string) bool {
 	return strings.HasPrefix(name, "go_") || strings.HasPrefix(name, "notch_") || strings.HasPrefix(name, "process_")
 }
 
-// deltaKind reports whether the sums or histograms of a family are deltas
-// with the temporality.
-func deltaKind(f *family, name, kind string, temp otlp.Temporality) bool {
-	switch {
-	case kind != "sum" && kind != "histogram" && kind != "exponentialHistogram":
-		return false
-	case temp == otlp.Delta:
-		return true
-	case temp == otlp.LowMemory && kind == "sum":
-		return !(collectorFamily(name) || f != nil && f.kind == counterFuncKind)
-	}
-	return temp == otlp.LowMemory
-}
-
-// check checks the requests of an exporter with the temporality, which
-// exported after the ticks, field by field.
-func (a *app) check(t *testing.T, reqs []request, temp otlp.Temporality, ticks []int) {
+// check checks the cumulative requests of an exporter, which exported
+// after the ticks, field by field.
+func (a *app) check(t *testing.T, reqs []request, ticks []int) {
 	t.Helper()
 	if len(reqs) != len(ticks) {
 		t.Fatalf("%d requests, want %d", len(reqs), len(ticks))
@@ -231,14 +215,9 @@ func (a *app) check(t *testing.T, reqs []request, temp otlp.Temporality, ticks [
 				t.Errorf("request %d: unexpected metric %s", i, m.Name)
 				continue
 			}
-			delta := deltaKind(f, m.Name, kind, temp)
 			if kind == "sum" || kind == "histogram" || kind == "exponentialHistogram" {
-				want := 2
-				if delta {
-					want = 1
-				}
-				if d.AggregationTemporality != want {
-					t.Errorf("%s: aggregation temporality %d, want %d", m.Name, d.AggregationTemporality, want)
+				if d.AggregationTemporality != 2 {
+					t.Errorf("%s: aggregation temporality %d, want 2", m.Name, d.AggregationTemporality)
 				}
 			}
 			if kind == "sum" && !d.IsMonotonic {
@@ -257,17 +236,13 @@ func (a *app) check(t *testing.T, reqs []request, temp otlp.Temporality, ticks [
 					if p.StartTimeUnixNano != 0 {
 						t.Errorf("%s: gauge with a start time", key)
 					}
-				case f != nil && f.kind == counterFuncKind && (!delta || !ok):
-					// A counter func's start isn't known: its cumulative
-					// points and its first delta have none.
+				case f != nil && f.kind == counterFuncKind:
 					if p.StartTimeUnixNano != 0 {
 						t.Errorf("%s: counter func with the start %d", key, p.StartTimeUnixNano)
 					}
 				case p.StartTimeUnixNano == 0 || p.StartTimeUnixNano > p.TimeUnixNano:
 					t.Errorf("%s: start %d, time %d", key, p.StartTimeUnixNano, p.TimeUnixNano)
-				case ok && delta && uint64(p.StartTimeUnixNano) != prev.time:
-					t.Errorf("%s: delta starts at %d, not at the previous point's time %d", key, p.StartTimeUnixNano, prev.time)
-				case ok && !delta && uint64(p.StartTimeUnixNano) != prev.start:
+				case ok && uint64(p.StartTimeUnixNano) != prev.start:
 					t.Errorf("%s: cumulative start moved from %d to %d", key, prev.start, p.StartTimeUnixNano)
 				}
 				seen[key] = last{k, uint64(p.StartTimeUnixNano), uint64(p.TimeUnixNano)}
@@ -279,11 +254,7 @@ func (a *app) check(t *testing.T, reqs []request, temp otlp.Temporality, ticks [
 					t.Errorf("%s: unexpected series", key)
 					continue
 				}
-				w := window{0, k}
-				if delta && ok {
-					w.from = prev.tick
-				}
-				f.checkPoint(t, key, s, p, w)
+				f.checkPoint(t, key, s, p, window{0, k})
 			}
 		}
 		for _, f := range a.fams {

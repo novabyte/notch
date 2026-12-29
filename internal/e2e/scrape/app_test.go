@@ -425,9 +425,7 @@ func (a *app) instrument() http.Handler {
 		}
 		return c
 	})))
-	// A middleware that passes on a copy of the request hides the mux's
-	// pattern from Wrap, but for Route.
-	h := server.Wrap(requestID(httpmetrics.Route(mux)))
+	h := requestID(server.Wrap(mux))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer a.served.Add(1)
 		if r.URL.Path == "/api/slow" {

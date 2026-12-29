@@ -260,7 +260,9 @@ func (e *env) versions() string {
 		if b.Len() > 0 {
 			b.WriteString(", ")
 		}
-		b.WriteString(s.id + " " + e.servers[s.id].version)
+		b.WriteString(s.id)
+		b.WriteByte(' ')
+		b.WriteString(e.servers[s.id].version)
 	}
 	return b.String()
 }

@@ -39,7 +39,7 @@
 //	go -C internal/e2e test -count=1 -run TestOpenMetrics2Parser ./scrape/
 //
 // The checks of the cgroup collector run only on Linux, and those of the
-// process collector on Linux, macOS and Windows. On another system, or to
+// process collector on Linux and Windows. On another system, or to
 // cover the cgroup collector, run the test in a Linux container that
 // publishes the handlers' port:
 //

@@ -5,6 +5,7 @@ package otlp_test
 
 import (
 	"encoding/hex"
+	"errors"
 	"maps"
 	"math"
 	"net/http"
@@ -237,10 +238,13 @@ func newApp(t *testing.T, o appOptions) *app {
 		}
 	}
 	if o.collectors {
-		for _, err := range []error{collectors.RegisterGo(a.reg.Scope()), collectors.RegisterGoRuntimeMetrics(a.reg.Scope()), collectors.RegisterSelf(a.reg.Scope()), collectors.RegisterProcess(a.reg.Scope())} {
+		for _, err := range []error{collectors.RegisterGo(a.reg.Scope()), collectors.RegisterGoRuntimeMetrics(a.reg.Scope()), collectors.RegisterSelf(a.reg.Scope())} {
 			if err != nil {
 				t.Fatal(err)
 			}
+		}
+		if err := collectors.RegisterProcess(a.reg.Scope()); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatal(err)
 		}
 	}
 	return a

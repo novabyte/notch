@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/novabyte/notch/otlp"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 // promName is name as Prometheus' default OTLP translation,
@@ -270,30 +271,91 @@ func promBucketsMatch(got [][]any, vs []float64, scale int) bool {
 	return true
 }
 
-// sentMetrics returns the names and kinds of the metrics an exporter
-// sends, from its JSON encoding.
+// sentMetrics returns the names, units, and kinds of the metrics an exporter
+// sends, decoded from its protobuf encoding.
 func sentMetrics(t *testing.T, exp *otlp.Exporter) []metric {
 	t.Helper()
-	var md struct {
-		ResourceMetrics []resourceMetrics `json:"resourceMetrics"`
+	var out []metric
+	walkPB := func(b []byte, fn func(protowire.Number, protowire.Type, uint64, []byte)) {
+		for len(b) > 0 {
+			num, typ, n := protowire.ConsumeTag(b)
+			if n < 0 {
+				t.Fatalf("protowire tag: %v", protowire.ParseError(n))
+			}
+			b = b[n:]
+			switch typ {
+			case protowire.VarintType:
+				v, m := protowire.ConsumeVarint(b)
+				if m < 0 {
+					t.Fatalf("protowire varint: %v", protowire.ParseError(m))
+				}
+				fn(num, typ, v, nil)
+				b = b[m:]
+			case protowire.BytesType:
+				data, m := protowire.ConsumeBytes(b)
+				if m < 0 {
+					t.Fatalf("protowire bytes: %v", protowire.ParseError(m))
+				}
+				fn(num, typ, 0, data)
+				b = b[m:]
+			default:
+				m := protowire.ConsumeFieldValue(num, typ, b)
+				if m < 0 {
+					t.Fatalf("protowire field: %v", protowire.ParseError(m))
+				}
+				b = b[m:]
+			}
+		}
 	}
-	if err := json.Unmarshal(exp.AppendJSON(nil), &md); err != nil {
-		t.Fatal(err)
-	}
-	if len(md.ResourceMetrics) != 1 {
-		t.Fatalf("%d resource metrics, want 1", len(md.ResourceMetrics))
-	}
-	return md.ResourceMetrics[0].metrics(t)
+	walkPB(exp.AppendRequest(nil), func(num protowire.Number, _ protowire.Type, _ uint64, rm []byte) {
+		if num != 1 { // resource_metrics
+			return
+		}
+		walkPB(rm, func(num protowire.Number, _ protowire.Type, _ uint64, sm []byte) {
+			if num != 2 { // scope_metrics
+				return
+			}
+			walkPB(sm, func(num protowire.Number, _ protowire.Type, _ uint64, mb []byte) {
+				if num != 2 { // metrics
+					return
+				}
+				var m metric
+				walkPB(mb, func(num protowire.Number, _ protowire.Type, _ uint64, d []byte) {
+					switch num {
+					case 1:
+						m.Name = string(d)
+					case 2:
+						m.Description = string(d)
+					case 3:
+						m.Unit = string(d)
+					case 5:
+						m.Gauge = &data{}
+					case 7:
+						md := &data{}
+						walkPB(d, func(num protowire.Number, _ protowire.Type, v uint64, _ []byte) {
+							if num == 3 { // is_monotonic
+								md.IsMonotonic = v != 0
+							}
+						})
+						m.Sum = md
+					case 9:
+						m.Histogram = &data{}
+					case 10:
+						m.ExponentialHistogram = &data{}
+					}
+				})
+				out = append(out, m)
+			})
+		})
+	})
+	return out
 }
 
 // TestPrometheus pushes to Prometheus' OTLP receiver and queries what it
 // stored.
 func TestPrometheus(t *testing.T) {
 	s := setup(t)
-	t.Run("cumulative", func(t *testing.T) { testPromCumulative(t, s) })
-	// With the feature flag otlp-native-delta-ingestion, Prometheus stores
-	// deltas as they are; without it, it drops them.
-	t.Run("delta", func(t *testing.T) { testPromDelta(t, s) })
+	testPromCumulative(t, s)
 }
 
 func testPromCumulative(t *testing.T, s *servers) {
@@ -461,37 +523,4 @@ func checkPromStarts(t *testing.T, s *servers, run string, a *app, sent []metric
 		t.Error("no start timestamps")
 	}
 	t.Logf("%d start timestamps in the millisecond of the _created samples", n)
-}
-
-func testPromDelta(t *testing.T, s *servers) {
-	t.Parallel()
-	run := runID(t)
-	a := newApp(t, appOptions{})
-	exp := newExporter(t, a, otlp.Config{Endpoint: s.prometheus + "/api/v1/otlp/v1/metrics", Temporality: otlp.Delta,
-		Resource: map[string]string{"service.name": "e2e-otlp-delta", "service.instance.id": run}})
-	a.export(t, exp, []int{1, 2, 3})
-	waitSamples(t, s, run, 3)
-	n := 0
-	for _, f := range a.fams {
-		for _, ser := range f.series {
-			for _, want := range f.promSamples(&ser, window{0, 3}) {
-				sel := []string{fmt.Sprintf("__name__=%q", want.name), fmt.Sprintf("instance=%q", run)}
-				for k, v := range want.labels {
-					sel = append(sel, fmt.Sprintf("%s=%q", k, v))
-				}
-				q := "{" + strings.Join(sel, ",") + "}"
-				if f.kind == counterKind || f.kind == floatCounterKind || f.kind == counterFuncKind || f.kind == histogramKind {
-					q = "sum_over_time(" + q + "[1h])"
-				}
-				res, err := promQuery(t, s, q)
-				if err != nil || len(res) != 1 {
-					t.Errorf("%s: %v %v", q, res, err)
-					continue
-				}
-				checkProm(t, want, res[0])
-				n++
-			}
-		}
-	}
-	t.Logf("%d sums of deltas and gauges as they should be", n)
 }
