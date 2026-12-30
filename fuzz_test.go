@@ -201,8 +201,16 @@ func FuzzBuckets(f *testing.F) {
 		if valid := count >= 2 && a > 0 && b > a; panicked == valid {
 			t.Fatalf("ExponentialBucketsRange(%v, %v, %d): panicked %v", a, b, count, panicked)
 		} else if valid {
-			for i := range raw {
-				raw[i] = a * math.Pow(b/a, float64(i)/float64(count-1))
+			if ratio := b / a; math.IsInf(ratio, 0) && !math.IsInf(b, 0) {
+				logA, logB := math.Log(a), math.Log(b)
+				for i := range raw {
+					u := float64(i) / float64(count-1)
+					raw[i] = math.Exp((1-u)*logA + u*logB)
+				}
+			} else {
+				for i := range raw {
+					raw[i] = a * math.Pow(ratio, float64(i)/float64(count-1))
+				}
 			}
 			raw[0], raw[count-1] = a, b
 			checkRounded(t, "ExponentialBucketsRange", bounds, raw, 0, count-1)

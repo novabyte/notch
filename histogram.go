@@ -84,15 +84,17 @@ func (h *Histogram) ObserveWithExemplar(v float64, tc TraceContext) {
 	s.exemplar(i, math.Float64bits(v), tc)
 }
 
-// ObserveDuration records d in seconds.
+// ObserveDuration records d in seconds, using the same conversion as
+// DurationBuckets so an observation equal to a duration bound lands in
+// its bucket.
 func (h *Histogram) ObserveDuration(d time.Duration) {
-	h.Observe(d.Seconds())
+	h.Observe(float64(d) / 1e9)
 }
 
 // ObserveSince records the seconds elapsed since start. It suits a deferred
 // call: defer h.ObserveSince(time.Now()).
 func (h *Histogram) ObserveSince(start time.Time) {
-	h.Observe(time.Since(start).Seconds())
+	h.ObserveDuration(time.Since(start))
 }
 
 // Count returns the number of observations, since the last reset with
@@ -205,8 +207,16 @@ func ExponentialBucketsRange(lo, hi float64, count int) []float64 {
 	}
 	bounds := make([]float64, count)
 	bounds[0] = lo
-	for i := 1; i < count-1; i++ {
-		bounds[i] = lo * math.Pow(hi/lo, float64(i)/float64(count-1))
+	if ratio := hi / lo; math.IsInf(ratio, 0) && !math.IsInf(hi, 0) {
+		logLo, logHi := math.Log(lo), math.Log(hi)
+		for i := 1; i < count-1; i++ {
+			t := float64(i) / float64(count-1)
+			bounds[i] = math.Exp((1-t)*logLo + t*logHi)
+		}
+	} else {
+		for i := 1; i < count-1; i++ {
+			bounds[i] = lo * math.Pow(ratio, float64(i)/float64(count-1))
+		}
 	}
 	bounds[count-1] = hi
 	roundBounds(bounds, count-1)

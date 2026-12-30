@@ -80,6 +80,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	defer c.active.Dec()
 	start := since()
 	resp, err := t.next.RoundTrip(req)
+	elapsed := (since() - start).Seconds()
 	status, errType := "", ""
 	if err == nil && resp != nil {
 		status = code(resp.StatusCode)
@@ -91,9 +92,9 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	d := c.duration.With(method(req.Method), status, errType)
 	if c.trace != nil {
-		d.ObserveWithExemplar((since() - start).Seconds(), c.trace(req))
+		d.ObserveWithExemplar(elapsed, c.trace(req))
 	} else {
-		d.Observe((since() - start).Seconds())
+		d.Observe(elapsed)
 	}
 	return resp, err
 }

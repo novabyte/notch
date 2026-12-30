@@ -420,9 +420,21 @@ func TestBuckets(t *testing.T) {
 		{"linear one", LinearBuckets(5, 1, 1), []float64{5}},
 		{"exponential one", ExponentialBuckets(2, 3, 1), []float64{2}},
 		{"range two", ExponentialBucketsRange(1, 10, 2), []float64{1, 10}},
+		{"range extreme", ExponentialBucketsRange(1e-300, 1e300, 3), []float64{1e-300, 1, 1e300}},
 	} {
 		if !slices.Equal(tc.got, tc.want) {
 			t.Errorf("%s = %v, want %v", tc.name, tc.got, tc.want)
+		}
+	}
+	// ObserveDuration uses the same conversion as DurationBuckets, so a
+	// duration equal to its bound lands in that bucket even where
+	// time.Duration.Seconds rounds up (such as 1128ms).
+	{
+		reg := NewRegistry()
+		h := Must(reg.Scope().Histogram("d", "", DurationBuckets(1128*time.Millisecond)))
+		h.ObserveDuration(1128 * time.Millisecond)
+		if got := seriesOf(h).bucketCount(0); got != 1 {
+			t.Errorf("ObserveDuration(1128ms) in le=1.128 bucket: got %d, want 1", got)
 		}
 	}
 	// Rounding never merges bounds (FuzzBuckets' seeds check more cases).
