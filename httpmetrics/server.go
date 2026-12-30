@@ -94,7 +94,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	panicked := true
 	defer func() {
 		s.active.Dec()
-		elapsed := (since() - start).Seconds()
+		elapsed := float64(since()-start) / 1e9
 		c := ""
 		switch {
 		case rw.code != 0:

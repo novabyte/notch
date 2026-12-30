@@ -770,6 +770,20 @@ func TestLatency(t *testing.T) {
 		`http_server_request_duration_seconds_bucket{http_request_method="GET",http_response_status_code="200",http_route="",le="0.5"} 1`,
 		`http_server_request_duration_seconds_sum{http_request_method="GET",http_response_status_code="200",http_route=""} 0.3`,
 	})
+
+	// Exact match with notch.DurationBuckets at 1128ms, where
+	// time.Duration.Seconds rounds 1 ULP higher.
+	fakeClock(t, 1128*time.Millisecond)
+	reg2 := notch.NewRegistry()
+	bounds := notch.DurationBuckets(1128 * time.Millisecond)
+	s2 := notch.Must(NewServer(reg2.Scope(), WithBuckets(bounds)))
+	s2.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+	c2 := notch.Must(NewClient(reg2.Scope(), WithBuckets(bounds)))
+	_, _ = c2.Wrap(staticTransport{&http.Response{StatusCode: http.StatusOK}}).RoundTrip(httptest.NewRequest("GET", "/", nil))
+	equalLines(t, samples(t, reg2, `le="1.128"`), []string{
+		`http_client_request_duration_seconds_bucket{error_type="",http_request_method="GET",http_response_status_code="200",le="1.128"} 1`,
+		`http_server_request_duration_seconds_bucket{http_request_method="GET",http_response_status_code="200",http_route="",le="1.128"} 1`,
+	})
 }
 
 func TestHistogramMaxSeries(t *testing.T) {

@@ -80,7 +80,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	defer c.active.Dec()
 	start := since()
 	resp, err := t.next.RoundTrip(req)
-	elapsed := (since() - start).Seconds()
+	elapsed := float64(since()-start) / 1e9
 	status, errType := "", ""
 	if err == nil && resp != nil {
 		status = code(resp.StatusCode)
