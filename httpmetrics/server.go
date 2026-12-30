@@ -57,10 +57,14 @@ func NewServer(scope *notch.Scope, opts ...Option) (*Server, error) {
 //
 // The route is the path of the pattern of the http.ServeMux that matched
 // the request (http.Request.Pattern, without its method and host), which
-// Wrap reads from the request it passed on once h returned. It's empty for
-// requests no mux matched and for CONNECT requests, whose redirects take
-// their pattern from the request. A non-empty route from WithRoute's
-// function takes precedence.
+// Wrap reads from the request it passed on once h returned. Wrap the
+// ServeMux directly: middleware between Wrap and the mux that passes on
+// a copy of the request, such as http.Request.WithContext, hides the
+// pattern from Wrap, leaving http_route empty; put such middleware
+// outside Wrap or inside the mux's handlers instead. The route is also
+// empty for requests no mux matched and for CONNECT requests, whose
+// redirects take their pattern from the request. A non-empty route from
+// WithRoute's function takes precedence.
 //
 // The http.ResponseWriter h gets keeps the http.Flusher and http.Hijacker
 // of the original, or of the writers its Unwrap methods return, as
