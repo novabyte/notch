@@ -117,7 +117,7 @@ When shedding is enabled, rejected HTTP and unary Connect requests receive 503 w
 
 ## Versioning
 
-Notch's first releases are v0.9.x, so it can run in production before its API is frozen at v1.0.0. Until then, a minor release may change the API, as Go allows for v0 modules; [CHANGELOG.md](CHANGELOG.md) lists each breaking change. The `x/overload` package and OpenMetrics 2.0 output are experimental and outside that promise: they may change in any release.
+Notch's pre-1.0 releases are v0.x, so it can run in production before its API is frozen at v1.0.0. Until then, a minor release may change the API, as Go allows for v0 modules; [CHANGELOG.md](CHANGELOG.md) lists each breaking change. The `x/overload` package and OpenMetrics 2.0 output are experimental and outside that promise: they may change in any release.
 
 ## Contribute
 

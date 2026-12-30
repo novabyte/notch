@@ -6,13 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-30
+
 ### Added
 
 - `x/overload`: `ThrottleConfig.Logger` allows injecting a `*slog.Logger` for panic recovery logging (defaults to `slog.Default()`).
+- `SECURITY.md` documenting private vulnerability reporting and operational security guidance.
 
 ### Changed
 
-- **Breaking:** Variable-label vectors default to 2,000 series per family. `WithDefaultMaxSeries` sets the registry default, including for HTTP latency histograms. `WithMaxSeries` overrides it for one family. Zero means unlimited.
+- **Breaking:** Variable-label vectors default to 2,000 series per family. `WithDefaultMaxSeries` sets the registry default, including for HTTP latency histograms. `WithMaxSeries` overrides it for one family. Zero means unlimited. Fixed-cardinality vectors in `slogmetrics` and `x/overload` opt out with `WithMaxSeries(0)`.
 - **Breaking:** `otlp` now focuses on cumulative OTLP/HTTP protobuf export with explicit `Config` and typed `Compression` (`CompressionNone`, `CompressionGzip`); JSON encoding, delta/LowMemory temporality, `OTEL_*` environment variable parsing, and HTTP/2 string-matching retry heuristics were removed.
 - **Breaking:** `collectors.RegisterProcess` now targets Linux and Windows (macOS process collection was removed) and uses standard library `os.Open` for `/proc` and cgroup reads.
 - **Breaking:** `httpmetrics` collapsed `ServerOption` and `ClientOption` into a single `Option` type and removed `Route` (wrap `http.ServeMux` directly with `Server.Wrap`—placing middleware that copies the request outside `Wrap` or inside mux handlers—or use `WithRoute` for other routers).
@@ -31,6 +34,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `slogmetrics` returns the receiver unchanged from `WithAttrs(nil)` and `WithAttrs([]slog.Attr{})`.
 - Unregistering a vector callback that panics no longer leaves its series behind, so a replacement can reuse the same labels.
 - `x/overload` recognizes gRPC media types with whitespace before parameters and no longer treats unrelated types such as `application/grpc-websocket` as gRPC-Web.
+- Deduplicated pending series changes before settling in `family.mergeChanges`, preventing duplicate series, leftover entries, or slice-bounds panics during concurrent idle detach/reattach cycles.
+- Synchronized `otlp` request body `Read` and `Close` so a concurrent transport close cannot release export buffer ownership while a read is still in progress.
+- `Histogram.ObserveDuration` and `ObserveSince` use `float64(d)/1e9` to match `DurationBuckets` rounding, and `ExponentialBucketsRange` falls back to log-space interpolation when `hi/lo` overflows.
+- `httpmetrics.Client` records elapsed latency immediately after `RoundTrip` returns, before error classification and series lookup.
+- `collectors.RegisterCgroup` retains the previous limit when any file in the cgroup limit hierarchy fails to read or parse.
+- Empty text and protobuf scrapes reset the format's size estimate and release a retained oversized scrape buffer once no format needs it.
 
 ## [0.9.0] - 2026-12-18
 
@@ -57,5 +66,6 @@ The first preview release. It requires Go 1.26 or later and has no dependencies 
 - The `otlp` package pushes metrics over OTLP/HTTP, in protobuf or JSON, to an OpenTelemetry Collector, Prometheus or another backend. It's configured by the standard `OTEL_*` environment variables, retries failed exports, exports one last time on `Shutdown`, and supports delta temporality.
 - **Experimental:** the `x/overload` package sheds load from HTTP, gRPC and ConnectRPC servers when heuristics it reads from their metrics show overload, such as their latency or the time requests wait for a resource. A `Throttle` adapts its limit several times a second, with fair shares per client and priorities, and answers the requests it sheds in their own protocol.
 
-[Unreleased]: https://github.com/novabyte/notch/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/novabyte/notch/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/novabyte/notch/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/novabyte/notch/releases/tag/v0.9.0
