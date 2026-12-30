@@ -73,6 +73,25 @@ func TestEncodeStates(t *testing.T) {
 	})
 }
 
+func TestEncodeStatesOrderShrink(t *testing.T) {
+	r := notch.NewRegistry()
+	v := notch.Must(r.Scope().CounterVec("c_total", "", []string{"k"}, notch.WithMaxSeries(0)))
+	for i := range 2048 {
+		v.With(fmt.Sprint(i)).Inc()
+	}
+	e := newEncoder(nil, modulePath, "", time.Unix(0, 1))
+	e.encode(context.Background(), nil, r, time.Unix(0, 2), false)
+	if cap(e.states.order) < 2048 {
+		t.Fatalf("order cap = %d, want >= 2048", cap(e.states.order))
+	}
+	v.Reset()
+	v.With("one").Inc()
+	e.encode(context.Background(), nil, r, time.Unix(0, 3), false)
+	if got := cap(e.states.order); got > 64 {
+		t.Errorf("order cap after shrink = %d, want <= 64", got)
+	}
+}
+
 // BenchmarkStatesMemory reports the heap bytes an Exporter keeps per
 // series it exports, for the 10,000 counters with 2 labels of
 // BenchmarkSeriesMemory in package notch. The buffer of the encoding

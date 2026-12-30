@@ -348,6 +348,9 @@ func TestNoRedirects(t *testing.T) {
 			if se, ok := errors.AsType[*StatusError](err); !ok || se.StatusCode != status {
 				t.Errorf("%d to %s: got %v, want the redirect's status", status, path, err)
 			}
+			if open := e.open.Load(); open != 0 {
+				t.Errorf("%d to %s: open bodies = %d, want 0", status, path, open)
+			}
 		}
 		srv.Close()
 		if got := n.Load(); got != 2 {

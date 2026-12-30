@@ -43,6 +43,8 @@ type seriesState struct {
 	fam    uint32
 }
 
+const largeStateOrder = 1024
+
 func newStates() states {
 	return states{series: make(map[string]*seriesState), fams: make(map[string]uint32)}
 }
@@ -63,6 +65,9 @@ func (c *states) family(name string) {
 func (c *states) end() {
 	clear(c.order[c.seen:])
 	c.order = c.order[:c.seen]
+	if capacity := cap(c.order); capacity >= largeStateOrder && len(c.order) <= capacity/8 {
+		c.order = append([]*seriesState(nil), c.order...)
+	}
 	if c.seen == len(c.series) {
 		return
 	}

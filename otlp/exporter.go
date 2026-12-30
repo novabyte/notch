@@ -219,8 +219,12 @@ func NewExporter(reg *notch.Registry, cfg Config) (*Exporter, error) {
 }
 
 // noRedirect is the CheckRedirect of the clients NewExporter makes, which
-// return a redirect as the response.
-func noRedirect(*http.Request, []*http.Request) error {
+// return a redirect as the response. For 307 and 308 redirects, net/http
+// calls GetBody before CheckRedirect, so close the unsent copy here.
+func noRedirect(req *http.Request, _ []*http.Request) error {
+	if req.Body != nil {
+		_ = req.Body.Close()
+	}
 	return http.ErrUseLastResponse
 }
 
