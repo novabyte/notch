@@ -185,17 +185,24 @@ func (c *cgroupCollector) read(path string) ([]byte, bool) {
 }
 
 // readLimit returns the lowest of the limits that parse reads from files,
-// and false if it reads none.
+// and false if files is empty or any file can't be read or parsed.
 func (c *cgroupCollector) readLimit(files []string, parse func([]byte) (float64, bool)) (limit float64, ok bool) {
+	if len(files) == 0 {
+		return 0, false
+	}
 	limit = math.Inf(1)
 	for _, f := range files {
-		if b, read := c.read(f); read {
-			if v, parsed := parse(b); parsed {
-				limit, ok = min(limit, v), true
-			}
+		b, read := c.read(f)
+		if !read {
+			return 0, false
 		}
+		v, parsed := parse(b)
+		if !parsed {
+			return 0, false
+		}
+		limit = min(limit, v)
 	}
-	return limit, ok
+	return limit, true
 }
 
 func (c *cgroupCollector) update() {

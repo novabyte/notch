@@ -695,6 +695,36 @@ func TestHandlerLazyBuffer(t *testing.T) {
 	})
 }
 
+// TestHandlerEmptyScrapeReleasesBigBuffer checks that an empty scrape
+// resets the format's size estimate and releases a retained large buffer.
+func TestHandlerEmptyScrapeReleasesBigBuffer(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		fm     format
+		accept string
+	}{
+		{"text", formatText, "text/plain"},
+		{"proto", formatProto, "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewRegistry()
+			r.sizes[tc.fm].Store(maxPooledBuffer)
+			buf := make([]byte, 0, maxPooledBuffer+1)
+			r.big.Store(&buf)
+			rec := serve(r.Handler(), http.MethodGet, tc.accept, "")
+			if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
+				t.Fatalf("got %d (%d bytes), want 200 empty", rec.Code, rec.Body.Len())
+			}
+			if got := r.sizes[tc.fm].Load(); got != 0 {
+				t.Errorf("sizes[%v] = %d, want 0", tc.fm, got)
+			}
+			if r.big.Load() != nil {
+				t.Error("empty scrape did not release retained large buffer")
+			}
+		})
+	}
+}
+
 // TestParseMediaRange checks the entries of Accept headers parseMediaRange
 // rejects, and the qualities it reads.
 func TestParseMediaRange(t *testing.T) {

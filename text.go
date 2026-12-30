@@ -70,6 +70,17 @@ func pastPool(n int64) bool {
 	return n+n/8 > maxPooledBuffer
 }
 
+// releaseBig drops the registry's retained large buffer once no format's
+// last output exceeds what the shared pool keeps.
+func (r *Registry) releaseBig() {
+	for f := range numFormats {
+		if pastPool(r.sizes[f].Load()) {
+			return
+		}
+	}
+	r.big.Store(nil)
+}
+
 // AppendText runs the OnCollect functions, then appends every metric
 // family with at least one series to b in the Prometheus text format
 // (version 0.0.4), and returns the extended buffer. Families are sorted by
@@ -185,6 +196,9 @@ func (r *Registry) appendExposition(ctx context.Context, b []byte, lb *lazyBuffe
 	}
 	if start >= 0 {
 		r.sizes[fm].Store(int64(len(b) - start))
+	} else {
+		r.sizes[fm].Store(0)
+		r.releaseBig()
 	}
 	if fm != formatText {
 		b = append(lb.take(b), "# EOF\n"...)

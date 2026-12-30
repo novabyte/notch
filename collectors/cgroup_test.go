@@ -375,6 +375,14 @@ func TestCgroupCollectorAncestors(t *testing.T) {
 	collectorWriteFiles(t, leaf, map[string]string{"cpu.max": "50000 100000\n"})
 	collectorWriteFiles(t, slice, map[string]string{"memory.max": "max\n"})
 	check(0.5, math.Inf(1))
+	// Restoring the slice's limit and losing access to it must keep the
+	// previous limit rather than falling back to the leaf's unlimited value.
+	collectorWriteFiles(t, leaf, map[string]string{"cpu.max": "max 100000\n"})
+	check(2, math.Inf(1))
+	if err := os.Remove(filepath.Join(slice, "cpu.max")); err != nil {
+		t.Fatal(err)
+	}
+	check(2, math.Inf(1))
 }
 
 func TestCgroupCollectorEmptyDir(t *testing.T) {

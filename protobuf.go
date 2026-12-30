@@ -146,8 +146,13 @@ func (r *Registry) appendProtoContext(ctx context.Context, b []byte, lb *lazyBuf
 		// lock, and it keeps no series of this scrape alive.
 		ls.LabelValues = nil
 	})
-	if ok && start >= 0 {
-		r.sizes[formatProto].Store(int64(len(b) - start))
+	if ok {
+		if start >= 0 {
+			r.sizes[formatProto].Store(int64(len(b) - start))
+		} else {
+			r.sizes[formatProto].Store(0)
+			r.releaseBig()
+		}
 	}
 	return b, ok
 }
