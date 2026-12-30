@@ -65,8 +65,9 @@
 //     the fuse blows, and the throttle holds the limit at a fraction of
 //     what the server completed before the cuts, until the fuse heals.
 //
-// The throttle fails open: once Run returns, a step panics, or nothing has
-// stepped it for a few Intervals, it admits every request.
+// The throttle fails open: once Run returns or a step panics it stops
+// limiting (at MaxLimit), and if nothing has stepped it for a few
+// Intervals it admits every request.
 //
 // Until the first hot step, the limit is unlimited and Allow costs an
 // atomic load and the increment of a striped counter. Admit takes a Request

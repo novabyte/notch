@@ -251,8 +251,9 @@ func HTTPThroughput() Signal {
 // server completes well under it and the throttle stops limiting (see
 // ThrottleConfig.Increase). If overload persists despite the cuts, the fuse
 // blows and the throttle holds its rate at a fraction of the server's
-// capacity until the fuse heals. It fails open: once Run returns, a step
-// panics, or nothing steps it for 8 Intervals, it admits every request.
+// capacity until the fuse heals. It fails open: once Run returns or a step
+// panics it stops limiting at MaxLimit, and if nothing steps it for 8
+// Intervals it admits every request.
 //
 // Allow and Admit are the only per-request work: the load of an atomic and
 // the increment of a striped counter of the requests it admits while the
@@ -948,13 +949,13 @@ func (th *Throttle) skipped(now time.Time) Report {
 // steps panic, the throttle can't adapt its limit, so it doesn't keep it.
 func (th *Throttle) recovered(now time.Time, v any) Report {
 	th.panics.Add(1)
+	th.obs.forget()
+	th.open(now)
 	logger := th.cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 	logger.Error("overload: a throttle step panicked, and the throttle stopped limiting", "panic", v, "stack", string(debug.Stack()))
-	th.obs.forget()
-	th.open(now)
 	return Report{Time: now, Limit: th.Limit(), Throughput: math.NaN(), Share: math.Inf(1)}
 }
 

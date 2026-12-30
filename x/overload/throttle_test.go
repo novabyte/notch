@@ -1119,4 +1119,45 @@ func TestThrottleFailOpen(t *testing.T) {
 			}
 		}
 	})
+	t.Run("PanickingLoggerStillFailsOpen", func(t *testing.T) {
+		var boom bool
+		r := newRig(t, ThrottleConfig{
+			Logger: slog.New(panicHandler{}),
+			Heuristics: []Heuristic{
+				{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99), Threshold: 0.1},
+				{Name: "boom", Threshold: 1, Signal: Func(func() (float64, bool) {
+					if boom {
+						panic("step-boom")
+					}
+					return 0, true
+				})},
+			},
+			Throughput: HTTPThroughput(),
+		})
+		// Trigger limiting first so Limit is finite before the panic.
+		r.run(t, 1000, 500, 0.2)
+		if math.IsInf(r.th.Limit(), 1) {
+			t.Fatal("expected finite limit before panic")
+		}
+		boom = true
+		r.c.Add(time.Second)
+		var logged any
+		func() {
+			defer func() { logged = recover() }()
+			r.th.Step()
+		}()
+		if logged != "logger-boom" {
+			t.Fatalf("recovered %v, want logger-boom", logged)
+		}
+		if !math.IsInf(r.th.Limit(), 1) {
+			t.Errorf("limit after panicking logger = %v, want +Inf", r.th.Limit())
+		}
+	})
 }
+
+type panicHandler struct{}
+
+func (panicHandler) Enabled(context.Context, slog.Level) bool  { return true }
+func (panicHandler) Handle(context.Context, slog.Record) error { panic("logger-boom") }
+func (panicHandler) WithAttrs([]slog.Attr) slog.Handler        { return panicHandler{} }
+func (panicHandler) WithGroup(string) slog.Handler             { return panicHandler{} }

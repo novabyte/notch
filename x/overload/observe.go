@@ -198,12 +198,17 @@ func (o *observer) eval(n *node) (float64, bool) {
 	if n.op == opGauge {
 		return finite(cur.value, found)
 	}
+	if !found {
+		var zero sample
+		n.rebase(&zero, o.now)
+		return 0, false
+	}
 	if !n.based {
 		n.rebase(cur, o.now)
 		return 0, false
 	}
 	dt := o.now.Sub(n.baseAt).Seconds()
-	if !found || dt <= 0 {
+	if dt <= 0 {
 		return 0, false
 	}
 	base := &n.base
