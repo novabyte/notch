@@ -4,8 +4,10 @@
 package notch
 
 import (
+	"cmp"
 	"slices"
 	"strings"
+	"unsafe"
 )
 
 const largeSeriesList = 1024
@@ -68,6 +70,7 @@ func (f *family) list() []*series {
 func (f *family) mergeChanges() {
 	f.mu.Lock()
 	p := f.changes.Swap(nil)
+	unlinked := f.unlinked
 	f.unlinked = false
 	f.mu.Unlock()
 	if p == &relistAll {
@@ -75,9 +78,14 @@ func (f *family) mergeChanges() {
 		return
 	}
 	// A series linked or unlinked after the lock was released is in the
-	// next list's changes, unless its flags settled it here. A series may
-	// be in the changes more than once.
+	// next list's changes, unless its flags settled it here. If any series
+	// was unlinked, the same series may appear more than once; deduplicate
+	// so each series is settled at most once per listing.
 	changes := *p
+	if unlinked && len(changes) > 1 {
+		slices.SortFunc(changes, comparePtr)
+		changes = slices.Compact(changes)
+	}
 	var few [maxFound]*series
 	dropped, ndropped, fresh := few[:0], 0, changes[:0]
 	for _, s := range changes {
@@ -193,4 +201,8 @@ func mergeSorted(sorted, fresh []*series) []*series {
 
 func compareLabels(a, b *series) int {
 	return strings.Compare(a.labels, b.labels)
+}
+
+func comparePtr(a, b *series) int {
+	return cmp.Compare(uintptr(unsafe.Pointer(a)), uintptr(unsafe.Pointer(b)))
 }

@@ -5,6 +5,9 @@ package notch
 
 import (
 	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -118,5 +121,71 @@ func TestIdleBurstReleasesStorage(t *testing.T) {
 	vec.Reset()
 	if fam.detached != nil {
 		t.Errorf("reset retained the detached map with %d keys", len(fam.detached))
+	}
+}
+
+func TestMergeChangesDuplicateSeries(t *testing.T) {
+	for _, n := range []int{4, 40} {
+		t.Run("n="+strconv.Itoa(n), func(t *testing.T) {
+			reg := NewRegistry()
+			now := fakeClock(reg)
+			vec := Must(reg.Scope().CounterVec("requests_total", "", []string{"route"}, WithMaxSeries(n), WithIdleTimeout(time.Second)))
+			fam := vec.v.fam
+
+			target := vec.With("target")
+			target.Inc()
+			active := make([]*Counter, n-1)
+			for i := range active {
+				active[i] = vec.With("a" + strconv.Itoa(i))
+				active[i].Inc()
+			}
+			// Populate f.sorted so target is listed.
+			reg.AppendText(nil)
+
+			// Cycle target through detach -> reattach -> detach before the next
+			// scrape so fam.changes holds multiple entries for target.
+			detachTarget := func() {
+				for range 2 {
+					now.Add(int64(time.Second))
+					for _, c := range active {
+						c.Inc()
+					}
+					vec.With("overflow_probe")
+				}
+			}
+			for range 3 {
+				detachTarget()
+				target.Inc()
+			}
+			detachTarget()
+			if p := fam.changes.Load(); p == nil || len(*p) < 2 {
+				t.Fatalf("expected duplicate pending changes before merge, got %v", p)
+			}
+
+			// Concurrently reattach and churn while scrapes merge changes.
+			var stop atomic.Bool
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				for !stop.Load() {
+					target.Inc()
+					detachTarget()
+				}
+			})
+			for range 300 {
+				out := scrape(reg)
+				if count := strings.Count(out, `route="target"`); count > 1 {
+					stop.Store(true)
+					wg.Wait()
+					t.Fatalf("duplicate target series (%d occurrences):\n%s", count, out)
+				}
+			}
+			stop.Store(true)
+			wg.Wait()
+
+			vec.Reset()
+			if got := scrape(reg); got != "" {
+				t.Fatalf("after Reset, got leftover series:\n%s", got)
+			}
+		})
 	}
 }
