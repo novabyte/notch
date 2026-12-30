@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,12 +29,10 @@ import (
 const maxResponse = 4 << 20
 
 // The delays between retries start at about firstBackoff and double up to
-// about maxBackoff. An export without a timeout or a deadline stops
-// retrying maxRetryTime after it started.
+// about maxBackoff.
 const (
 	firstBackoff = time.Second
 	maxBackoff   = 30 * time.Second
-	maxRetryTime = 5 * time.Minute
 )
 
 // export is Export, or the last export of Shutdown if final is set. warn
@@ -42,8 +41,8 @@ func (e *Exporter) export(ctx context.Context, final bool) (warn, err error) {
 	if !final && e.shut.Load() {
 		return nil, ErrShutdown
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("notch: otlp: %w", err)
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, fmt.Errorf("notch: otlp: %w", cerr)
 	}
 	if !e.sem.LockContext(ctx) {
 		return nil, fmt.Errorf("notch: otlp: waiting for another export: %w", ctx.Err())
@@ -52,11 +51,9 @@ func (e *Exporter) export(ctx context.Context, final bool) (warn, err error) {
 	if !final && e.shut.Load() {
 		return nil, ErrShutdown
 	}
-	if e.timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, e.timeout)
-		defer cancel()
-	}
+	var cancel context.CancelFunc
+	ctx, cancel = context.WithTimeout(ctx, e.timeout)
+	defer cancel()
 
 	// A body of an earlier request that the transport hasn't closed may
 	// still read the buffers, so it keeps them, and this export gets new
@@ -76,10 +73,7 @@ func (e *Exporter) export(ctx context.Context, final bool) (warn, err error) {
 		_ = e.zw.Close()
 		body = e.zbuf.Bytes()
 	}
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		deadline = time.Now().Add(maxRetryTime)
-	}
+	deadline, _ := ctx.Deadline()
 	var last error
 	for attempt := 1; ; attempt++ {
 		var retry bool
@@ -185,25 +179,46 @@ func (e *Exporter) send(ctx context.Context, body []byte) (retry bool, delay tim
 }
 
 // requestBody is the body of a request, which reads the buffer of an
-// export and counts in open until the transport closes it. Unlike a
-// *bytes.Reader, it makes the transport write the headers apart from the
-// body, a write more per request.
+// export and counts in open until the transport closes it. Read and Close
+// share a mutex so a concurrent Close cannot release buffer ownership
+// while a Read is still copying from it, and bytes.Reader is not embedded
+// so io.Copy cannot pass the raw slice to a blocking writer via WriteTo.
+// Unlike a *bytes.Reader, it makes the transport write the headers apart
+// from the body, a write more per request.
 type requestBody struct {
-	bytes.Reader
+	mu     sync.Mutex
+	b      []byte
 	open   *atomic.Int32
-	closed atomic.Bool
+	closed bool
 }
 
 func newRequestBody(b []byte, open *atomic.Int32) *requestBody {
 	open.Add(1)
-	rb := &requestBody{open: open}
-	rb.Reset(b)
-	return rb
+	return &requestBody{b: b, open: open}
 }
 
-// Close stops counting the body in open.
+func (b *requestBody) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return 0, io.ErrClosedPipe
+	}
+	if len(b.b) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, b.b)
+	b.b = b.b[n:]
+	return n, nil
+}
+
+// Close stops counting the body in open once any read in progress has
+// finished.
 func (b *requestBody) Close() error {
-	if b.closed.CompareAndSwap(false, true) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.closed {
+		b.closed = true
+		b.b = nil
 		b.open.Add(-1)
 	}
 	return nil

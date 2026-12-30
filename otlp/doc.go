@@ -53,11 +53,11 @@
 // A series' start time is the time of its _created sample in scrapes: when
 // it was created, or for the counters and histograms of the Go runtime and
 // process collectors, when the process started. Counter funcs and the
-// cgroup collector's counters have none, as in scrapes, since their values
-// may count from before they were registered: their points have a
-// start_time_unix_nano of 0, unknown. The instrumentation scope is
-// github.com/novabyte/notch, with the version of the module when the build
-// records it.
+// cgroup and database/sql collectors' counters have none, as in scrapes,
+// since their values may count from before they were registered: their
+// points have a start_time_unix_nano of 0, unknown. The instrumentation
+// scope is github.com/novabyte/notch, with the version of the module when
+// the build records it.
 //
 // Prometheus' default translation strategy, UnderscoreEscapingWithSuffixes,
 // drops the word total from inside a counter's name before it appends

@@ -286,7 +286,7 @@ func (e *Exporter) AppendRequest(b []byte) []byte {
 // header asks for, or else an exponential backoff with jitter that starts
 // at about a second. It doesn't retry other responses, such as a 408. It
 // stops when the next attempt wouldn't start before the timeout or the
-// deadline of ctx, or without either, 5 minutes after its first attempt.
+// deadline of ctx, whichever comes first.
 //
 // The error is a *StatusError if the endpoint answered with a status other
 // than 2xx, and a *PartialSuccessError if it accepted the request but

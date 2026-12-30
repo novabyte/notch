@@ -179,10 +179,10 @@ func TestExportClosedConnection(t *testing.T) {
 	}
 }
 
-// TestExportRetryAfter checks the delays of Retry-After headers, without
-// a timeout or a deadline, which a delay past the bound of retries then
-// doesn't wait for.
+// TestExportRetryAfter checks the delays of Retry-After headers, which a
+// delay past the export's timeout doesn't wait for.
 func TestExportRetryAfter(t *testing.T) {
+	const timeout = 5 * time.Minute
 	for _, tc := range []struct {
 		name     string
 		retry    func(now time.Time) string
@@ -193,8 +193,8 @@ func TestExportRetryAfter(t *testing.T) {
 		// An HTTP date in the past means the backoff.
 		{"past date", func(now time.Time) string { return now.Add(-time.Minute).UTC().Format(http.TimeFormat) }, firstBackoff / 2, 3 * firstBackoff / 2},
 		{"zero", func(time.Time) string { return "0" }, firstBackoff / 2, 3 * firstBackoff / 2},
-		{"longest", func(time.Time) string { return fmt.Sprint(int(maxRetryTime/time.Second) - 1) }, maxRetryTime - time.Second, maxRetryTime - time.Second},
-		{"too long", func(time.Time) string { return fmt.Sprint(int(maxRetryTime / time.Second)) }, 0, 0},
+		{"longest", func(time.Time) string { return fmt.Sprint(int(timeout/time.Second) - 1) }, timeout - time.Second, timeout - time.Second},
+		{"too long", func(time.Time) string { return fmt.Sprint(int(timeout / time.Second)) }, 0, 0},
 		{"years", func(time.Time) string { return "4294967295" }, 0, 0},
 		{"more than a time.Duration", func(time.Time) string { return "99999999999999999999" }, 0, 0},
 	} {
@@ -202,8 +202,7 @@ func TestExportRetryAfter(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				retry := tc.retry(time.Now())
 				s := &scripted{statuses: []int{429, 200}, retry: retry}
-				e := newRetryExporter(t, s, Config{})
-				e.timeout = 0
+				e := newRetryExporter(t, s, Config{Timeout: timeout})
 				err := e.Export(context.Background())
 				waits := s.waits()
 				if tc.max == 0 {
@@ -253,8 +252,7 @@ func TestExportRetryAfterDeadline(t *testing.T) {
 
 // TestExportBackoffDeadline checks that retries end before the timeout or
 // the deadline of the context, whichever comes first, without starting a
-// wait they can't finish, and that without either, they end 5 minutes
-// after the first attempt, in Export and in Shutdown.
+// wait they can't finish, in Export and in Shutdown.
 func TestExportBackoffDeadline(t *testing.T) {
 	for _, tc := range []struct {
 		name              string
@@ -263,24 +261,15 @@ func TestExportBackoffDeadline(t *testing.T) {
 	}{
 		{"timeout", 10 * time.Second, time.Minute, false},
 		{"deadline", time.Minute, 10 * time.Second, false},
-		{"none", -1, 0, false},
-		{"none shutdown", -1, 0, true},
+		{"timeout shutdown", 10 * time.Second, time.Minute, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s := &scripted{statuses: []int{503}}
-				e := newRetryExporter(t, s, Config{Timeout: max(tc.timeout, 0)})
-				if tc.timeout < 0 {
-					e.timeout = 0
-				}
-				ctx := context.Background()
-				limit := maxRetryTime
-				if tc.deadline > 0 {
-					var cancel context.CancelFunc
-					ctx, cancel = context.WithTimeout(ctx, tc.deadline)
-					defer cancel()
-					limit = min(tc.timeout, tc.deadline)
-				}
+				e := newRetryExporter(t, s, Config{Timeout: tc.timeout})
+				ctx, cancel := context.WithTimeout(context.Background(), tc.deadline)
+				defer cancel()
+				limit := min(tc.timeout, tc.deadline)
 				start := time.Now()
 				var err error
 				if tc.shutdown {
@@ -366,7 +355,7 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Body != nil {
-		_ = req.Body.Close()
+		defer req.Body.Close()
 	}
 	return f(req)
 }

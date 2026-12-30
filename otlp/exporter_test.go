@@ -400,6 +400,94 @@ func TestExportBodyReuse(t *testing.T) {
 	}
 }
 
+type rawRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f rawRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+type blockingWriter struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *blockingWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.started) })
+	<-w.release
+	var sum byte
+	for _, b := range p {
+		sum ^= b
+	}
+	_ = sum
+	return len(p), nil
+}
+
+// TestExportBodyConcurrentCloseRead checks that closing a request body
+// while a transport goroutine is concurrently copying it through io.Copy
+// or reading it does not race with the next export reusing the exporter's
+// buffers.
+func TestExportBodyConcurrentCloseRead(t *testing.T) {
+	for _, compression := range []Compression{CompressionNone, CompressionGzip} {
+		t.Run(compression.String(), func(t *testing.T) {
+			r := notch.NewRegistry()
+			c := notch.Must(r.Scope().Counter("c_total", ""))
+			var wg sync.WaitGroup
+			var releases []chan struct{}
+			tr := rawRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				bw := &blockingWriter{started: make(chan struct{}), release: make(chan struct{})}
+				releases = append(releases, bw.release)
+				wg.Go(func() {
+					_, _ = io.Copy(bw, req.Body)
+				})
+				<-bw.started
+				// Close while io.Copy's writer is blocked, then return so
+				// the next Export runs while the blocked writer still holds
+				// the slice passed to Write.
+				_ = req.Body.Close()
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
+			})
+			e := mustExporter(t, r, Config{Compression: compression, Client: &http.Client{Transport: tr}})
+			for range 5 {
+				c.Inc()
+				if err := e.Export(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, ch := range releases {
+				close(ch)
+			}
+			wg.Wait()
+		})
+	}
+
+	// Also stress direct concurrent Read and Close on requestBody while the
+	// next export checks open and overwrites the buffer.
+	r := notch.NewRegistry()
+	c := notch.Must(r.Scope().Counter("c_total", ""))
+	var wg sync.WaitGroup
+	tr := rawRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		wg.Go(func() {
+			var buf [16]byte
+			for {
+				if _, err := req.Body.Read(buf[:]); err != nil {
+					return
+				}
+			}
+		})
+		_ = req.Body.Close()
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
+	})
+	e := mustExporter(t, r, Config{Client: &http.Client{Transport: tr}})
+	for range 50 {
+		c.Inc()
+		if err := e.Export(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wg.Wait()
+}
+
 // TestBuildVersion checks the version of the instrumentation scope, and
 // the User-Agent with it, for the ways a program can build with this
 // module.
