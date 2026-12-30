@@ -14,11 +14,12 @@ updates:
             - '*'
 
 # The root module requires nothing; internal/e2e has the end-to-end tests'
-# dependencies and the development tools.
+# dependencies and internal/tools has the development tools.
 -   package-ecosystem: 'gomod'
     directories:
     - '/'
     - '/internal/e2e'
+    - '/internal/tools'
     schedule:
         interval: 'weekly'
     groups:
@@ -32,7 +33,6 @@ updates:
     directories:
     - '/internal/e2e/scrape'
     - '/internal/e2e/otlp'
-    - '/internal/e2e/interop'
     schedule:
         interval: 'weekly'
     groups:

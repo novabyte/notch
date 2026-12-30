@@ -6,9 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- `x/overload`: `ThrottleConfig.Logger` allows injecting a `*slog.Logger` for panic recovery logging (defaults to `slog.Default()`).
+
 ### Changed
 
+- **Breaking:** Variable-label vectors default to 2,000 series per family. `WithDefaultMaxSeries` sets the registry default, including for HTTP latency histograms. `WithMaxSeries` overrides it for one family. Zero means unlimited.
+- **Breaking:** `otlp` now focuses on cumulative OTLP/HTTP protobuf export with explicit `Config` and typed `Compression` (`CompressionNone`, `CompressionGzip`); JSON encoding, delta/LowMemory temporality, `OTEL_*` environment variable parsing, and HTTP/2 string-matching retry heuristics were removed.
+- **Breaking:** `collectors.RegisterProcess` now targets Linux and Windows (macOS process collection was removed) and uses standard library `os.Open` for `/proc` and cgroup reads.
+- **Breaking:** `httpmetrics` collapsed `ServerOption` and `ClientOption` into a single `Option` type and removed `Route` (use `http.ServeMux` patterns directly or `WithRoute`).
 - Creating hundreds of thousands of series in a family before its first scrape no longer pauses for several milliseconds each time the family's list of new series fills up.
+- With `WithIdleTimeout`, a growing family of at least 1,024 series can now check for idle series after 25% growth instead of doubling. A full family can reclaim idle slots on a lookup that would otherwise overflow, even without scrapes.
+- Families release empty detached-series maps and shrink oversized indexes and scrape lists after a burst.
+- OTLP exports stop encoding oversized requests early when `MaxRequestSize` is set. The limit applies before compression.
+
+### Fixed
+
+- An OTLP export or shutdown waiting for another scrape can return when its context expires without sending an incomplete request.
+- `otlp` checks already-canceled contexts before acquiring the export semaphore and copies `*url.Error` values instead of mutating them in place during URL redaction.
+- `httpmetrics` no longer mutates pooled response writers after handler return.
+- `x/overload` registers throttle vector metrics atomically and refunds the exact per-client token interval on rejection.
+- `notchtest.Samples`, `Value`, and `Compare` return `notch.ErrInvalid` on a nil registry instead of panicking.
+- `slogmetrics` returns the receiver unchanged from `WithAttrs(nil)` and `WithAttrs([]slog.Attr{})`.
+- Unregistering a vector callback that panics no longer leaves its series behind, so a replacement can reuse the same labels.
+- `x/overload` recognizes gRPC media types with whitespace before parameters and no longer treats unrelated types such as `application/grpc-websocket` as gRPC-Web.
 
 ## [0.9.0] - 2026-12-18
 
@@ -22,7 +44,7 @@ The first preview release. It requires Go 1.26 or later and has no dependencies 
 - Funcs that report values computed at scrape time (`CounterFunc`, `GaugeFunc`, `CounterVecFunc`, `GaugeVecFunc`), and `OnCollect` hooks that run before each scrape.
 - Cardinality limits: `WithMaxSeries` caps a family's series, sending the rest to an overflow series, and `WithIdleTimeout` drops series that stop being updated. `Delete` and `Reset` remove series.
 - Low contention: histograms, and counters with `WithStripes`, spread their writes over several cache lines.
-- No allocations when recording a value, looking up an existing series, or scraping.
+- Allocation-free steady-state updates, lookups of existing series with valid UTF-8 labels and text encoding into a reusable buffer.
 - `Registry.Handler` serves the Prometheus text format, OpenMetrics 1.0 and the Prometheus protobuf format, chosen by the scraper's `Accept` header, with gzip. Options add `_created` samples, keep Prometheus 2 on the text format, and limit concurrent scrapes.
 - Native histograms (`WithNativeBuckets`), with an optional reset instead of lowering the resolution (`WithNativeReset`).
 - Exemplars, opt-in per family (`WithExemplars`), recorded with `AddWithExemplar` and `ObserveWithExemplar` without a tracing dependency.

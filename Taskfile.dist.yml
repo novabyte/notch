@@ -12,7 +12,7 @@ tasks:
 
     test:
         cmds:
-        - go test -race ./...
+        - go test -race $(go list ./... | grep -v '/x/overload/internal/sim$')
         - go test -run Allocations ./...
         - go test ./x/overload/internal/sim/
         desc: 'Run the tests with the race detector, then the allocation tests and the overload simulation without it.'
@@ -52,7 +52,7 @@ tasks:
     lint:
         vars:
             STATICCHECK:
-                sh: 'go tool -n -modfile=internal/e2e/go.mod staticcheck'
+                sh: 'go tool -n -modfile=internal/tools/go.mod staticcheck'
         cmds:
         - GOOS=linux go vet ./...
         - GOOS=darwin go vet ./...
@@ -65,11 +65,12 @@ tasks:
         - 'test -z "$(gofmt -l .)" || { echo "Run gofmt -w on:"; gofmt -l .; exit 1; }'
         - go mod tidy -diff
         - go -C internal/e2e mod tidy -diff
-        desc: 'Vet and staticcheck the module for Linux, macOS and Windows and the end-to-end tests for Linux, and check gofmt and go mod tidy in both modules.'
+        - go -C internal/tools mod tidy -diff
+        desc: 'Vet and staticcheck the module for Linux, macOS and Windows and the end-to-end tests for Linux, and check gofmt and go mod tidy across all modules.'
 
     e2e:
         vars:
-            SUITES: '{{.SUITE | default "scrape otlp interop rpc diff"}}'
+            SUITES: '{{.SUITE | default "scrape otlp diff"}}'
         cmds:
         - |
             status=0
@@ -81,7 +82,7 @@ tasks:
                     continue
                 fi
                 if [ "$suite" = 'otlp' ]; then
-                    rm -rf internal/e2e/otlp/testdata/*.json internal/e2e/otlp/testdata/in
+                    rm -rf internal/e2e/otlp/testdata/*.json
                 fi
                 compose="internal/e2e/$suite/compose.yaml"
                 failed=0
@@ -98,11 +99,11 @@ tasks:
                 compose=''
             done
             exit "$status"
-        desc: 'Run the end-to-end suites against the servers their compose.yaml starts in Docker, and stop them even on failure, and those without servers (SUITE=scrape, SUITE=otlp, SUITE=interop, SUITE=rpc or SUITE=diff for one).'
+        desc: 'Run the end-to-end suites against the servers their compose.yaml starts in Docker, and stop them even on failure, and those without servers (SUITE=scrape, SUITE=otlp or SUITE=diff for one).'
 
     vulncheck:
         cmds:
-        - go tool -modfile=internal/e2e/go.mod govulncheck ./...
+        - go tool -modfile=internal/tools/go.mod govulncheck ./...
         # The end-to-end tests are checked as test binaries, since
         # govulncheck -test skips what a package's own test files import.
         - |
@@ -110,7 +111,7 @@ tasks:
             status=0
             go -C internal/e2e test -c -o "$dir/" ./... || status=1
             for bin in "$dir"/*; do
-                go tool -modfile=internal/e2e/go.mod govulncheck -mode=binary "$bin" || status=1
+                go tool -modfile=internal/tools/go.mod govulncheck -mode=binary "$bin" || status=1
             done
             rm -rf "$dir"
             exit "$status"

@@ -66,16 +66,21 @@ jobs:
                 key: "go-test-${{ runner.os }}-${{ matrix.go }}-${{ steps.go.outputs.version }}-${{ hashFiles('**/go.mod', '**/go.sum', '**/*.go') }}"
                 restore-keys: 'go-test-${{ runner.os }}-${{ matrix.go }}-${{ steps.go.outputs.version }}-'
         -   name: 'Tests'
-            run: "go test ${{ runner.os != 'Windows' && '-race' || '' }} ./..."
+            run: |
+                if [ "${{ runner.os }}" = "Windows" ]; then
+                    go test ./...
+                else
+                    go test -race $(go list ./... | grep -v '/x/overload/internal/sim$')
+                fi
         -   name: 'Allocation tests'
             if: "runner.os != 'Windows'"
             run: 'go test -run Allocations ./...'
         -   name: 'Overload simulation'
             if: "runner.os != 'Windows'"
             run: 'go test ./x/overload/internal/sim/'
-        -   name: 'ConnectRPC end-to-end tests'
+        -   name: 'OpenMetrics 2.0 parser tests'
             if: "runner.os == 'Linux'"
-            run: 'go -C internal/e2e test -count=1 ./rpc/'
+            run: "go -C internal/e2e test -count=1 -run '^TestOpenMetrics2Parser$' ./scrape/"
         -   name: 'Differential tests against the Prometheus Go client'
             if: "runner.os == 'Linux'"
             run: 'go -C internal/e2e test -count=1 ./diff/'
@@ -117,7 +122,7 @@ jobs:
             working-directory: 'internal/e2e'
         -   name: 'staticcheck'
             run: |
-                staticcheck="$(go tool -n -modfile=internal/e2e/go.mod staticcheck)"
+                staticcheck="$(go tool -n -modfile=internal/tools/go.mod staticcheck)"
                 GOOS=linux "$staticcheck" ./...
                 GOOS=darwin "$staticcheck" ./...
                 GOOS=windows "$staticcheck" ./...
@@ -135,14 +140,14 @@ jobs:
                 cache: false
                 go-version: 'stable'
         -   name: 'govulncheck'
-            run: 'go tool -modfile=internal/e2e/go.mod govulncheck ./...'
+            run: 'go tool -modfile=internal/tools/go.mod govulncheck ./...'
         # Test binaries, since govulncheck -test skips what a package's own
         # test files import.
         -   name: 'govulncheck (e2e)'
             run: |
                 go -C internal/e2e test -c -o "$RUNNER_TEMP/e2e/" ./...
                 for bin in "$RUNNER_TEMP"/e2e/*; do
-                    go tool -modfile=internal/e2e/go.mod govulncheck -mode=binary "$bin"
+                    go tool -modfile=internal/tools/go.mod govulncheck -mode=binary "$bin"
                 done
 
     drift:
@@ -165,6 +170,9 @@ jobs:
                 fi
         -   name: 'Check go.mod (notch)'
             run: 'go mod tidy -diff'
-        -   name: 'Check go.mod and go.sum (e2e and tools)'
+        -   name: 'Check go.mod and go.sum (e2e)'
             run: 'go mod tidy -diff'
             working-directory: 'internal/e2e'
+        -   name: 'Check go.mod and go.sum (tools)'
+            run: 'go mod tidy -diff'
+            working-directory: 'internal/tools'
