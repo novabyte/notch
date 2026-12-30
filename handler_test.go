@@ -384,6 +384,7 @@ func TestNegotiate(t *testing.T) {
 		{[]string{"*/*;q=0.5, application/openmetrics-text;q=0.5"}, [4]format{om, text, om, text}, nil},
 		{[]string{"application/openmetrics-text;q=0.5, text/plain;q=0.5"}, [4]format{text, text, text, text}, nil},
 		{[]string{"application/openmetrics-text;version=1.0.0;q=0.2, application/openmetrics-text;version=0.0.1;q=0.6, text/plain;q=0.5"}, [4]format{om, text, om, text}, nil},
+		{[]string{"application/openmetrics-text;version=1.0.0;q=0, application/openmetrics-text;q=1, text/plain;q=0.5"}, [4]format{text, text, text, text}, nil},
 		{[]string{"text/plain;q=0, application/openmetrics-text;q=0"}, [4]format{text, text, text, text}, nil},
 		{[]string{"application/openmetrics-text;version=1.0.0;q=0.5;ext=1, text/plain;q=0.4"}, [4]format{om, text, om, text}, nil},
 		// Malformed entries are ignored.
@@ -723,6 +724,17 @@ func TestHandlerEmptyScrapeReleasesBigBuffer(t *testing.T) {
 			}
 		})
 	}
+	t.Run("small AppendText after large scrape", func(t *testing.T) {
+		r := NewRegistry()
+		Must(r.Scope().Gauge("g", "")).Set(1)
+		r.sizes[formatText].Store(maxPooledBuffer)
+		buf := make([]byte, 0, maxPooledBuffer+1)
+		r.big.Store(&buf)
+		_ = r.AppendText(nil)
+		if r.big.Load() != nil {
+			t.Error("small AppendText did not release retained large buffer")
+		}
+	})
 }
 
 // TestParseMediaRange checks the entries of Accept headers parseMediaRange

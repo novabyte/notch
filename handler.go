@@ -111,7 +111,8 @@ func WithOpenMetrics2() HandlerOption {
 // compressors are pooled across requests. The pool keeps buffers of up to
 // 16 MiB; a registry whose last output plus an eighth is larger keeps a
 // buffer of that size between scrapes, uncompressed even when responses
-// are gzip-compressed, until an output fits the pool again. A HEAD request
+// are gzip-compressed, until every scraped format's output fits the pool
+// again. A HEAD request
 // gets the headers a GET would get, but without Content-Length, since it
 // doesn't scrape: OnCollect functions and collectors don't run for it. A
 // request whose context is done before its scrape starts, while it waits
@@ -286,9 +287,10 @@ func (f format) contentType() string {
 	return TextContentType
 }
 
-// match returns how specifically the media range m names the format f: 3
-// for its media type with parameters it serves, 2 for its type with "*",
-// 1 for "*/*", and 0 if m doesn't match f.
+// match returns how specifically the media range m names the format f: 4
+// for its media type with its version or required parameters, 3 for its
+// media type without them, 2 for its type with "*", 1 for "*/*", and 0
+// if m doesn't match f.
 func (f format) match(m *mediaRange) int {
 	switch f {
 	case formatText:
@@ -297,7 +299,10 @@ func (f format) match(m *mediaRange) int {
 			// Text 1.0.0 differs from 0.0.4 only by quoted UTF-8 names,
 			// which classic names don't need; a registry with UTF-8 names
 			// answers it as 1.0.0 (see negotiateNames).
-			if v := m.param("version"); v == "" || v == "0.0.4" || v == "1.0.0" {
+			switch m.param("version") {
+			case "0.0.4", "1.0.0":
+				return 4
+			case "":
 				return 3
 			}
 		case m.is("text", "*"):
@@ -309,7 +314,10 @@ func (f format) match(m *mediaRange) int {
 		switch {
 		case m.is("application", "openmetrics-text"):
 			// 0.0.1 is the draft that became 1.0.0, with the same syntax.
-			if v := m.param("version"); v == "" || v == "1.0.0" || v == "0.0.1" {
+			switch m.param("version") {
+			case "1.0.0", "0.0.1":
+				return 4
+			case "":
 				return 3
 			}
 		case m.is("application", "*"):
@@ -320,14 +328,14 @@ func (f format) match(m *mediaRange) int {
 	case formatProto:
 		// Only scrapers that name it get a binary format.
 		if m.is("application", "vnd.google.protobuf") && m.param("proto") == "io.prometheus.client.MetricFamily" && m.param("encoding") == "delimited" {
-			return 3
+			return 4
 		}
 	case formatOpenMetrics2:
 		// Only scrapers that name its version get it: the specification
 		// says to default to 1.0.0.
 		if m.is("application", "openmetrics-text") {
 			if v := m.param("version"); v == "2.0.0" || v == "2.0.0-rc" {
-				return 3
+				return 4
 			}
 		}
 	}

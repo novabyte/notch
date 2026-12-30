@@ -50,8 +50,8 @@ import (
 // kernel. A value that can't be read during a scrape keeps its previous
 // value. Each scrape opens the files again.
 //
-// The counters have no start time, unlike those of the other collectors:
-// the cgroup's totals may predate the process, and when the cgroup was
+// The counters have no start time, like those of RegisterDB: the
+// cgroup's totals may predate the process, and when the cgroup was
 // created isn't known. So they have no _created samples or created
 // timestamps in scrapes, and no start time in OpenMetrics 2.0 or OTLP.
 //

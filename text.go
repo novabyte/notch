@@ -73,6 +73,9 @@ func pastPool(n int64) bool {
 // releaseBig drops the registry's retained large buffer once no format's
 // last output exceeds what the shared pool keeps.
 func (r *Registry) releaseBig() {
+	if r.big.Load() == nil {
+		return
+	}
 	for f := range numFormats {
 		if pastPool(r.sizes[f].Load()) {
 			return
@@ -194,10 +197,12 @@ func (r *Registry) appendExposition(ctx context.Context, b []byte, lb *lazyBuffe
 	if !ok {
 		return b, false
 	}
+	var size int64
 	if start >= 0 {
-		r.sizes[fm].Store(int64(len(b) - start))
-	} else {
-		r.sizes[fm].Store(0)
+		size = int64(len(b) - start)
+	}
+	r.sizes[fm].Store(size)
+	if !pastPool(size) {
 		r.releaseBig()
 	}
 	if fm != formatText {

@@ -147,10 +147,12 @@ func (r *Registry) appendProtoContext(ctx context.Context, b []byte, lb *lazyBuf
 		ls.LabelValues = nil
 	})
 	if ok {
+		var size int64
 		if start >= 0 {
-			r.sizes[formatProto].Store(int64(len(b) - start))
-		} else {
-			r.sizes[formatProto].Store(0)
+			size = int64(len(b) - start)
+		}
+		r.sizes[formatProto].Store(size)
+		if !pastPool(size) {
 			r.releaseBig()
 		}
 	}
