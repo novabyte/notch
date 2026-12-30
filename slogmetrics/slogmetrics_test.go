@@ -181,6 +181,18 @@ func TestHandleError(t *testing.T) {
 	}
 }
 
+func TestUncappedByRegistryDefault(t *testing.T) {
+	t.Parallel()
+	reg := notch.NewRegistry(notch.WithDefaultMaxSeries(1))
+	h := notch.Must(slogmetrics.NewHandler(reg.Scope(), nop{}))
+	l := slog.New(h)
+	l.Debug("a")
+	l.Info("b")
+	l.Warn("c")
+	l.Error("d")
+	equalLines(t, samples(t, reg), counted(1, 1, 1, 1))
+}
+
 func TestWithAttrsWithGroup(t *testing.T) {
 	t.Parallel()
 	reg := notch.NewRegistry()

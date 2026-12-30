@@ -563,18 +563,21 @@ func (th *Throttle) register(scope *notch.Scope) error {
 			Name:       "overload_heuristic_value",
 			Help:       "The value of each heuristic of overload at the last step, NaN without one.",
 			LabelNames: []string{"heuristic"},
+			Options:    []any{notch.WithMaxSeries(0)},
 		},
 		{
 			Kind:       link.Gauge,
 			Name:       "overload_heuristic_threshold",
 			Help:       "The value above which each heuristic of overload is hot.",
 			LabelNames: []string{"heuristic"},
+			Options:    []any{notch.WithMaxSeries(0)},
 		},
 		{
 			Kind:       link.Gauge,
 			Name:       "overload_heuristic_unresolved",
 			Help:       "1 while the signal of each heuristic of overload names a metric the registry doesn't have, 0 otherwise.",
 			LabelNames: []string{"heuristic"},
+			Options:    []any{notch.WithMaxSeries(0)},
 		},
 	})
 	if err != nil {

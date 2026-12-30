@@ -1093,4 +1093,30 @@ func TestThrottleFailOpen(t *testing.T) {
 			t.Error("admitted all of a burst of 100 after a step, want a limit")
 		}
 	})
+	t.Run("UncappedHeuristics", func(t *testing.T) {
+		reg := notch.NewRegistry(notch.WithDefaultMaxSeries(1))
+		th, err := NewThrottle(reg.Scope(), ThrottleConfig{
+			Heuristics: []Heuristic{
+				{Name: "h1", Signal: Func(func() (float64, bool) { return 1, true }), Threshold: 2},
+				{Name: "h2", Signal: Func(func() (float64, bool) { return 3, true }), Threshold: 4},
+				{Name: "h3", Signal: Func(func() (float64, bool) { return 5, true }), Threshold: 6},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer th.Close()
+		th.Step()
+		for _, tc := range []struct {
+			name     string
+			val, thr float64
+		}{{"h1", 1, 2}, {"h2", 3, 4}, {"h3", 5, 6}} {
+			if got := value(t, reg, "overload_heuristic_value", notch.Labels{"heuristic": tc.name}); got != tc.val {
+				t.Errorf("overload_heuristic_value{%s} = %v, want %v", tc.name, got, tc.val)
+			}
+			if got := value(t, reg, "overload_heuristic_threshold", notch.Labels{"heuristic": tc.name}); got != tc.thr {
+				t.Errorf("overload_heuristic_threshold{%s} = %v, want %v", tc.name, got, tc.thr)
+			}
+		}
+	})
 }

@@ -24,7 +24,7 @@ func NewHandler(scope *notch.Scope, next slog.Handler) (slog.Handler, error) {
 	if next == nil {
 		return nil, fmt.Errorf("%w: nil handler", notch.ErrInvalid)
 	}
-	vec, err := scope.CounterVec("log_messages_total", "Number of log records, by level.", []string{"level"})
+	vec, err := scope.CounterVec("log_messages_total", "Number of log records, by level.", []string{"level"}, notch.WithMaxSeries(0))
 	if err != nil {
 		return nil, err
 	}
