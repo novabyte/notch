@@ -136,9 +136,10 @@ var (
 	// series, and sweeps idle series only in them. It runs the updates of
 	// the collectors and vec funcs that fill them, so they're up to date,
 	// but no OnCollect function, and it doesn't count as a scrape in
-	// ReadStats. want is called with each family's name, as registered,
-	// during the call, and must not scrape the registry.
-	CollectNamed func(reg any, want func(name string) bool, v Visitor, f *Family, s *Series)
+	// ReadStats. It gives up if ctx expires while waiting for the scrape
+	// slot. want is called with each family's name, as registered, during
+	// the call, and must not scrape the registry.
+	CollectNamed func(ctx context.Context, reg any, want func(name string) bool, v Visitor, f *Family, s *Series)
 
 	// Clock returns when reg, a *notch.Registry, was created, as the
 	// registry recorded it on the wall clock (without a monotonic
@@ -160,6 +161,12 @@ type Stats struct {
 	// ReadStats, and ScrapeTime adds up their durations.
 	Scrapes    uint64
 	ScrapeTime time.Duration
+	// CallbackPanics counts isolated panics in OnCollect, CounterFunc,
+	// GaugeFunc, CounterVecFunc and GaugeVecFunc callbacks.
+	CallbackPanics uint64
+	// InvalidSamples counts counter callback samples omitted because they
+	// were negative or NaN.
+	InvalidSamples uint64
 	// Families has the families with variable labels, sorted by name.
 	Families []FamilyStats
 }
@@ -313,7 +320,7 @@ type Visitor interface {
 func EscapeUnderscores(name string, label bool) string {
 	clean := true
 	for i, r := range name {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '_' || r >= '0' && r <= '9' && i > 0 || r == ':' && !label) {
+		if !isClassicRune(r, i, label) {
 			clean = false
 			break
 		}
@@ -323,11 +330,15 @@ func EscapeUnderscores(name string, label bool) string {
 	}
 	b := make([]byte, 0, len(name))
 	for i, r := range name {
-		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '_' || r >= '0' && r <= '9' && i > 0 || r == ':' && !label {
+		if isClassicRune(r, i, label) {
 			b = append(b, byte(r))
 		} else {
 			b = append(b, '_')
 		}
 	}
 	return string(b)
+}
+
+func isClassicRune(r rune, i int, label bool) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '_' || r >= '0' && r <= '9' && i > 0 || r == ':' && !label
 }

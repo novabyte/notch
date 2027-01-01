@@ -18,15 +18,15 @@ import (
 // bucket indexes one lower than Prometheus' keys.
 func TestEncodeExponential(t *testing.T) {
 	r := notch.NewRegistry()
-	n := notch.Must(r.Scope().Histogram("native_seconds", "Native.", nil, notch.WithNativeBuckets(0, 0), notch.WithUnit("seconds")))
+	n := notch.Must(r.Scope().Histogram("native_seconds", "Native.", nil, notch.WithNativeBuckets(), notch.WithUnit("seconds")))
 	for _, v := range []float64{0, 1, 2, 3, -1, math.NaN()} {
 		n.Observe(v)
 	}
-	both := notch.Must(r.Scope().HistogramVec("both", "", []string{"k"}, []float64{1}, notch.WithNativeBuckets(2, 0)))
+	both := notch.Must(r.Scope().HistogramVec("both", "", []string{"k"}, []float64{1}, notch.WithNativeBucketFactor(2)))
 	for _, v := range []float64{0.5, 1.5, 3} {
 		both.With("a").Observe(v)
 	}
-	notch.Must(r.Scope().Histogram("empty", "", nil, notch.WithNativeBuckets(0, 0)))
+	notch.Must(r.Scope().Histogram("empty", "", nil, notch.WithNativeBuckets()))
 
 	e := newEncoder(nil, modulePath, "", time.Unix(0, 100))
 	b, points := e.encode(context.Background(), nil, r, time.Unix(1, 0), false)
@@ -54,7 +54,7 @@ native_seconds exponential unit=s temporality=2 "Native."
 // dense counts are sent at a lower resolution.
 func TestEncodeExponentialWide(t *testing.T) {
 	r := notch.NewRegistry()
-	h := notch.Must(r.Scope().Histogram("wide", "", nil, notch.WithNativeBuckets(0, 0)))
+	h := notch.Must(r.Scope().Histogram("wide", "", nil, notch.WithNativeBuckets()))
 	for _, v := range []float64{1e-30, 1e30, -1, -1e300} {
 		h.Observe(v)
 	}

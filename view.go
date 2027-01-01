@@ -29,12 +29,12 @@ func (v *view) with(vv []string) (*series, error) {
 	if n := len(f.labelNames) - len(v.cv); len(vv) != n {
 		return nil, arityError(f.name, n, len(vv))
 	}
+	if v.discard != nil {
+		return v.discard, nil
+	}
 	h := hashMore(f.reg.seed, v.hash, vv)
 	if s := f.index.lookup(h, v.cv, vv); s != nil {
 		return s, nil
-	}
-	if v.discard != nil {
-		return v.discard, nil
 	}
 	// Stored values are valid UTF-8, so only values without a series may
 	// need replacing.
@@ -45,10 +45,13 @@ func (v *view) with(vv []string) (*series, error) {
 			return s, nil
 		}
 	}
+	if maxLen := f.reg.maxLabelValueLength; maxLen > 0 && overMaxLength(vv, maxLen) {
+		return f.overflowSeries(v.overflowHash, v.cv), nil
+	}
 	overflow := f.overflowValues[len(v.cv):]
 	// The overflow values themselves get the overflow series, which takes
 	// no place under the cap, whether or not the family is full.
-	if h == v.overflowHash && f.maxSeries > 0 && slices.Equal(vv, overflow) {
+	if h == v.overflowHash && (f.maxSeries > 0 || f.reg.maxLabelValueLength > 0) && slices.Equal(vv, overflow) {
 		s, _ := f.get(h, v.cv, overflow, nil, true)
 		return s, nil
 	}
@@ -69,9 +72,16 @@ func (v *view) with(vv []string) (*series, error) {
 			return s, nil
 		}
 	}
-	f.overflows.Add(1)
-	s, _ := f.get(v.overflowHash, v.cv, overflow, nil, true)
-	return s, nil
+	return f.overflowSeries(v.overflowHash, v.cv), nil
+}
+
+func overMaxLength(vv []string, maxLen int) bool {
+	for _, s := range vv {
+		if len(s) > maxLen {
+			return true
+		}
+	}
+	return false
 }
 
 // delete deletes the series with the variable label values vv, and

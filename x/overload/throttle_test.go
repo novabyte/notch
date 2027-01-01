@@ -428,7 +428,7 @@ func TestThrottleStale(t *testing.T) {
 		},
 		Throughput: HTTPThroughput(),
 	})
-	if _, err := r.reg.Scope().GaugeFunc("load", "", func() float64 { return 1 }); err != nil {
+	if _, err := r.reg.Scope().GaugeFunc("load", "", func(context.Context) float64 { return 1 }); err != nil {
 		t.Fatal(err)
 	}
 	if rep := r.run(t, 1000, 500, 0.2); !rep.Hot || rep.Limit != 350 {
@@ -714,7 +714,7 @@ func TestThrottleValidation(t *testing.T) {
 func TestThrottleRun(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		reg := notch.NewRegistry()
-		reg.Scope().GaugeFunc("load", "", func() float64 { return 2 })
+		reg.Scope().GaugeFunc("load", "", func(context.Context) float64 { return 2 })
 		th := notch.Must(NewThrottle(reg.Scope(), ThrottleConfig{
 			Heuristics: []Heuristic{{Name: "load", Signal: Gauge("load"), Threshold: 1}},
 			Interval:   100 * time.Millisecond,
@@ -847,7 +847,7 @@ func TestThrottleInitialLimit(t *testing.T) {
 func TestThrottleCallbacks(t *testing.T) {
 	reg := notch.NewRegistry()
 	var th *Throttle
-	reg.OnCollect(func(context.Context) { th.Limit() })
+	reg.Scope().OnCollect(func(context.Context) { th.Limit() })
 	th = notch.Must(NewThrottle(reg.Scope(), ThrottleConfig{Heuristics: []Heuristic{
 		{Name: "limit", Signal: Gauge("overload_limit"), Threshold: math.Inf(1)},
 		{Name: "func", Signal: Func(func() (float64, bool) { return th.Limit(), th.Blown() }), Threshold: 1},
@@ -989,29 +989,34 @@ func TestThrottleFailOpen(t *testing.T) {
 			}), Threshold: 1},
 			{Name: "bad", Signal: Gauge("bad"), Threshold: 1},
 		}, Throughput: HTTPThroughput()})
-		r.reg.Scope().GaugeFunc("bad", "", func() float64 {
+		r.reg.Scope().GaugeFunc("bad", "", func(context.Context) float64 {
 			if bad {
 				panic("bad")
 			}
 			return 0
 		})
-		for i, c := range []struct{ boom, bad bool }{{true, false}, {false, true}} {
-			if rep := r.run(t, 1000, 500, 0.2); !rep.Hot || math.IsInf(rep.Limit, 1) {
-				t.Fatalf("%d: hot step: %+v, want a cut", i, rep)
-			}
-			boom, bad = c.boom, c.bad
-			if rep := r.run(t, 1000, 500, 0.2); !math.IsInf(rep.Limit, 1) || !math.IsInf(r.th.Limit(), 1) || r.th.Blown() {
-				t.Fatalf("%d: step that panicked: %+v, want unlimited", i, rep)
-			}
-			boom, bad = false, false
-			// The rates start again, from the next step.
-			r.run(t, 1000, 500, 0.2)
+		// A panicking Func signal fails open the throttle and logs it.
+		if rep := r.run(t, 1000, 500, 0.2); !rep.Hot || math.IsInf(rep.Limit, 1) {
+			t.Fatalf("hot step: %+v, want a cut", rep)
 		}
-		if v := value(t, r.reg, "overload_step_panics_total", nil); v != 2 {
-			t.Errorf("overload_step_panics_total = %v, want 2", v)
+		boom = true
+		if rep := r.run(t, 1000, 500, 0.2); !math.IsInf(rep.Limit, 1) || !math.IsInf(r.th.Limit(), 1) || r.th.Blown() {
+			t.Fatalf("step that panicked: %+v, want unlimited", rep)
 		}
-		if out := logs.String(); !strings.Contains(out, "panic=boom") || !strings.Contains(out, "panic=bad") {
-			t.Errorf("logs %q, want both panics", out)
+		boom = false
+		r.run(t, 1000, 500, 0.2)
+		// A panicking GaugeFunc is isolated by Notch without crashing the step.
+		bad = true
+		rep := r.run(t, 1000, 500, 0.2)
+		if rep.Readings[2].Valid {
+			t.Fatalf("panicking GaugeFunc produced valid reading: %+v", rep.Readings[2])
+		}
+		bad = false
+		if v := value(t, r.reg, "overload_step_panics_total", nil); v != 1 {
+			t.Errorf("overload_step_panics_total = %v, want 1", v)
+		}
+		if out := logs.String(); !strings.Contains(out, "panic=boom") {
+			t.Errorf("logs %q, want boom panic", out)
 		}
 	})
 	t.Run("Logger", func(t *testing.T) {

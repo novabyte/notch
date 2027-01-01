@@ -31,6 +31,8 @@ func (r *Registry) readStats(st *link.Stats) {
 	}
 	st.Scrapes = r.scrapes.Load()
 	st.ScrapeTime = time.Duration(r.scrapeNanos.Load())
+	st.CallbackPanics = r.callbackPanics.Load()
+	st.InvalidSamples = r.invalidSamples.Load()
 	st.Families = st.Families[:0]
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -38,15 +40,17 @@ func (r *Registry) readStats(st *link.Stats) {
 		if !f.vec() {
 			continue
 		}
-		fs := link.FamilyStats{
-			Name:    f.name,
-			Series:  f.live.Load(),
-			Capped:  f.maxSeries > 0,
-			Idle:    f.idle > 0,
-			Expired: f.expired.Load(),
-		}
+		var overflows uint64
 		if f.overflows != nil {
-			fs.Overflows = f.overflows.Load()
+			overflows = f.overflows.Load()
+		}
+		fs := link.FamilyStats{
+			Name:      f.name,
+			Series:    f.live.Load(),
+			Capped:    f.maxSeries > 0 || overflows > 0,
+			Overflows: overflows,
+			Idle:      f.idle > 0,
+			Expired:   f.expired.Load(),
 		}
 		st.Families = append(st.Families, fs)
 	}

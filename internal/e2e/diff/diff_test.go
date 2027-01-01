@@ -31,8 +31,8 @@ var exceptions = []exception{
 		"and client_golang sorts them all by name; neither format gives the order a meaning, so label pairs are compared as sets"},
 	{"seriesOrder", "notch sorts the series of a family by their label pairs as it writes them (constant labels first, values escaped), " +
 		"client_golang by the values of its sorted label pairs; neither format requires an order, so series are compared sorted"},
-	{"floatCounterNaN", "notch's FloatCounter.Add ignores NaN, as its doc says, where client_golang's Counter.Add makes the counter NaN for good; " +
-		"NaN increments go to notch only, which must not change"},
+	{"floatCounterNonFinite", "notch's FloatCounter.Add ignores NaN and +Inf, as its doc says, where client_golang's Counter.Add poisons the counter; " +
+		"NaN and +Inf increments go to notch only, which must not change"},
 	{"infBucket", "the protobuf format leaves the +Inf bucket implicit (the count) and the text format writes it; " +
 		"a last +Inf bucket is dropped when it equals the count, and kept, so it shows, when it doesn't"},
 	{"textNative", "the text format can't carry native buckets, so native histograms are compared through the protobuf format only, " +

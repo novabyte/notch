@@ -4,6 +4,7 @@
 package overload
 
 import (
+	"context"
 	"math"
 	"slices"
 	"strconv"
@@ -67,7 +68,7 @@ func (o *registryReader) read() {
 		o.family = link.Family{}
 		o.active = o.active[:0]
 	}()
-	link.CollectNamed(o.reg, o.want, o, &o.family, &o.series)
+	link.CollectNamed(context.Background(), o.reg, o.want, o, &o.family, &o.series)
 }
 
 // A selector collects the values its name selects from the series that

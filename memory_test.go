@@ -139,7 +139,7 @@ func BenchmarkSeriesMemory(b *testing.B) {
 			}
 		}},
 		{"HistogramVecUnstriped", n, func(r *Registry, n int) {
-			v := Must(r.Scope().HistogramVec("latency_seconds", "Latency.", []string{"procedure", "code"}, DefaultBuckets(), WithStripes(1)))
+			v := Must(r.Scope().HistogramVec("latency_seconds", "Latency.", []string{"procedure", "code"}, DefaultBuckets(), WithoutStripes()))
 			for i := range n {
 				v.With(procedures[i], codes[i]).Observe(0.1)
 			}
@@ -153,7 +153,7 @@ func BenchmarkSeriesMemory(b *testing.B) {
 			}
 		}},
 		{"HistogramVecUnstripedExemplars", n, func(r *Registry, n int) {
-			v := Must(r.Scope().HistogramVec("latency_seconds", "Latency.", []string{"procedure", "code"}, DefaultBuckets(), WithStripes(1), WithExemplars()))
+			v := Must(r.Scope().HistogramVec("latency_seconds", "Latency.", []string{"procedure", "code"}, DefaultBuckets(), WithoutStripes(), WithExemplars()))
 			tc := TraceContext{TraceID: [16]byte{1}}
 			for i := range n {
 				h := v.With(procedures[i], codes[i])
@@ -166,7 +166,7 @@ func BenchmarkSeriesMemory(b *testing.B) {
 		// Native buckets with 1,000 request latencies per series, from
 		// about 1ms to 9s: about 100 buckets in 3 chunks at schema 3.
 		{"HistogramVecNative", 1000, func(r *Registry, n int) {
-			v := Must(r.Scope().HistogramVec("latency_seconds", "Latency.", []string{"procedure", "code"}, nil, WithNativeBuckets(0, 0), WithStripes(1)))
+			v := Must(r.Scope().HistogramVec("latency_seconds", "Latency.", []string{"procedure", "code"}, nil, WithNativeBuckets(), WithoutStripes()))
 			for i := range n {
 				h := v.With(procedures[i], codes[i])
 				for _, l := range nativeLatencies {
@@ -175,7 +175,7 @@ func BenchmarkSeriesMemory(b *testing.B) {
 			}
 		}},
 		{"HistogramVecNativeStriped", 1000, func(r *Registry, n int) {
-			v := Must(r.Scope().HistogramVec("latency_seconds", "Latency.", []string{"procedure", "code"}, nil, WithNativeBuckets(0, 0), WithStripes(16)))
+			v := Must(r.Scope().HistogramVec("latency_seconds", "Latency.", []string{"procedure", "code"}, nil, WithNativeBuckets(), WithStripes(16)))
 			for i := range n {
 				h := v.With(procedures[i], codes[i])
 				for _, l := range nativeLatencies {
@@ -185,7 +185,7 @@ func BenchmarkSeriesMemory(b *testing.B) {
 		}},
 		// One observation each, so one chunk.
 		{"HistogramVecNativeOne", n, func(r *Registry, n int) {
-			v := Must(r.Scope().HistogramVec("latency_seconds", "Latency.", []string{"procedure", "code"}, nil, WithNativeBuckets(0, 0), WithStripes(1)))
+			v := Must(r.Scope().HistogramVec("latency_seconds", "Latency.", []string{"procedure", "code"}, nil, WithNativeBuckets(), WithoutStripes()))
 			for i := range n {
 				v.With(procedures[i], codes[i]).Observe(0.1)
 			}
@@ -226,8 +226,8 @@ func TestCellsAligned(t *testing.T) {
 		{"counter with exemplars", vecSeries(Must(s.CounterVec("b_total", "", k, WithStripes(4), WithExemplars())))},
 		{"float counter with exemplars", vecSeries(Must(s.FloatCounterVec("c_total", "", k, WithStripes(2), WithExemplars())))},
 		{"histogram", vecSeries(Must(s.HistogramVec("d", "", k, DefaultBuckets(), WithStripes(4))))},
-		{"native histogram with exemplars", vecSeries(Must(s.HistogramVec("e", "", k, []float64{1}, WithNativeBuckets(0, 0), WithExemplars(), WithStripes(2))))},
-		{"native histogram with more exemplars", vecSeries(Must(s.HistogramVec("f", "", k, []float64{1, 2, 3}, WithNativeBuckets(0, 0), WithExemplars(), WithStripes(8))))},
+		{"native histogram with exemplars", vecSeries(Must(s.HistogramVec("e", "", k, []float64{1}, WithNativeBuckets(), WithExemplars(), WithStripes(2))))},
+		{"native histogram with more exemplars", vecSeries(Must(s.HistogramVec("f", "", k, []float64{1, 2, 3}, WithNativeBuckets(), WithExemplars(), WithStripes(8))))},
 	} {
 		for i := range 64 {
 			ser := tc.with(strconv.Itoa(i))

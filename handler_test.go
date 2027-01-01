@@ -62,7 +62,7 @@ func TestMaxRequestsInFlight(t *testing.T) {
 	unblock := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(unblock)
 	block := true
-	r.OnCollect(func(context.Context) {
+	r.Scope().OnCollect(func(context.Context) {
 		if block {
 			block = false
 			entered <- struct{}{}
@@ -161,7 +161,7 @@ func TestHandlerMethods(t *testing.T) {
 	r := NewRegistry()
 	Must(r.Scope().Counter("c_total", "Count.")).Inc()
 	collects := 0
-	r.OnCollect(func(context.Context) { collects++ })
+	r.Scope().OnCollect(func(context.Context) { collects++ })
 	h := r.Handler()
 	for _, tc := range []struct {
 		accept, encoding, contentType, contentEncoding string
@@ -540,7 +540,7 @@ func TestHandlerContext(t *testing.T) {
 		entered, release := make(chan struct{}), make(chan struct{})
 		unblock := sync.OnceFunc(func() { close(release) })
 		t.Cleanup(unblock)
-		r.OnCollect(func(context.Context) {
+		r.Scope().OnCollect(func(context.Context) {
 			if scrapes.Add(1) == 1 {
 				entered <- struct{}{}
 				<-release
@@ -615,7 +615,7 @@ func TestHandlerContext(t *testing.T) {
 	rg := NewRegistry()
 	Must(rg.Scope().Counter("c_total", "")).Inc()
 	var cancelScrape context.CancelFunc
-	rg.OnCollect(func(context.Context) { cancelScrape() })
+	rg.Scope().OnCollect(func(context.Context) { cancelScrape() })
 	for _, encoding := range []string{"", "gzip"} {
 		t.Run("canceled_during_scrape_"+encoding, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())

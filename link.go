@@ -44,12 +44,13 @@ func init() {
 	link.CollectUntil = func(ctx context.Context, reg any, v link.Visitor, f *link.Family, s *link.Series, stop func() bool) {
 		reg.(*Registry).collect(ctx, stop, nil, v, f, s)
 	}
-	link.CollectNamed = func(reg any, want func(string) bool, v link.Visitor, lf *link.Family, ls *link.Series) {
-		reg.(*Registry).collect(context.Background(), nil, want, v, lf, ls)
+	link.CollectNamed = func(ctx context.Context, reg any, want func(string) bool, v link.Visitor, lf *link.Family, ls *link.Series) {
+		reg.(*Registry).collect(ctx, nil, want, v, lf, ls)
 	}
 	link.Clock = func(reg any) (time.Time, time.Duration) {
 		r := reg.(*Registry)
-		return time.Unix(0, r.startUnixNano), time.Duration(r.now())
+		r.resyncWall()
+		return time.Unix(0, r.wallBase()), time.Duration(r.now())
 	}
 	link.ReadStats = func(reg any, st *link.Stats) {
 		reg.(*Registry).readStats(st)

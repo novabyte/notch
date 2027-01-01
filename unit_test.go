@@ -15,7 +15,7 @@ import (
 )
 
 func TestUnitValidation(t *testing.T) {
-	fn := func() float64 { return 1 }
+	fn := func(context.Context) float64 { return 1 }
 	for _, tc := range []struct {
 		name string
 		reg  func(r *Registry, unit string) error
@@ -65,7 +65,7 @@ func TestUnitValidation(t *testing.T) {
 			return errOf(r.Scope().CounterFunc("uptime_total", "", fn, WithUnit(u)))
 		}, "seconds", false},
 		{"bytes_read_total vec func", func(r *Registry, u string) error {
-			return errOf(r.Scope().CounterVecFunc("bytes_read_total", "", []string{"disk"}, func(*Values) {}, WithUnit(u)))
+			return errOf(r.Scope().CounterVecFunc("bytes_read_total", "", []string{"disk"}, func(context.Context, *Values) {}, WithUnit(u)))
 		}, "bytes", false},
 		{"start_time_seconds", func(r *Registry, u string) error {
 			return errOf(r.Scope().GaugeFunc("start_time_seconds", "", fn, WithUnit(u)))

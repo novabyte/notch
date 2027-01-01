@@ -58,10 +58,10 @@ func TestEncodeExemplars(t *testing.T) {
 	h.ObserveWithExemplar(0.5, traceContext(0x44, false))
 	h.ObserveWithExemplar(3, traceContext(0x55, false))
 	h.Observe(1.5)
-	n := notch.Must(r.Scope().Histogram("n", "", nil, notch.WithNativeBuckets(0, 0), notch.WithExemplars()))
+	n := notch.Must(r.Scope().Histogram("n", "", nil, notch.WithNativeBuckets(), notch.WithExemplars()))
 	n.ObserveWithExemplar(0.001, traceContext(0x66, false))
 	n.ObserveWithExemplar(-2, traceContext(0x77, false))
-	nb := notch.Must(r.Scope().Histogram("nb", "", []float64{1}, notch.WithNativeBuckets(0, 0), notch.WithExemplars()))
+	nb := notch.Must(r.Scope().Histogram("nb", "", []float64{1}, notch.WithNativeBuckets(), notch.WithExemplars()))
 	nb.ObserveWithExemplar(5, traceContext(0x88, false))
 	// Without the option, or without a trace, there's no exemplar.
 	notch.Must(r.Scope().Counter("plain_total", "")).AddWithExemplar(1, traceContext(0x99, false))

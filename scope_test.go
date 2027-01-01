@@ -18,10 +18,10 @@ func TestScopeViews(t *testing.T) {
 	api.With("ok").Inc()
 	admin.With("ok").Add(2)
 	Must(r.Scope().Tagged(Labels{"service": "api"}).CounterVec("rpc_total", "", []string{"code"})).With("ok").Add(10)
-	if _, err := r.Scope().Tagged(Labels{"service": "api"}).GaugeFunc("up", "", func() float64 { return 1 }); err != nil {
+	if _, err := r.Scope().Tagged(Labels{"service": "api"}).GaugeFunc("up", "", func(context.Context) float64 { return 1 }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Scope().Tagged(Labels{"service": "admin"}).GaugeFunc("up", "", func() float64 { return 0 }); err != nil {
+	if _, err := r.Scope().Tagged(Labels{"service": "admin"}).GaugeFunc("up", "", func(context.Context) float64 { return 0 }); err != nil {
 		t.Fatal(err)
 	}
 	// A label of an inner Tagged overrides the outer one's.
@@ -77,24 +77,22 @@ func TestDefaultMaxSeriesOptions(t *testing.T) {
 			t.Errorf("changing the inherited limit: %v, want ErrConflict", err)
 		}
 	}
-	scope := NewRegistry(WithDefaultMaxSeries(-1)).Scope()
-	if _, err := scope.GaugeVec("depth", "", names); !errors.Is(err, ErrInvalid) {
-		t.Errorf("negative default: %v, want ErrInvalid", err)
-	}
+	mustPanic(t, "WithDefaultMaxSeries(-1)", func() { WithDefaultMaxSeries(-1) })
+	scope := NewRegistry(WithDefaultMaxSeries(0)).Scope()
 	Must(scope.GaugeVec("depth", "", names, WithMaxSeries(0)))
 	Must(scope.Gauge("active", ""))
-	Must(scope.GaugeVecFunc("sample", "", names, func(*Values) {}))
+	Must(scope.GaugeVecFunc("sample", "", names, func(context.Context, *Values) {}))
 }
 
 func TestOnCollect(t *testing.T) {
 	r := NewRegistry()
 	g := Must(r.Scope().Gauge("g", ""))
 	n := 0
-	r.OnCollect(func(context.Context) {
+	r.Scope().OnCollect(func(context.Context) {
 		n++
 		g.Set(float64(n))
 	})
-	r.OnCollect(nil)
+	r.Scope().OnCollect(nil)
 	scrape(r)
 	if got, want := scrape(r), "# TYPE g gauge\ng 2\n"; got != want {
 		t.Errorf("got %q, want %q", got, want)
@@ -110,12 +108,12 @@ func TestOnCollectRemove(t *testing.T) {
 	g := Must(r.Scope().Gauge("g", ""))
 	var calls []string
 	var removeB func()
-	removeA := r.OnCollect(func(context.Context) { calls = append(calls, "a") })
-	removeB = r.OnCollect(func(context.Context) {
+	removeA := r.Scope().OnCollect(func(context.Context) { calls = append(calls, "a") })
+	removeB = r.Scope().OnCollect(func(context.Context) {
 		calls = append(calls, "b")
 		removeB()
 	})
-	removeC := r.OnCollect(func(context.Context) { calls = append(calls, "c"); g.Inc() })
+	removeC := r.Scope().OnCollect(func(context.Context) { calls = append(calls, "c"); g.Inc() })
 	scrape(r)
 	if want := []string{"a", "b", "c"}; !slices.Equal(calls, want) {
 		t.Errorf("first scrape called %v, want %v", calls, want)
@@ -132,8 +130,8 @@ func TestOnCollectRemove(t *testing.T) {
 	if got, want := scrape(r), "# TYPE g gauge\ng 2\n"; got != want || len(calls) != 0 {
 		t.Errorf("after removing all, scrape %q called %v, want %q and none", got, calls, want)
 	}
-	r.OnCollect(nil)()
-	NewDiscard().reg.OnCollect(func(context.Context) {})()
+	r.Scope().OnCollect(nil)()
+	NewDiscard().OnCollect(func(context.Context) {})()
 }
 
 // TestVecTryWith checks, for each kind of Vec from a Tagged scope, that

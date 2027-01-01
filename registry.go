@@ -9,7 +9,6 @@ import (
 	"hash/maphash"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,7 +24,8 @@ import (
 // it to the code that records metrics. A Registry must come from
 // NewRegistry: the zero Registry panics when it's used.
 //
-// A Registry is safe for concurrent use.
+// A Registry is safe for concurrent use and must not be copied after
+// creation; retain and pass the returned pointer.
 type Registry struct {
 	root *Scope
 
@@ -37,10 +37,14 @@ type Registry struct {
 	// now returns monotonic nanoseconds, so a step of the wall clock
 	// doesn't expire series. Tests replace it.
 	now func() int64
+	// wallNow returns wall-clock Unix nanoseconds for detecting NTP steps
+	// and VM/container suspends. nil when a test replaces now with fakeClock.
+	wallNow func() int64
 	// startUnixNano is the wall clock time when now was 0, in nanoseconds
-	// since the epoch, so a series' created time plus it is a wall clock
-	// time (see appendCreated). Tests replace it.
+	// since the epoch. wallOffset adjusts it if wallNow drifts from
+	// startUnixNano+now.
 	startUnixNano int64
+	wallOffset    atomic.Int64
 	// sweepChunk and sweepFloor replace the constants of the same names
 	// for the registry's families unless they're 0. Tests lower them, so
 	// sweeps release a family's lock and creations sweep more often.
@@ -51,9 +55,9 @@ type Registry struct {
 	families map[string]*family
 	reserved map[string]string // names a family's samples may use, to the family's name
 	sorted   []*family         // by name
-	// hooks run at the start of scrapes: the functions of OnCollect, the
-	// collectors' updates and the vec funcs. Removing one makes a new
-	// slice, so a scrape keeps running the ones it read.
+	// hooks run at the start of scrapes: OnCollect functions (collect != nil),
+	// collectors' updates and vec funcs. Removing one makes a new slice, so
+	// a scrape keeps running the ones it read.
 	hooks []*hook
 	// vecSeries holds the one series of each family's Vecs, in a registry
 	// of NewDiscard (see discardSeries).
@@ -66,6 +70,10 @@ type Registry struct {
 	addMu      sync.Mutex
 	collectors map[string]*collector
 
+	// collectSlot serializes OnCollect hooks across full scrapes before
+	// scrapeSlot is acquired, so slow OnCollect hooks never block
+	// link.CollectNamed. Lock order is always collectSlot then scrapeSlot.
+	collectSlot chan struct{}
 	// scrapeSlot serializes scrapes, which reuse fams, shown, series,
 	// labelBuf and the families' sorted series lists: a scrape sends to it
 	// before it starts, and receives once it's done.
@@ -88,18 +96,24 @@ type Registry struct {
 	// themselves and the nanoseconds they take.
 	timeScrapes          atomic.Bool
 	scrapes, scrapeNanos atomic.Uint64
+	callbackPanics       atomic.Uint64
+	invalidSamples       atomic.Uint64
 }
 
 // A RegistryOption configures a Registry.
 type RegistryOption func(*registryOptions)
 
 type registryOptions struct {
-	utf8             bool
-	defaultMaxSeries int
+	utf8                bool
+	defaultMaxSeries    int
+	maxLabelValueLength int
+	onOverflow          func(family string)
+	onCallbackPanic     func(family string, recovered any)
 }
 
 func (opts *registryOptions) init(options []RegistryOption) {
 	opts.defaultMaxSeries = 2000
+	opts.maxLabelValueLength = 1024
 	for _, opt := range options {
 		if opt != nil {
 			opt(opts)
@@ -108,31 +122,87 @@ func (opts *registryOptions) init(options []RegistryOption) {
 }
 
 // WithDefaultMaxSeries sets the default limit per Vec with variable labels.
-// The default is 2,000. Zero disables the limit. A negative limit makes
-// registrations that inherit it return an error wrapping ErrInvalid.
+// The default is 2,000. Zero disables the limit. A negative limit panics.
 // WithMaxSeries overrides this option for one family. The limit does not
 // apply to scalar metrics, callback families or the collectors package.
 func WithDefaultMaxSeries(n int) RegistryOption {
+	if n < 0 {
+		panic(fmt.Sprintf("notch: WithDefaultMaxSeries needs a non-negative limit, got %d", n))
+	}
 	return func(opts *registryOptions) { opts.defaultMaxSeries = n }
 }
 
+// WithMaxLabelValueLength sets the maximum length in bytes of a variable
+// label value on a Vec lookup miss. Values longer than n bytes route to the
+// family's "__overflow__" series and count as overflow lookups. The default
+// is 1,024 bytes. Zero disables the limit. A negative limit panics.
+func WithMaxLabelValueLength(n int) RegistryOption {
+	if n < 0 {
+		panic(fmt.Sprintf("notch: WithMaxLabelValueLength needs a non-negative limit, got %d", n))
+	}
+	return func(opts *registryOptions) { opts.maxLabelValueLength = n }
+}
+
+// WithOnOverflow registers fn to be called once per metric family the first
+// time a lookup overflows its series cap or max label-value length. fn must
+// not scrape the registry and should return quickly.
+func WithOnOverflow(fn func(family string)) RegistryOption {
+	return func(opts *registryOptions) { opts.onOverflow = fn }
+}
+
+// WithOnCallbackPanic registers fn to be called when a panic is recovered
+// from an OnCollect, CounterFunc, GaugeFunc, CounterVecFunc or GaugeVecFunc
+// callback during a scrape. For OnCollect callbacks, family is empty.
+func WithOnCallbackPanic(fn func(family string, recovered any)) RegistryOption {
+	return func(opts *registryOptions) { opts.onCallbackPanic = fn }
+}
+
 // NewRegistry returns an empty Registry. By default, metric and label
-// names are classic Prometheus names and each Vec with variable labels
-// has a soft cap of 2,000 series (see WithUTF8Names and WithDefaultMaxSeries).
+// names are classic Prometheus names, each Vec with variable labels has a
+// soft cap of 2,000 series, and variable label values are capped at 1,024
+// bytes.
 func NewRegistry(opts ...RegistryOption) *Registry {
 	start := time.Now()
 	r := &Registry{
 		seed:          maphash.MakeSeed(),
 		now:           func() int64 { return int64(time.Since(start)) },
+		wallNow:       wallNowUnixNano,
 		startUnixNano: start.UnixNano(),
 		families:      make(map[string]*family),
 		reserved:      make(map[string]string),
 		collectors:    make(map[string]*collector),
+		collectSlot:   make(chan struct{}, 1),
 		scrapeSlot:    make(chan struct{}, 1),
 	}
 	r.init(opts)
 	r.root = &Scope{reg: r}
 	return r
+}
+
+func wallNowUnixNano() int64 { return time.Now().UnixNano() }
+
+const wallDriftThreshold = int64(time.Millisecond)
+
+func (r *Registry) wallBase() int64 {
+	return r.startUnixNano + r.wallOffset.Load()
+}
+
+func (r *Registry) resyncWall() {
+	if r.wallNow == nil {
+		return
+	}
+	want := r.wallNow() - r.now()
+	if drift := want - r.wallBase(); drift > wallDriftThreshold || drift < -wallDriftThreshold {
+		r.wallOffset.Store(want - r.startUnixNano)
+	}
+}
+
+func (r *Registry) reportCallbackPanic(family string, rec any) {
+	r.callbackPanics.Add(1)
+	if fn := r.onCallbackPanic; fn != nil {
+		defer func() { _ = recover() }()
+		fn(family, rec)
+	}
 }
 
 // Scope returns the root scope of r, which adds no name prefix and no
@@ -150,20 +220,9 @@ func (r *Registry) mustInit() {
 	}
 }
 
-// OnCollect registers fn to run at the start of every scrape, before any
-// metric is read, so it can update gauges or other metrics from a source
-// that is expensive to read more often. fn gets the context of the scrape:
-// an HTTP scrape's request context, the context of an otlp export, or
-// context.Background() for AppendText and WriteTo. Scrapes are
-// serialized, so fn never runs concurrently with itself or another
-// scrape's functions. fn must not scrape the registry. The registry of a
-// scope from NewDiscard drops fn, since nothing collects its metrics.
-//
-// OnCollect returns a function that removes fn, for a component that
-// stops or is rebuilt at runtime: scrapes that start after it returns
-// don't call fn, but one already running may still call it once. Calling
-// it again does nothing.
-func (r *Registry) OnCollect(fn func(context.Context)) (remove func()) {
+// onCollect registers fn to run at the start of every full scrape, before
+// any metric is read (see Scope.OnCollect).
+func (r *Registry) onCollect(fn func(context.Context)) (remove func()) {
 	r.mustInit()
 	if fn == nil || r.discard {
 		return noRemove
@@ -175,23 +234,16 @@ func (r *Registry) OnCollect(fn func(context.Context)) (remove func()) {
 	return func() { r.removeHook(h) }
 }
 
-// A hook runs at the start of scrapes: an OnCollect function, or the
-// update of a collector or a vec func, for the families it fills.
+// A hook runs at the start of scrapes: an OnCollect function, a collector
+// update, or a vec func update.
 type hook struct {
-	collect func(context.Context)
-	update  func()
+	collect   func(context.Context)
+	update    func()
+	updateCtx func(context.Context) bool // returns true if the callback panicked
+	fam       *family                    // set for vecFunc hooks
 	// families are the names of the families update fills, so that
 	// link.CollectNamed runs only the updates of the families it reads.
 	families []string
-}
-
-// run runs h in a scrape with the context ctx.
-func (h *hook) run(ctx context.Context) {
-	if h.collect != nil {
-		h.collect(ctx)
-	} else {
-		h.update()
-	}
 }
 
 // removeHook removes the hook h, if it's there, without changing the
@@ -222,11 +274,6 @@ func (r *Registry) register(ds []*desc) ([]*family, error) {
 		}
 		if prev != nil {
 			diff := prev.diff(d)
-			if diff == "" && d.collector && prev.stripes != 0 {
-				// Collectors replace the values of their series, which
-				// needs them unstriped.
-				diff = "stripes " + stripesString(prev.stripes) + ", which a collector can't use"
-			}
 			if diff != "" {
 				return nil, fmt.Errorf("%w: %q is already registered with %s", ErrConflict, d.name, diff)
 			}
@@ -296,6 +343,13 @@ func (d *desc) diff(o *desc) string {
 		return fmt.Sprintf("buckets %v, not %v", d.bounds, o.bounds)
 	case d.unit != o.unit:
 		return fmt.Sprintf("unit %q, not %q", d.unit, o.unit)
+	case d.collector != o.collector:
+		if d.collector {
+			return "a collector, which application metrics can't share"
+		}
+		return "an application metric, which a collector can't share"
+	case d.noStart != o.noStart:
+		return "no-start " + onOff(d.noStart) + ", not " + onOff(o.noStart)
 	}
 	// Stripes aren't part of a family's identity: the first registration
 	// sets them.
@@ -327,19 +381,8 @@ func (d *options) diff(o *options) string {
 		return fmt.Sprintf("native bucket schema %d, not %d", d.nativeSchema, o.nativeSchema)
 	case d.nativeMax != o.nativeMax:
 		return fmt.Sprintf("native max buckets %d, not %d", d.nativeMax, o.nativeMax)
-	case d.nativeReset != o.nativeReset:
-		return fmt.Sprintf("native reset after %v, not %v", d.nativeReset, o.nativeReset)
 	}
 	return "other options"
-}
-
-// stripesString describes the stripes option n of a striped family: the
-// count of stripes, or "auto" for a count picked from GOMAXPROCS.
-func stripesString(n int) string {
-	if n == autoStripes {
-		return "auto"
-	}
-	return strconv.Itoa(n)
 }
 
 func onOff(on bool) string {

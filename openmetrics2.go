@@ -22,9 +22,8 @@ func (f *family) appendStart(b []byte, created int64) []byte {
 
 // appendOpenMetrics2Histogram appends the composite value of s, a series
 // of the histogram family f, its start time, unless f has noStart, and its
-// exemplars. Its values and start time, which a reset changes (see
-// WithNativeReset), are read together into the registry's link.Series, so
-// native buckets are read once. With native buckets, its count is what
+// exemplars. Its values are read together into the registry's link.Series,
+// so native buckets are read once. With native buckets, its count is what
 // they counted, which is also its +Inf bucket, so the two agree, and its
 // native buckets add up to it but for NaN, which sets the sum to NaN
 // before it's counted. The classic buckets are read before the native

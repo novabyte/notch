@@ -303,23 +303,31 @@ func TestExportCutShort(t *testing.T) {
 // in Export, whose caller may recover, and that Run passes the panic to
 // onError instead, wrapping an error, and that neither keeps the exporter
 // from encoding and exporting.
+type panicTransport struct {
+	panics *atomic.Value
+	next   http.RoundTripper
+}
+
+func (pt panicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if p := pt.panics.Load().([]any); len(p) > 0 {
+		pt.panics.Store(p[1:])
+		panic(p[0])
+	}
+	return pt.next.RoundTrip(req)
+}
+
 func TestExportPanic(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := notch.NewRegistry()
 		errBang := errors.New("bang")
 		var panics atomic.Value
 		panics.Store([]any{"boom", "boom", errBang})
-		if _, err := r.Scope().GaugeFunc("g", "", func() float64 {
-			if p := panics.Load().([]any); len(p) > 0 {
-				panics.Store(p[1:])
-				panic(p[0])
-			}
-			return 1
-		}); err != nil {
+		if _, err := r.Scope().GaugeFunc("g", "", func(context.Context) float64 { return 1 }); err != nil {
 			t.Fatal(err)
 		}
 		rc := &receiver{ctype: protobufContentType}
-		e := mustExporter(t, r, Config{Client: &http.Client{Transport: memTransport{rc}}, Interval: time.Minute})
+		tr := panicTransport{panics: &panics, next: memTransport{rc}}
+		e := mustExporter(t, r, Config{Client: &http.Client{Transport: tr}, Interval: time.Minute})
 		func() {
 			defer func() {
 				if recover() == nil {
@@ -554,7 +562,7 @@ func TestNewExporterInvalid(t *testing.T) {
 func TestExportCanceledContext(t *testing.T) {
 	r := notch.NewRegistry()
 	scraped := 0
-	if _, err := r.Scope().GaugeFunc("g", "", func() float64 { scraped++; return 1 }); err != nil {
+	if _, err := r.Scope().GaugeFunc("g", "", func(context.Context) float64 { scraped++; return 1 }); err != nil {
 		t.Fatal(err)
 	}
 	rc := new(receiver)
@@ -619,12 +627,12 @@ func TestExportMaxRequestSize(t *testing.T) {
 
 // A failed export must stop before the later func.
 func TestExportAbortedCollection(t *testing.T) {
-	r := notch.NewRegistry()
+	r := notch.NewRegistry(notch.WithMaxLabelValueLength(0))
 	a := notch.Must(r.Scope().Counter("a_total", ""))
 	b := notch.Must(r.Scope().CounterVec("b_total", "", []string{"key"}))
 	z := notch.Must(r.Scope().Counter("z_total", ""))
 	calls := 0
-	if _, err := r.Scope().GaugeFunc("later", "", func() float64 { calls++; return 1 }); err != nil {
+	if _, err := r.Scope().GaugeFunc("later", "", func(context.Context) float64 { calls++; return 1 }); err != nil {
 		t.Fatal(err)
 	}
 	rc := new(receiver)
@@ -647,7 +655,7 @@ func TestExportAbortedCollection(t *testing.T) {
 	b.Reset()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	remove, err := r.Scope().GaugeFunc("cancel", "", func() float64 { cancel(); return 1 })
+	remove, err := r.Scope().GaugeFunc("cancel", "", func(context.Context) float64 { cancel(); return 1 })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -762,7 +770,7 @@ func TestConcurrent(t *testing.T) {
 
 func blockCollection(reg *notch.Registry, collect func([]byte) []byte) func() {
 	started, release := make(chan struct{}), make(chan struct{})
-	remove := reg.OnCollect(func(context.Context) {
+	remove := reg.Scope().OnCollect(func(context.Context) {
 		close(started)
 		<-release
 	})

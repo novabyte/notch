@@ -42,8 +42,7 @@ func TestOptionConflictMessages(t *testing.T) {
 	s := NewRegistry().Scope()
 	Must(s.CounterVec("c_total", "", []string{"a"}))
 	Must(s.Histogram("h", "", []float64{1}))
-	Must(s.Histogram("hn", "", nil, WithNativeBuckets(0, 0)))
-	Must(s.Histogram("hr", "", nil, WithNativeBuckets(0, 0), WithNativeReset(time.Hour)))
+	Must(s.Histogram("hn", "", nil, WithNativeBuckets()))
 	Must(s.Gauge("g_bytes", "", WithUnit("bytes")))
 	for _, tc := range []struct {
 		err  error
@@ -53,12 +52,10 @@ func TestOptionConflictMessages(t *testing.T) {
 		{errOf(s.CounterVec("c_total", "", []string{"a"}, WithMaxSeries(0))), "max series 2000, not 0"},
 		{errOf(s.CounterVec("c_total", "", []string{"a"}, WithIdleTimeout(time.Minute))), "idle timeout 0s, not 1m0s"},
 		{errOf(s.Histogram("h", "", []float64{1}, WithExemplars())), "exemplars off, not on"},
-		{errOf(s.Histogram("h", "", []float64{1}, WithNativeBuckets(0, 0))), "native buckets off, not on"},
+		{errOf(s.Histogram("h", "", []float64{1}, WithNativeBuckets())), "native buckets off, not on"},
 		{errOf(s.Histogram("hn", "", []float64{})), "native buckets on, not off"},
-		{errOf(s.Histogram("hn", "", nil, WithNativeBuckets(2, 0))), "native bucket schema 3, not 0"},
-		{errOf(s.Histogram("hn", "", nil, WithNativeBuckets(0, 100))), "native max buckets 160, not 100"},
-		{errOf(s.Histogram("hn", "", nil, WithNativeBuckets(0, 0), WithNativeReset(time.Hour))), "native reset after 0s, not 1h0m0s"},
-		{errOf(s.Histogram("hr", "", nil, WithNativeBuckets(0, 0), WithNativeReset(time.Minute))), "native reset after 1h0m0s, not 1m0s"},
+		{errOf(s.Histogram("hn", "", nil, WithNativeBucketFactor(2))), "native bucket schema 3, not 0"},
+		{errOf(s.Histogram("hn", "", nil, WithNativeMaxBuckets(100))), "native max buckets 160, not 100"},
 		{errOf(s.Gauge("g_bytes", "")), `unit "bytes", not ""`},
 	} {
 		if !errors.Is(tc.err, ErrConflict) || !strings.HasSuffix(tc.err.Error(), " registered with "+tc.want) {
@@ -118,8 +115,8 @@ func TestRegisterBatch(t *testing.T) {
 	if handles[3] != handles[2] {
 		t.Error("the same metric twice in a batch gave different series")
 	}
-	if Must(s.Counter("a_total", "A.")) != c {
-		t.Error("the batch's counter isn't the scope's")
+	if _, err := s.Counter("a_total", "A."); !errors.Is(err, ErrConflict) {
+		t.Errorf("application Counter sharing collector family: %v, want ErrConflict", err)
 	}
 	link.SetCounter(c, 7)
 	link.SetFloatCounter(fc, 0.5)
@@ -220,8 +217,8 @@ x_h_seconds_count{a="1"} 1
 	}
 	d[0].(*HistogramVec).With("1").Observe(1)
 	d[0].(*HistogramVec).With("2").Observe(1)
-	if n := d[0].(*HistogramVec).With("3").Count(); n != 2 {
-		t.Errorf("a discard scope's Vec counted %d, want its shared series, 2", n)
+	if n := d[0].(*HistogramVec).With("3").Count(); n != 0 {
+		t.Errorf("a discard scope's Vec counted %d, want 0", n)
 	}
 }
 
@@ -261,8 +258,8 @@ func TestNilScope(t *testing.T) {
 		t.Errorf("AddCollector on a nil scope: %v, want ErrInvalid", err)
 	}
 
-	one := func() float64 { return 1 }
-	set := func(*Values) {}
+	one := func(context.Context) float64 { return 1 }
+	set := func(context.Context, *Values) {}
 	for _, s := range []*Scope{nil, {}} {
 		for _, tc := range []struct {
 			name string
@@ -317,7 +314,6 @@ func TestZeroRegistry(t *testing.T) {
 		{"Scope", func() { r.Scope() }},
 		{"AppendText", func() { r.AppendText(nil) }},
 		{"WriteTo", func() { _, _ = r.WriteTo(io.Discard) }},
-		{"OnCollect", func() { r.OnCollect(func(context.Context) {}) }},
 		{"Handler", func() { r.Handler() }},
 	} {
 		if v := mustPanic(t, tc.name, tc.fn); v != "notch: a Registry must be created with NewRegistry" {
@@ -341,9 +337,9 @@ func TestEmptyBounds(t *testing.T) {
 	h.Observe(2)
 	v := Must(r.Scope().HistogramVec("hv", "", []string{"k"}, []float64{}))
 	v.With("a").Observe(3)
-	n := Must(r.Scope().Histogram("n", "", []float64{}, WithNativeBuckets(0, 0)))
+	n := Must(r.Scope().Histogram("n", "", []float64{}, WithNativeBuckets()))
 	n.Observe(1)
-	if got := Must(r.Scope().Histogram("n", "", nil, WithNativeBuckets(0, 0))); got != n {
+	if got := Must(r.Scope().Histogram("n", "", nil, WithNativeBuckets())); got != n {
 		t.Error("nil and empty bounds with native buckets registered different histograms")
 	}
 	want := `# TYPE h histogram
@@ -535,7 +531,7 @@ func TestNameCharacters(t *testing.T) {
 func TestRegistrationConflicts(t *testing.T) {
 	t.Parallel()
 	type step = func(s *Scope, last *func()) error
-	one := func() float64 { return 1 }
+	one := func(context.Context) float64 { return 1 }
 	counter := func(name, help string, opts ...Option) step {
 		return func(s *Scope, _ *func()) error { _, err := s.Counter(name, help, opts...); return err }
 	}
@@ -577,7 +573,7 @@ func TestRegistrationConflicts(t *testing.T) {
 	}
 	gaugeVecFunc := func(name string) step {
 		return func(s *Scope, last *func()) error {
-			u, err := s.GaugeVecFunc(name, "", []string{"k"}, func(*Values) {})
+			u, err := s.GaugeVecFunc(name, "", []string{"k"}, func(context.Context, *Values) {})
 			return registered(last, u, err)
 		}
 	}
@@ -673,7 +669,7 @@ func TestRegistrationConflicts(t *testing.T) {
 // accept UTF-8 names only with WithUTF8Names.
 func TestRegistrationValidation(t *testing.T) {
 	t.Parallel()
-	one := func() float64 { return 1 }
+	one := func(context.Context) float64 { return 1 }
 	for _, tc := range []struct {
 		name        string
 		classicOnly bool
@@ -720,9 +716,11 @@ func TestRegistrationValidation(t *testing.T) {
 		{"cap without labels", false, func(s *Scope) error { _, err := s.Counter("c_total", "", WithMaxSeries(1)); return err }},
 		{"idle timeout without labels", false, func(s *Scope) error { _, err := s.Gauge("g", "", WithIdleTimeout(1)); return err }},
 		{"unit", false, func(s *Scope) error { _, err := s.Gauge("g", "", WithUnit("bytes")); return err }},
-		{"native factor", false, func(s *Scope) error { _, err := s.Histogram("h", "", nil, WithNativeBuckets(0.5, 0)); return err }},
+		{"native factor", false, func(s *Scope) error { _, err := s.Histogram("h", "", nil, WithNativeBucketFactor(0.5)); return err }},
 		{"nil func", false, func(s *Scope) error { return errOf(s.GaugeFunc("g", "", nil)) }},
-		{"vec func name", false, func(s *Scope) error { return errOf(s.GaugeVecFunc("", "", []string{"k"}, func(*Values) {})) }},
+		{"vec func name", false, func(s *Scope) error {
+			return errOf(s.GaugeVecFunc("", "", []string{"k"}, func(context.Context, *Values) {}))
+		}},
 		{"func stripes", false, func(s *Scope) error { return errOf(s.GaugeFunc("g", "", one, WithStripes(2))) }},
 		{"negative cap", false, func(s *Scope) error {
 			_, err := s.GaugeVec("g", "", []string{"a"}, WithMaxSeries(-1))

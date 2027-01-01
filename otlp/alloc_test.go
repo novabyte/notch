@@ -44,19 +44,19 @@ func allocRegistry(t *testing.T) *notch.Registry {
 	notch.Must(s.Histogram("hs", "", notch.ExponentialBuckets(1e-6, 2, 30), notch.WithStripes(4))).Observe(1)
 	notch.Must(s.CounterVec("cv_total", "", []string{"method", "code"})).With("Get", "ok").Inc()
 	notch.Must(s.HistogramVec("hv", "", []string{"method"}, notch.DefaultBuckets(), notch.WithIdleTimeout(time.Hour))).With("Get").Observe(1)
-	nh := notch.Must(s.HistogramVec("nh", "", []string{"method"}, nil, notch.WithNativeBuckets(0, 0), notch.WithIdleTimeout(time.Hour))).With("Get")
+	nh := notch.Must(s.HistogramVec("nh", "", []string{"method"}, nil, notch.WithNativeBuckets(), notch.WithIdleTimeout(time.Hour))).With("Get")
 	for _, v := range []float64{0, 0.5, 1, 2, -3, 1e-9, 1e9} {
 		nh.Observe(v)
 	}
-	notch.Must(s.Histogram("nhb", "", notch.DefaultBuckets(), notch.WithNativeBuckets(1.2, 0), notch.WithStripes(1))).Observe(0.3)
+	notch.Must(s.Histogram("nhb", "", notch.DefaultBuckets(), notch.WithNativeBucketFactor(1.2), notch.WithoutStripes())).Observe(0.3)
 	// Exemplars, recorded again before every encoding, so delta encodings
 	// send them.
 	tc := notch.TraceContext{TraceID: [16]byte{1}, SpanID: [8]byte{2}}
 	exc := notch.Must(s.Counter("exc_total", "", notch.WithExemplars()))
 	exf := notch.Must(s.FloatCounter("exf_total", "", notch.WithExemplars()))
 	exh := notch.Must(s.Histogram("exh", "", notch.DefaultBuckets(), notch.WithExemplars()))
-	exn := notch.Must(s.Histogram("exn", "", nil, notch.WithNativeBuckets(0, 0), notch.WithExemplars()))
-	r.OnCollect(func(context.Context) {
+	exn := notch.Must(s.Histogram("exn", "", nil, notch.WithNativeBuckets(), notch.WithExemplars()))
+	r.Scope().OnCollect(func(context.Context) {
 		exc.AddWithExemplar(1, tc)
 		exf.AddWithExemplar(1, tc)
 		exh.ObserveWithExemplar(0.3, tc)
@@ -65,10 +65,10 @@ func allocRegistry(t *testing.T) *notch.Registry {
 	gv := notch.Must(s.GaugeVec("gv", "", []string{"k"}, notch.WithMaxSeries(1)))
 	gv.With("a").Set(1)
 	gv.With("b").Set(1)
-	if _, err := s.GaugeFunc("gf", "", func() float64 { return 1 }); err != nil {
+	if _, err := s.GaugeFunc("gf", "", func(context.Context) float64 { return 1 }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CounterFunc("cf_total", "", func() float64 { return 1 }); err != nil {
+	if _, err := s.CounterFunc("cf_total", "", func(context.Context) float64 { return 1 }); err != nil {
 		t.Fatal(err)
 	}
 	if err := collectors.RegisterGo(r.Scope()); err != nil {

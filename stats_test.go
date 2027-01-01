@@ -54,11 +54,11 @@ func TestReadStats(t *testing.T) {
 	capped := Must(r.Scope().CounterVec("capped_total", "", []string{"k"}, WithMaxSeries(2)))
 	idle := Must(r.Scope().Tagged(Labels{"t": "1"}).GaugeVec("idle", "", []string{"k"}, WithIdleTimeout(time.Minute)))
 	plain := Must(r.Scope().HistogramVec("plain", "", []string{"k"}, []float64{}, WithMaxSeries(0)))
-	Must(r.Scope().GaugeVecFunc("callback", "", []string{"k"}, func(*Values) {}))
+	Must(r.Scope().GaugeVecFunc("callback", "", []string{"k"}, func(context.Context, *Values) {}))
 	// Families without variable labels are left out, even with constant
 	// labels.
 	Must(r.Scope().Tagged(Labels{"t": "1"}).Counter("fixed_total", ""))
-	if _, err := r.Scope().GaugeFunc("func", "", func() float64 { return 1 }); err != nil {
+	if _, err := r.Scope().GaugeFunc("func", "", func(context.Context) float64 { return 1 }); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := link.AddCollector(r.Scope(), "k", nil, gaugeCollector("collected", func() float64 { return 1 })); err != nil {
@@ -101,8 +101,8 @@ func TestReadStats(t *testing.T) {
 	if _, err := capped.TryWith("d"); err != nil {
 		t.Fatal(err)
 	}
-	idle.With("a").Set(1)
-	idle.With("b").Set(1)
+	idle.With("a").Set(0)
+	idle.With("b").Set(0)
 	plain.With("a").Observe(1)
 	want["capped_total"] = link.FamilyStats{Name: "capped_total", Series: 2, Capped: true, Overflows: 2}
 	want["idle"] = link.FamilyStats{Name: "idle", Series: 2, Capped: true, Idle: true}
@@ -113,10 +113,10 @@ func TestReadStats(t *testing.T) {
 
 	// Scrapes are counted once ReadStats was called. A hook advances the
 	// clock, so each scrape takes 5ms.
-	r.OnCollect(func(context.Context) { now.Add(int64(5 * time.Millisecond)) })
+	r.Scope().OnCollect(func(context.Context) { now.Add(int64(5 * time.Millisecond)) })
 	scrape(r)
 	now.Add(int64(time.Minute))
-	idle.With("b").Set(2)
+	idle.With("b").Set(0)
 	scrape(r)
 	// a expired, then came back.
 	idle.With("a").Set(2)
@@ -152,7 +152,7 @@ func TestStatsCollector(t *testing.T) {
 	if _, err := link.AddCollector(r.Scope(), "self", nil, statsCollector(r)); err != nil {
 		t.Fatalf("second registration: %v", err)
 	}
-	r.OnCollect(func(context.Context) { now.Add(int64(250 * time.Millisecond)) })
+	r.Scope().OnCollect(func(context.Context) { now.Add(int64(250 * time.Millisecond)) })
 	// The registration's update created the self metrics' series, but read
 	// the counts before.
 	want := `c_total{k="__overflow__"} 1

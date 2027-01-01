@@ -4,6 +4,7 @@
 package notch
 
 import (
+	"context"
 	"encoding/hex"
 	"fmt"
 	"math"
@@ -37,18 +38,18 @@ func TestProto(t *testing.T) {
 	h.Observe(2)
 	Must(r.Scope().Histogram("only_inf", "", []float64{})).Observe(3)
 	Must(r.Scope().GaugeVec("escape", "", []string{"v"})).With("a\"b\nc\xff").Set(1)
-	if _, err := r.Scope().GaugeFunc("up", "", func() float64 { return 1 }); err != nil {
+	if _, err := r.Scope().GaugeFunc("up", "", func(context.Context) float64 { return 1 }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Scope().CounterFunc("ticks_total", "", func() float64 { return 2.5 }); err != nil {
+	if _, err := r.Scope().CounterFunc("ticks_total", "", func(context.Context) float64 { return 2.5 }); err != nil {
 		t.Fatal(err)
 	}
 	Must(r.Scope().CounterVec("unused_total", "No series yet.", []string{"a"}))
-	n := Must(r.Scope().Histogram("native_seconds", "", nil, WithNativeBuckets(0, 0), WithUnit("seconds")))
+	n := Must(r.Scope().Histogram("native_seconds", "", nil, WithNativeBuckets(), WithUnit("seconds")))
 	for _, v := range []float64{0, 1, 2, 3, -1, math.NaN()} {
 		n.Observe(v)
 	}
-	both := Must(r.Scope().HistogramVec("both", "", []string{"k"}, []float64{1, 2}, WithNativeBuckets(2, 0)))
+	both := Must(r.Scope().HistogramVec("both", "", []string{"k"}, []float64{1, 2}, WithNativeBucketFactor(2)))
 	for _, v := range []float64{0.5, 1.5, 3} {
 		both.With("a").Observe(v)
 	}
@@ -96,7 +97,7 @@ func TestProtoBytes(t *testing.T) {
 	fakeClock(r)
 	r.startUnixNano = 1_700_000_000_000_000_000
 	Must(r.Scope().Counter("c_total", "")).Inc()
-	h := Must(r.Scope().Histogram("h", "", nil, WithNativeBuckets(1.1, 0), WithStripes(1)))
+	h := Must(r.Scope().Histogram("h", "", nil, WithNativeBucketFactor(1.1), WithoutStripes()))
 	for _, v := range []float64{0, 1, 2, 3} {
 		h.Observe(v)
 	}
@@ -166,7 +167,7 @@ func TestProtoFieldNumbers(t *testing.T) {
 			"2a07" + hex.EncodeToString([]byte("seconds")), // unit (5)
 		},
 		{"histogram", func(r *Registry, _ *atomic.Int64) {
-			Must(r.Scope().Histogram("h", "", []float64{1}, WithExemplars(), WithStripes(1))).ObserveWithExemplar(0.5, tc)
+			Must(r.Scope().Histogram("h", "", []float64{1}, WithExemplars(), WithoutStripes())).ObserveWithExemplar(0.5, tc)
 		}, "6c" + // a MetricFamily of 108 bytes
 			"0a0168" + "1200" +
 			"1804" + // type (3): HISTOGRAM (4)
@@ -181,7 +182,7 @@ func TestProtoFieldNumbers(t *testing.T) {
 			"7a06" + seconds, // Histogram.created_timestamp (15)
 		},
 		{"native histogram", func(r *Registry, _ *atomic.Int64) {
-			Must(r.Scope().Histogram("n", "", nil, WithNativeBuckets(2, 0), WithExemplars(), WithStripes(1))).ObserveWithExemplar(-1, tc)
+			Must(r.Scope().Histogram("n", "", nil, WithNativeBucketFactor(2), WithExemplars(), WithoutStripes())).ObserveWithExemplar(-1, tc)
 		}, "c9818000" + // a MetricFamily of 201 bytes, its length padded to 4 bytes
 			"0a016e" + "1200" + "1804" +
 			"22bd818000" + // metric (4), 189 bytes
@@ -210,7 +211,7 @@ func TestProtoFieldNumbers(t *testing.T) {
 // TestProtoLarge covers lengths of three bytes, and the moves they take,
 // and the padded 4-byte lengths of large families.
 func TestProtoLarge(t *testing.T) {
-	r := NewRegistry()
+	r := NewRegistry(WithMaxLabelValueLength(0))
 	g := Must(r.Scope().GaugeVec("g", "", []string{"v"}))
 	long := strings.Repeat("x", 20000)
 	g.With(long).Set(1)
@@ -267,7 +268,7 @@ func benchNativeRegistry() *Registry {
 	for i := range 200 {
 		cv.With(fmt.Sprintf("/svc/Method%d", i/4), fmt.Sprint(i%4)).Add(uint64(i))
 	}
-	hv := Must(r.Scope().HistogramVec("latency_seconds", "Latency.", []string{"procedure"}, nil, WithNativeBuckets(0, 0)))
+	hv := Must(r.Scope().HistogramVec("latency_seconds", "Latency.", []string{"procedure"}, nil, WithNativeBuckets()))
 	values := latencies(1000)
 	for i := range 20 {
 		h := hv.With(fmt.Sprintf("/svc/Method%d", i))

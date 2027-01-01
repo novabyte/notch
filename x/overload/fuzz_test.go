@@ -4,6 +4,7 @@
 package overload
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -281,10 +282,12 @@ func (w *world) family(t testing.TB, in *fuzzInput, i int, utf8 bool) *testFamil
 		}
 	}
 	if f.native() {
-		factor := []float64{0, 2, 1.5, 65536}[in.intn(4)]
-		hopts = append(hopts, notch.WithNativeBuckets(factor, []int{0, 2, 3, 8}[in.intn(4)]))
-		if in.intn(4) == 0 {
-			hopts = append(hopts, notch.WithNativeReset(time.Nanosecond))
+		hopts = append(hopts, notch.WithNativeBuckets())
+		if factor := []float64{0, 2, 1.5, 65536}[in.intn(4)]; factor > 0 {
+			hopts = append(hopts, notch.WithNativeBucketFactor(factor))
+		}
+		if maxB := []int{0, 2, 3, 8}[in.intn(4)]; maxB > 0 {
+			hopts = append(hopts, notch.WithNativeMaxBuckets(maxB))
 		}
 	}
 	vecs := make([]any, len(scopes))
@@ -293,7 +296,7 @@ func (w *world) family(t testing.TB, in *fuzzInput, i int, utf8 bool) *testFamil
 		switch {
 		case f.kind == kindCounterFunc || f.kind == kindGaugeFunc:
 			f.funcs = append(f.funcs, 0)
-			fn := func() float64 { return f.funcs[j] }
+			fn := func(context.Context) float64 { return f.funcs[j] }
 			if f.kind == kindCounterFunc {
 				_, err = s.CounterFunc(name, "", fn)
 			} else {

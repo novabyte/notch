@@ -90,7 +90,7 @@ func ExampleWithRoute() {
 // classic buckets that the text format and OpenMetrics write.
 func ExampleWithHistogramOptions() {
 	reg := notch.NewRegistry()
-	native := httpmetrics.WithHistogramOptions(notch.WithNativeBuckets(1.1, 160))
+	native := httpmetrics.WithHistogramOptions(notch.WithNativeBuckets())
 	server := notch.Must(httpmetrics.NewServer(reg.Scope(), native))
 	h := server.Wrap(http.NotFoundHandler())
 	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))

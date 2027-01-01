@@ -104,11 +104,11 @@ func TestSoak(t *testing.T) {
 	})
 	t.Run("UTF8", func(t *testing.T) {
 		t.Parallel()
-		testSoakUTF8(t, d, seed^0x9e3779b97f4a7c15)
+		testSoakUTF8(t, d, seed, seed^0x9e3779b97f4a7c15)
 	})
 	t.Run("Unscraped", func(t *testing.T) {
 		t.Parallel()
-		testSoakUnscraped(t, d, seed^0xbf58476d1ce4e5b9)
+		testSoakUnscraped(t, d, seed, seed^0xbf58476d1ce4e5b9)
 	})
 }
 
@@ -135,8 +135,8 @@ func testSoakCore(t *testing.T, d time.Duration, seed uint64) {
 	held := Must(r.Scope().CounterVec("held_total", "", []string{"k"}, WithMaxSeries(heldCap), WithIdleTimeout(time.Second), WithStripes(4)))
 	idleHist := Must(r.Scope().HistogramVec("idle_seconds", "", []string{"k"}, DefaultBuckets(), WithIdleTimeout(time.Second), WithStripes(4)))
 	hist := Must(r.Scope().HistogramVec("lat_seconds", "", []string{"k"}, DefaultBuckets()))
-	work := Must(r.Scope().FloatCounter("work_seconds_total", "", WithStripes(0)))
-	steps := Must(r.Scope().Counter("steps_total", "", WithStripes(0)))
+	work := Must(r.Scope().FloatCounter("work_seconds_total", "", WithAutoStripes()))
+	steps := Must(r.Scope().Counter("steps_total", "", WithAutoStripes()))
 	inflight := Must(r.Scope().Gauge("inflight", ""))
 	inflightInt := Must(r.Scope().IntGauge("inflight_int", ""))
 	depth := Must(r.Scope().IntGaugeVec("depth", "", []string{"k"}, WithMaxSeries(depthCap), WithIdleTimeout(time.Second)))
@@ -147,7 +147,7 @@ func testSoakCore(t *testing.T, d time.Duration, seed uint64) {
 	}
 	grown := Must(r.Scope().CounterVec("grown_total", "", []string{"k"}))
 	var funcCalls atomic.Int64
-	if _, err := r.Scope().GaugeFunc("func", "", func() float64 { return float64(funcCalls.Add(1)) }); err != nil {
+	if _, err := r.Scope().GaugeFunc("func", "", func(context.Context) float64 { return float64(funcCalls.Add(1)) }); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := link.AddCollector(r.Scope(), "self", nil, statsCollector(r)); err != nil {
@@ -316,7 +316,7 @@ func testSoakCore(t *testing.T, d time.Duration, seed uint64) {
 			if u := unregisters[i%3]; u != nil {
 				u()
 			}
-			u, err := fs.GaugeFunc("replaced", "", func() float64 { return 1 })
+			u, err := fs.GaugeFunc("replaced", "", func(context.Context) float64 { return 1 })
 			if err != nil {
 				t.Error(err)
 			}
@@ -386,7 +386,7 @@ func testSoakCore(t *testing.T, d time.Duration, seed uint64) {
 	// grown_total, and of the lists scrapes read.
 	wg.Go(func() {
 		for !failed() {
-			for _, f := range []*family{idle.v.fam, held.v.fam, idleHist.v.fam, churns[0].v.fam, depth.v.fam, native.reset.v.fam, grown.v.fam} {
+			for _, f := range []*family{idle.v.fam, held.v.fam, idleHist.v.fam, churns[0].v.fam, depth.v.fam, native.churn.v.fam, grown.v.fam} {
 				soakCheckFamily(t, f)
 				checkList(t, f)
 			}
@@ -399,7 +399,6 @@ func testSoakCore(t *testing.T, d time.Duration, seed uint64) {
 	wg.Go(func() {
 		var (
 			prevText, prevCollect, prevOM map[string]float64
-			prevStarts                    = make(map[string]int64)
 			buf                           []byte
 		)
 		for i := 0; !failed(); i++ {
@@ -433,22 +432,17 @@ func testSoakCore(t *testing.T, d time.Duration, seed uint64) {
 					t.Errorf("OpenMetrics scrape: %v", err)
 					continue
 				}
-				starts := make(map[string]int64)
 				for line := range strings.Lines(out) {
 					if name, value, _ := strings.Cut(strings.TrimSuffix(line, "\n"), " "); strings.Contains(name, "_created") {
 						c, err := parseCreated(value)
 						if err != nil || c > now {
 							t.Errorf("%s created at %s (%v), after the clock's %d", name, value, err, now)
 						}
-						if labels, ok := strings.CutPrefix(name, "native_reset_seconds_created"); ok {
-							starts[labels] = c
-						}
 					}
 				}
 				samples := soakSamples(t, normalizeOpenMetrics(out))
 				soakCheckScrape(t, samples, prevOM, exactCap, churnCap)
-				native.checkStarts(t, samples, prevOM, starts, prevStarts)
-				prevOM, prevStarts = samples, starts
+				prevOM = samples
 			}
 		}
 	})
@@ -459,10 +453,7 @@ func testSoakCore(t *testing.T, d time.Duration, seed uint64) {
 		{"exact_total overflow lookups", func() bool { return exact.v.fam.overflows.Load() > 0 }},
 		{"idle_total series expired", func() bool { return idle.v.fam.expired.Load() > 0 }},
 		{"collectors built after the first", func() bool { return collectors.Load() > 1 }},
-		{"native_churn_seconds and native_reset_seconds series checked", func() bool { return native.checked.Load() > 0 }},
-		{"native_reset_seconds resets seen", func() bool { return native.resets.Load() > 0 }},
-		{"native_reset_seconds resets by reads, after they read the series", func() bool { return native.scrapeResets.Load() > 0 }},
-		{"native_direct_seconds resets", func() bool { return native.directResets.Load() > 0 }},
+		{"native_churn_seconds series checked", func() bool { return native.checked.Load() > 0 }},
 		{"exemplars checked", func() bool { return exemplars.checked.Load() > 0 }},
 		{"exemplars checked in OpenMetrics 2.0", func() bool { return om2.checked.Load() > 0 }},
 		{"soak_vecfunc scrapes checked", func() bool { return vecFuncs.checked.Load() > 0 }},
@@ -527,7 +518,7 @@ func testSoakCore(t *testing.T, d time.Duration, seed uint64) {
 	soakCheckFamily(t, exact.v.fam)
 	soakCheckFamily(t, churns[0].v.fam)
 	soakCheckFamily(t, depth.v.fam)
-	soakCheckFamily(t, native.reset.v.fam)
+	soakCheckFamily(t, native.churn.v.fam)
 	soakCheckFamily(t, grown.v.fam)
 	t.Logf("%v: %d writes, %d observations, %d scrapes, %d held series brought back, %d series deleted, %d overflow lookups, %d idle_total series expired, %d collectors built, %d grown_total listings merging 64 or more series", d, writes.Load(), observations.Load(), funcCalls.Load(), comebacks.Load(), deletions.Load(), exact.v.fam.overflows.Load(), idle.v.fam.expired.Load(), collectors.Load(), bigMerges.Load())
 }
@@ -645,28 +636,11 @@ type nativeSoak struct {
 	// all is never deleted, so its counts must add up to observations,
 	// and each of its buckets must count the values it tallied. churn has
 	// few buckets, and its series are deleted and created again, so new
-	// ones halve their resolution again. reset's series start again from
-	// zero (see WithNativeReset) at least a second apart on the clock,
-	// which the scrapers advance, and expire when idle.
-	all, churn, reset *HistogramVec
-	observations      atomic.Int64
+	// ones halve their resolution again.
+	all, churn   *HistogramVec
+	observations atomic.Int64
 	// tally counts the values observed in each series of all, by k.
 	tally [nativeSoakKeys]nativeTally
-	// direct is reset by a goroutine of its own, while observations go on.
-	// Its family resets only then. directBefore and directAfter are the
-	// observations that had started before the last reset began and once
-	// it returned (see startedCount), under the native mutex of direct: its
-	// final count is the observations that started after the reset, so it
-	// counts all of those after directAfter and none of those before
-	// directBefore.
-	direct                    *Histogram
-	directObservations        atomic.Int64
-	directResets              atomic.Int64
-	directBefore, directAfter uint64
-	// resets counts the resets the protobuf scraper saw, and scrapeResets
-	// those that its scrapes and the checker's reads did after they read a
-	// series.
-	resets, scrapeResets atomic.Int64
 	// The writers of churn hold pause for reading while they observe, and
 	// record the series they wrote in held, which a checker reads while it
 	// holds pause.
@@ -713,16 +687,11 @@ func at(m map[int32]uint64, s int32) map[int32]uint64 {
 }
 
 func startNativeSoak(t *testing.T, r *Registry, clock *atomic.Int64, wg *sync.WaitGroup, newRand func() *rand.Rand, failed func() bool) *nativeSoak {
-	// reset's series have fewer buckets than the values take at schema -4,
-	// so they reset often.
-	const churnMax, churnKeys, resetMax = 8, 8, 4
+	const churnMax, churnKeys = 8, 8
 	ns := &nativeSoak{
-		all:   Must(r.Scope().HistogramVec("native_seconds", "", []string{"k"}, nil, WithNativeBuckets(schemaFactor(8), 20))),
-		churn: Must(r.Scope().HistogramVec("native_churn_seconds", "", []string{"k"}, DefaultBuckets(), WithNativeBuckets(schemaFactor(8), churnMax), WithIdleTimeout(time.Second), WithStripes(4))),
-		reset: Must(r.Scope().HistogramVec("native_reset_seconds", "", []string{"k"}, DefaultBuckets(), WithNativeBuckets(schemaFactor(8), resetMax), WithNativeReset(time.Second), WithIdleTimeout(time.Second), WithStripes(4))),
-		// The clock never gets that far, so only the resetter below resets.
-		direct: Must(r.Scope().Histogram("native_direct_seconds", "", DefaultBuckets(), WithNativeBuckets(schemaFactor(8), resetMax), WithNativeReset(1<<62), WithStripes(4))),
-		held:   make(map[*Histogram]bool),
+		all:   Must(r.Scope().HistogramVec("native_seconds", "", []string{"k"}, nil, WithNativeBucketFactor(schemaFactor(8)), WithNativeMaxBuckets(20))),
+		churn: Must(r.Scope().HistogramVec("native_churn_seconds", "", []string{"k"}, DefaultBuckets(), WithNativeBucketFactor(schemaFactor(8)), WithNativeMaxBuckets(churnMax), WithIdleTimeout(time.Second), WithStripes(4))),
+		held:  make(map[*Histogram]bool),
 	}
 	for i := range ns.tally {
 		ns.tally[i] = nativeTally{pos: make(map[int32]uint64), neg: make(map[int32]uint64)}
@@ -770,18 +739,13 @@ func startNativeSoak(t *testing.T, r *Registry, clock *atomic.Int64, wg *sync.Wa
 					tally[k].add(v)
 					ns.observations.Add(1)
 				}
-				ns.direct.Observe(value(rng))
-				ns.directObservations.Add(1)
 				ns.pause.RLock()
 				h := ns.churn.With(strconv.Itoa(rng.IntN(churnKeys)))
-				hr := ns.reset.With(strconv.Itoa(rng.IntN(4)))
 				for range 1 + rng.IntN(50) {
 					h.Observe(value(rng))
-					hr.Observe(value(rng))
 				}
 				ns.mu.Lock()
 				ns.held[h] = true
-				ns.held[hr] = true
 				ns.mu.Unlock()
 				ns.pause.RUnlock()
 			}
@@ -794,32 +758,10 @@ func startNativeSoak(t *testing.T, r *Registry, clock *atomic.Int64, wg *sync.Wa
 			time.Sleep(time.Duration(deleteRng.IntN(2000)) * time.Microsecond)
 		}
 	})
-	// The resetter of direct. Each reset is a nanosecond later on the
-	// clock, so its start always moves. Right after a reset, direct counts
-	// only observations that started after it began.
-	resetRng := newRand()
-	wg.Go(func() {
-		s := seriesOf(ns.direct)
-		n := s.nat()
-		for !failed() {
-			n.mu.Lock()
-			before := startedCount(s)
-			s.reset(clock.Add(1))
-			count := classicCount(s)
-			after := startedCount(s)
-			ns.directBefore, ns.directAfter = before, after
-			n.mu.Unlock()
-			if count > after-before {
-				t.Errorf("native_direct_seconds counts %d right after a reset, which only %d observations started during or after", count, after-before)
-			}
-			ns.directResets.Add(1)
-			time.Sleep(time.Duration(resetRng.IntN(2000)) * time.Microsecond)
-		}
-	})
-	// Now and then, with the writers of churn and reset stopped, the native
-	// buckets of each series they wrote must count as many observations as
-	// its classic ones: none was lost or counted twice while observations,
-	// scrapes, halvings of the resolution and resets raced.
+	// Now and then, with the writers of churn stopped, the native buckets
+	// of each series they wrote must count as many observations as its
+	// classic ones: none was lost or counted twice while observations,
+	// scrapes and halvings of the resolution raced.
 	wg.Go(func() {
 		for !failed() {
 			time.Sleep(20 * time.Millisecond)
@@ -828,21 +770,6 @@ func startNativeSoak(t *testing.T, r *Registry, clock *atomic.Int64, wg *sync.Wa
 			for h := range ns.held {
 				f := seriesOf(h).fam
 				name := f.name
-				// Observations that take a series of reset past its cap
-				// while its native mutex is held, as a scrape holds it,
-				// leave it due a reset, which the next read does after it
-				// reads them, unless it's within a second of its start.
-				if f.nativeReset > 0 {
-					n := seriesOf(h).nat()
-					n.mu.Lock()
-					for i := range f.nativeMax + 1 {
-						h.Observe(math.Pow(1e10, float64(10+i)))
-					}
-					n.mu.Unlock()
-				}
-				// The scrapers still read the series, and a read that finds
-				// one due a reset resets it after, so the classic count is
-				// the one read with the native buckets.
 				ls := nativeOf(h)
 				var count uint64
 				for _, n := range ls.Counts {
@@ -851,15 +778,7 @@ func startNativeSoak(t *testing.T, r *Registry, clock *atomic.Int64, wg *sync.Wa
 				if ls.Count != count {
 					t.Errorf("%s{%s}: native buckets count %d, classic ones %d", name, seriesOf(h).labels, ls.Count, count)
 				}
-				next := nativeOf(h)
-				reset := next.Created != ls.Created
-				if reset {
-					ns.scrapeResets.Add(1)
-					if next.Count != 0 || h.Count() != 0 {
-						t.Errorf("%s{%s}: counts %d and %d after the read that reset it", name, seriesOf(h).labels, next.Count, h.Count())
-					}
-				}
-				if n := len(ls.Positive) + len(ls.Negative); n > f.nativeMax && ls.Schema > minSchema && !reset {
+				if n := len(ls.Positive) + len(ls.Negative); n > f.nativeMax && ls.Schema > minSchema {
 					t.Errorf("%s{%s}: %d buckets at schema %d", name, seriesOf(h).labels, n, ls.Schema)
 				}
 				ns.checked.Add(1)
@@ -871,35 +790,19 @@ func startNativeSoak(t *testing.T, r *Registry, clock *atomic.Int64, wg *sync.Wa
 	})
 	// A scraper in the protobuf format: decodeProto checks that every
 	// histogram's buckets add up to its count, and native_seconds' counts
-	// never go down, nor native_reset_seconds' but with a later start,
-	// which is never after the clock's time. A read finds a series of
-	// native_reset_seconds over its cap, at a schema above the lowest, when
-	// it was due a reset, which the read does after it reads the series, or
-	// when observations took it past its cap while the read held it, which
-	// the next read resets (see WithNativeReset). Either way, two reads in a
-	// row over the cap at the same schema and start mean the second was due
-	// and reset it, so the read after them has a later start.
+	// never go down.
 	wg.Go(func() {
 		prev := make(map[string]uint64)
-		type period struct {
-			count          uint64
-			start          int64
-			schema         int32
-			due, confirmed bool
-		}
-		prevReset := make(map[string]period)
 		var buf []byte
 		for !failed() {
 			buf = r.appendProto(buf[:0])
-			now := r.startUnixNano + clock.Load()
 			fams, err := decodeProtoErr(buf)
 			if err != nil {
 				t.Error(err)
 				return
 			}
 			for _, f := range fams {
-				switch f.name {
-				case "native_seconds":
+				if f.name == "native_seconds" {
 					for _, m := range f.metrics {
 						k := m.labels[0]
 						if m.hist.count < prev[k] {
@@ -907,74 +810,10 @@ func startNativeSoak(t *testing.T, r *Registry, clock *atomic.Int64, wg *sync.Wa
 						}
 						prev[k] = m.hist.count
 					}
-				case "native_reset_seconds", "native_direct_seconds":
-					for _, m := range f.metrics {
-						k := f.name + "{" + strings.Join(m.labels, ",") + "}"
-						p := prevReset[k]
-						cur := period{count: m.hist.count, start: protoTime(t, m.created), schema: m.hist.schema}
-						cur.due = f.name == "native_reset_seconds" && pbBuckets(m.hist) > resetMax && m.hist.schema > minSchema
-						switch {
-						case cur.start > now:
-							t.Errorf("%s started at %d, after the clock's %d", k, cur.start, now)
-						case cur.start < p.start || cur.start == p.start && cur.count < p.count:
-							t.Errorf("%s counted %d since %d, then %d since %d", k, p.count, p.start, cur.count, cur.start)
-						case cur.start == p.start && p.confirmed:
-							t.Errorf("%s was read over its cap of %d buckets at schema %d twice since %d, but the second read didn't reset it", k, resetMax, p.schema, p.start)
-						case cur.start > p.start && p.start != 0:
-							ns.resets.Add(1)
-						}
-						if cur.due {
-							ns.scrapeResets.Add(1)
-						}
-						cur.confirmed = cur.due && p.due && cur.start == p.start && cur.schema == p.schema
-						prevReset[k] = cur
-					}
 				}
 			}
 		}
 	})
-	return ns
-}
-
-// pbBuckets returns the native buckets of h that counted something.
-func pbBuckets(h pbHist) int {
-	n := 0
-	for _, c := range slices.Concat(h.posCounts, h.negCounts) {
-		if c != 0 {
-			n++
-		}
-	}
-	return n
-}
-
-// checkStarts checks the series of reset in a scrape in OpenMetrics with
-// created samples, samples, whose starts are by labels, against those of
-// the previous scrape, prev and prevStarts: a series' count goes down only
-// with a later start, and its start never goes back. It counts the resets
-// it sees.
-func (ns *nativeSoak) checkStarts(t *testing.T, samples, prev map[string]float64, starts, prevStarts map[string]int64) {
-	t.Helper()
-	for labels, start := range starts {
-		key := "native_reset_seconds_count" + labels
-		p, ok := prevStarts[labels]
-		switch {
-		case !ok:
-		case start < p || start == p && samples[key] < prev[key]:
-			t.Errorf("native_reset_seconds%s counted %v since %d, then %v since %d", labels, prev[key], p, samples[key], start)
-		case start > p:
-			ns.resets.Add(1)
-		}
-	}
-}
-
-// protoTime returns the nanoseconds since the epoch of a created time
-// decodeTimestamp rendered.
-func protoTime(t *testing.T, s string) int64 {
-	t.Helper()
-	ns, err := parseProtoTime(s)
-	if err != nil {
-		t.Errorf("created time %q: %v", s, err)
-	}
 	return ns
 }
 
@@ -1020,35 +859,7 @@ func (ns *nativeSoak) check(t *testing.T, samples map[string]float64) {
 			t.Errorf("native_seconds{k=%q}: zero bucket %d, count %d, want %d and %d (%d NaN)", strconv.Itoa(k), ls.ZeroCount, ls.Count, nt.zero, n+nt.zero+nt.nan, nt.nan)
 		}
 	}
-	// Every observation of direct counted itself started and done, and
-	// what direct counts since its last reset are the observations that
-	// started after it: none was lost or counted twice while resets raced
-	// with them.
-	s := seriesOf(ns.direct)
-	started, observations := startedCount(s), uint64(ns.directObservations.Load())
-	count := ns.direct.Count()
-	if ls := nativeOf(ns.direct); ls.Count != count || started != observations || count > started-ns.directBefore || count < started-ns.directAfter {
-		t.Errorf("native_direct_seconds: native count %d, classic %d, %d observations started, want %d, %d to %d of them since the last of %d resets",
-			ls.Count, count, started, observations, started-ns.directAfter, started-ns.directBefore, ns.directResets.Load())
-	}
-	checkNativeDone(t, s)
-	// With the writers stopped, each series of reset counts as many
-	// observations in its native buckets as in its classic ones.
-	f := ns.reset.v.fam
-	var list []*series
-	f.mu.Lock()
-	f.index.each(func(s *series) { list = append(list, s) })
-	f.mu.Unlock()
-	for _, s := range list {
-		// The read may reset the series after it, so the classic count is
-		// read before.
-		count := s.histogram().Count()
-		if ls := nativeOf(s.histogram()); ls.Count != count {
-			t.Errorf("native_reset_seconds{%s}: native buckets count %d, classic ones %d", s.labels, ls.Count, count)
-		}
-		checkNativeDone(t, s)
-	}
-	t.Logf("native: %d observations, schemas %v, %d native_churn_seconds and native_reset_seconds series checked, %d resets seen (%d by scrapes), %d direct resets", ns.observations.Load(), schemas, ns.checked.Load(), ns.resets.Load(), ns.scrapeResets.Load(), ns.directResets.Load())
+	t.Logf("native: %d observations, schemas %v, %d native_churn_seconds series checked", ns.observations.Load(), schemas, ns.checked.Load())
 }
 
 // sweepOften makes the sweeps of the families of r, which has none yet,
@@ -1182,7 +993,7 @@ func startExemplarSoak(t *testing.T, r *Registry, clock *atomic.Int64, wg *sync.
 	counters := Must(r.Scope().CounterVec("ex_total", "", []string{"k"}, WithExemplars(), WithMaxSeries(8), WithIdleTimeout(time.Second)))
 	floats := Must(r.Scope().FloatCounter("ex_float_total", "", WithExemplars(), WithStripes(4)))
 	hist := Must(r.Scope().HistogramVec("ex_seconds", "", []string{"k"}, DefaultBuckets(), WithExemplars(), WithStripes(4)))
-	native := Must(r.Scope().Histogram("ex_native_seconds", "", nil, WithNativeBuckets(0, 0), WithExemplars()))
+	native := Must(r.Scope().Histogram("ex_native_seconds", "", nil, WithNativeBuckets(), WithExemplars()))
 	for range 4 {
 		rng := newRand()
 		wg.Go(func() {
@@ -1295,46 +1106,15 @@ type openMetrics2Soak struct {
 
 func startOpenMetrics2Soak(t *testing.T, r *Registry, clock *atomic.Int64, wg *sync.WaitGroup, newRand func() *rand.Rand, failed func() bool) *openMetrics2Soak {
 	ms := &openMetrics2Soak{}
-	hist := Must(r.Scope().HistogramVec("ex_om2_seconds", "", []string{"k"}, DefaultBuckets(), WithNativeBuckets(schemaFactor(8), 16), WithExemplars()))
+	hist := Must(r.Scope().HistogramVec("ex_om2_seconds", "", []string{"k"}, DefaultBuckets(), WithNativeBucketFactor(schemaFactor(8)), WithNativeMaxBuckets(16), WithExemplars()))
 	// A registry of its own holds few histograms, which a scraper reads
 	// many times more often than the registry's, and some of whose
-	// observations are NaN, which their native buckets don't count: an
-	// unstriped one with bounds around zero, a striped one, one with
-	// native buckets only, and one that a goroutine resets all the time,
-	// so it's often empty, but for NaN, whose sum must be NaN as soon as a
-	// scrape counts it.
+	// observations are NaN, which their native buckets don't count.
 	small := NewRegistry()
 	hs := []*Histogram{
-		Must(small.Scope().Histogram("both_seconds", "", []float64{-1, 0, 1, 10}, WithNativeBuckets(schemaFactor(8), 8))),
-		Must(small.Scope().Histogram("unstriped_seconds", "", []float64{-1, 0, 1, 10}, WithNativeBuckets(0, 4), WithStripes(1))),
-		Must(small.Scope().Histogram("native_seconds", "", nil, WithNativeBuckets(0, 8))),
-		Must(small.Scope().Histogram("reset_seconds", "", []float64{0, 1}, WithNativeBuckets(schemaFactor(8), 6), WithNativeReset(time.Hour), WithStripes(1))),
-	}
-	wg.Go(func() {
-		s := seriesOf(hs[3])
-		n := s.nat()
-		for !failed() {
-			n.mu.Lock()
-			s.reset(small.now())
-			n.mu.Unlock()
-			runtime.Gosched()
-		}
-	})
-	// Observers of the unstriped series that resets contend for its sum.
-	for range 4 {
-		rng := newRand()
-		wg.Go(func() {
-			for i := 0; !failed(); i++ {
-				v := math.Exp(rng.NormFloat64() * 10)
-				switch i % 10 {
-				case 0:
-					v = -v
-				case 1:
-					v = math.NaN()
-				}
-				hs[3].Observe(v)
-			}
-		})
+		Must(small.Scope().Histogram("both_seconds", "", []float64{-1, 0, 1, 10}, WithNativeBucketFactor(schemaFactor(8)), WithNativeMaxBuckets(8))),
+		Must(small.Scope().Histogram("unstriped_seconds", "", []float64{-1, 0, 1, 10}, WithNativeMaxBuckets(4), WithoutStripes())),
+		Must(small.Scope().Histogram("native_seconds", "", nil, WithNativeMaxBuckets(8))),
 	}
 	for range 4 {
 		rng := newRand()
@@ -1484,7 +1264,7 @@ func startVecFuncSoak(t *testing.T, r *Registry, wg *sync.WaitGroup, newRand fun
 	for i := range keys {
 		keys[i] = strconv.Itoa(i)
 	}
-	_, err := r.Scope().Tagged(Labels{"t": "a"}).GaugeVecFunc("soak_vecfunc", "", []string{"k"}, func(v *Values) {
+	_, err := r.Scope().Tagged(Labels{"t": "a"}).GaugeVecFunc("soak_vecfunc", "", []string{"k"}, func(_ context.Context, v *Values) {
 		vs.mu.Lock()
 		defer vs.mu.Unlock()
 		vs.gen++
@@ -1514,7 +1294,7 @@ func startVecFuncSoak(t *testing.T, r *Registry, wg *sync.WaitGroup, newRand fun
 	}
 	// The func of t="b" comes and goes, and its series with it.
 	tagged := r.Scope().Tagged(Labels{"t": "b"})
-	fn := func(v *Values) { v.Set(1, "x") }
+	fn := func(_ context.Context, v *Values) { v.Set(1, "x") }
 	wg.Go(func() {
 		for !failed() {
 			unregister, err := tagged.GaugeVecFunc("soak_vecfunc", "", []string{"k"}, fn)
@@ -1703,7 +1483,7 @@ func (us *unscrapedSoak) check(t *testing.T) {
 	t.Logf("unscraped: %d series created, %d live, %d expired, %d held series brought back, %d lists checked against the index", created, live, us.fam.expired.Load(), us.comebacks.Load(), us.full.Load())
 }
 
-func testSoakUTF8(t *testing.T, d time.Duration, seed uint64) {
+func testSoakUTF8(t *testing.T, d time.Duration, flagSeed, seed uint64) {
 	var (
 		stop atomic.Bool
 		wg   sync.WaitGroup
@@ -1713,13 +1493,13 @@ func testSoakUTF8(t *testing.T, d time.Duration, seed uint64) {
 	paths := []soakPath{
 		{"scrapes in every scheme", func() bool { return us.scrapes.Load() >= int64(numEscapings) }},
 	}
-	runSoak(t, d, seed, paths, &stop, failed, &wg)
+	runSoak(t, d, flagSeed, paths, &stop, failed, &wg)
 	if !t.Failed() {
 		us.check(t)
 	}
 }
 
-func testSoakUnscraped(t *testing.T, d time.Duration, seed uint64) {
+func testSoakUnscraped(t *testing.T, d time.Duration, flagSeed, seed uint64) {
 	var (
 		stop atomic.Bool
 		wg   sync.WaitGroup
@@ -1730,37 +1510,9 @@ func testSoakUnscraped(t *testing.T, d time.Duration, seed uint64) {
 		{"soak_unscraped_total swept by lookups", func() bool { return us.fam.expired.Load() > 0 }},
 		{"soak_unscraped_total series brought back", func() bool { return us.comebacks.Load() > 0 }},
 	}
-	runSoak(t, d, seed, paths, &stop, failed, &wg)
+	runSoak(t, d, flagSeed, paths, &stop, failed, &wg)
 	if !t.Failed() {
 		us.check(t)
-	}
-}
-
-func startedCount(s *series) uint64 {
-	var n uint64
-	for i := len(s.fam.bounds) + 2; i < len(s.cells); i += s.fam.histStride {
-		n += s.cells[i+nativeStarted].Load() &^ (hotBit | closedBit)
-	}
-	return n
-}
-
-func classicCount(s *series) uint64 {
-	var n uint64
-	for i := range len(s.fam.bounds) + 1 {
-		n += s.bucketCount(i)
-	}
-	return n
-}
-
-func checkNativeDone(t *testing.T, s *series) {
-	t.Helper()
-	for i := len(s.fam.bounds) + 2; i < len(s.cells); i += s.fam.histStride {
-		w := s.cells[i : i+nativeWords]
-		started := w[nativeStarted].Load()
-		hot := started >> 63
-		if done, cold := w[nativeDone+hot].Load(), w[nativeDone+1-hot].Load(); started&closedBit != 0 || done != started&^hotBit || cold != 0 {
-			t.Errorf("%s{%s}: started word %#x, done %d in the hot state and %d in the cold one", s.fam.name, s.labels, started, done, cold)
-		}
 	}
 }
 

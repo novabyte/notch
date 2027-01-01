@@ -3,7 +3,10 @@
 
 package notch
 
-import "sync/atomic"
+import (
+	"sync/atomic"
+	"unsafe"
+)
 
 // minIndexSlots is the size of an index's first table.
 const minIndexSlots = 8
@@ -22,7 +25,7 @@ type index struct {
 	table atomic.Pointer[indexTable]
 	// Every lookup reads table, and n and used change with each series
 	// added or removed, so they're on another cache line.
-	_ [cacheLine - 8]byte
+	_ [cacheLine - unsafe.Sizeof(atomic.Pointer[indexTable]{})]byte
 	// n counts the series in the table, and used the slots that aren't
 	// nil, which removed slots stay, so lookups always reach a nil one.
 	n, used int
@@ -52,11 +55,12 @@ func (x *index) lookup(h uint64, cv, vv []string) *series {
 }
 
 // insert adds s, which isn't in the index. The caller holds the family's
-// lock. A table past half full is rebuilt with at least two slots per
-// series: twice as large, and a quarter full, if it has no removed slots.
+// lock. A table is rebuilt once live series exceed half its slots or total
+// non-nil slots (including tombstones) exceed three quarters, avoiding O(n)
+// rebuilds on delete/insert churn at half occupancy.
 func (x *index) insert(s *series) {
 	t := x.table.Load()
-	if t == nil || 2*(x.used+1) > len(t.slots) {
+	if t == nil || 2*(x.n+1) > len(t.slots) || 4*(x.used+1) > 3*len(t.slots) {
 		t = x.resize(2 * (x.n + 1))
 	}
 	for i := s.hash & t.mask; ; i = (i + 1) & t.mask {

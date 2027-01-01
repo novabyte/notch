@@ -4,6 +4,7 @@
 package notch
 
 import (
+	"context"
 	"encoding"
 	"fmt"
 	"math"
@@ -38,10 +39,10 @@ func textTestRegistry(t *testing.T) *Registry {
 	hv.With("Get").Observe(math.NaN())
 	Must(r.Scope().Histogram("only_inf", "", []float64{})).Observe(2)
 	Must(r.Scope().GaugeVec("escape", "", []string{"v"})).With("a\"b\\c\nd\xff").Set(1)
-	if _, err := r.Scope().GaugeFunc("up", "", func() float64 { return 1 }); err != nil {
+	if _, err := r.Scope().GaugeFunc("up", "", func(context.Context) float64 { return 1 }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Scope().CounterFunc("ticks_total", "", func() float64 { return math.Inf(1) }); err != nil {
+	if _, err := r.Scope().CounterFunc("ticks_total", "", func(context.Context) float64 { return math.Inf(1) }); err != nil {
 		t.Fatal(err)
 	}
 	Must(r.Scope().CounterVec("unused_total", "No series yet.", []string{"a"}))
@@ -60,7 +61,7 @@ func TestNotTextAppender(t *testing.T) {
 	for m := range reflect.TypeFor[*Registry]().Methods() {
 		methods = append(methods, m.Name)
 	}
-	if want := []string{"AppendText", "Handler", "OnCollect", "Scope", "WriteTo"}; !slices.Equal(methods, want) {
+	if want := []string{"AppendText", "Handler", "Scope", "WriteTo"}; !slices.Equal(methods, want) {
 		t.Errorf("Registry has the methods %v, want %v", methods, want)
 	}
 }

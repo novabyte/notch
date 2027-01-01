@@ -15,7 +15,6 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/novabyte/notch"
@@ -72,10 +71,10 @@ func TestObserverReads(t *testing.T) {
 					s := s.Tagged(notch.Labels{"svc": svc, "zone": "z1"})
 					notch.Must(s.Counter("requests_total", "")).Add(uint64(len(svc)))
 					notch.Must(s.IntGauge("active", "")).Set(-int64(len(svc)))
-					notch.Must(s.CounterFunc("work_total", "", func() float64 { return float64(calls.Add(1)) }))
-					notch.Must(s.GaugeFunc("load", "", func() float64 { return float64(len(svc)) / 2 }))
+					notch.Must(s.CounterFunc("work_total", "", func(context.Context) float64 { return float64(calls.Add(1)) }))
+					notch.Must(s.GaugeFunc("load", "", func(context.Context) float64 { return float64(len(svc)) / 2 }))
 				}
-				notch.Must(s.GaugeVecFunc("queue", "", []string{"name"}, func(v *notch.Values) {
+				notch.Must(s.GaugeVecFunc("queue", "", []string{"name"}, func(_ context.Context, v *notch.Values) {
 					v.Set(1, "a")
 					v.Set(2, "b\n")
 				}))
@@ -180,7 +179,7 @@ func TestObserverRate(t *testing.T) {
 	reg := notch.NewRegistry()
 	var v atomic.Int64
 	v.Store(100)
-	if _, err := reg.Scope().CounterFunc("work_total", "", func() float64 { return float64(v.Load()) }); err != nil {
+	if _, err := reg.Scope().CounterFunc("work_total", "", func(context.Context) float64 { return float64(v.Load()) }); err != nil {
 		t.Fatal(err)
 	}
 	o := notch.Must(newObserver(reg, Heuristic{Name: "rate", Signal: Rate("work_total"), Threshold: 4}))
@@ -263,7 +262,7 @@ func TestObserverHistogram(t *testing.T) {
 // 1/(1-q) doesn't set a high quantile, in classic and native buckets, while
 // two do.
 func TestObserverOutlier(t *testing.T) {
-	for _, opts := range [][]notch.Option{nil, {notch.WithNativeBuckets(0, 0)}} {
+	for _, opts := range [][]notch.Option{nil, {notch.WithNativeBuckets()}} {
 		reg := notch.NewRegistry()
 		h := notch.Must(reg.Scope().Histogram("latency_seconds", "", notch.DefaultBuckets(), opts...))
 		o := notch.Must(newObserver(reg, Heuristic{Name: "p99", Signal: Quantile("latency_seconds", 0.99).MinSamples(15), Threshold: 0.1}))
@@ -310,8 +309,8 @@ func TestObserverHistogramVec(t *testing.T) {
 func TestObserverRatio(t *testing.T) {
 	reg := notch.NewRegistry()
 	var den atomic.Int64
-	reg.Scope().GaugeFunc("num", "", func() float64 { return 3 })
-	reg.Scope().GaugeFunc("den", "", func() float64 { return float64(den.Load()) })
+	reg.Scope().GaugeFunc("num", "", func(context.Context) float64 { return 3 })
+	reg.Scope().GaugeFunc("den", "", func(context.Context) float64 { return float64(den.Load()) })
 	o := notch.Must(newObserver(reg, Heuristic{Name: "r", Signal: Ratio(Gauge("num"), Gauge("den")), Threshold: 1}))
 	if r := o.Observe(time.Now())[0]; r.Valid {
 		t.Errorf("ratio over 0 = %+v, want no value", r)
@@ -625,7 +624,11 @@ func TestObserverNativeQuantile(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			reg := notch.NewRegistry()
-			h := notch.Must(reg.Scope().Histogram("latency_seconds", "", nil, notch.WithNativeBuckets(c.factor, 1000)))
+			opts := []notch.Option{notch.WithNativeMaxBuckets(1000)}
+			if c.factor > 0 {
+				opts = append(opts, notch.WithNativeBucketFactor(c.factor))
+			}
+			h := notch.Must(reg.Scope().Histogram("latency_seconds", "", nil, opts...))
 			o := quantileObserver(t, reg, "latency_seconds")
 			now := time.Unix(1_700_000_000, 0)
 			for range 50 {
@@ -661,7 +664,7 @@ func TestObserverNativeQuantile(t *testing.T) {
 // when a family's series have different schemas.
 func TestObserverNativeReduce(t *testing.T) {
 	reg := notch.NewRegistry()
-	h := notch.Must(reg.Scope().HistogramVec("latency_seconds", "", []string{"route"}, nil, notch.WithNativeBuckets(0, 20)))
+	h := notch.Must(reg.Scope().HistogramVec("latency_seconds", "", []string{"route"}, nil, notch.WithNativeMaxBuckets(20)))
 	o := quantileObserver(t, reg, "latency_seconds")
 	sel := o.nodes[0].sel
 	now := time.Unix(1_700_000_000, 0)
@@ -704,77 +707,12 @@ func TestObserverNativeReduce(t *testing.T) {
 	checkQuantiles(t, o.Observe(now), 0, vs)
 }
 
-// TestObserverNativeReset reads the quantiles of the observations a series
-// with WithNativeReset counted since it started again, on synctest's clock,
-// which stands still but for the sleeps.
-func TestObserverNativeReset(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		reg := notch.NewRegistry()
-		h := notch.Must(reg.Scope().Histogram("latency_seconds", "", nil, notch.WithNativeBuckets(0, 4), notch.WithNativeReset(time.Nanosecond)))
-		o := quantileObserver(t, reg, "latency_seconds")
-		now := time.Unix(1_700_000_000, 0)
-		for range 100 {
-			h.Observe(0.1)
-			h.Observe(0.2)
-			h.Observe(0.4)
-		}
-		o.Observe(now)
-		time.Sleep(time.Millisecond)
-		// The fifth bucket starts the series again, with the observation that
-		// needed it.
-		h.Observe(0.1)
-		h.Observe(0.8)
-		h.Observe(1.6)
-		vs := []float64{1.6, 0.3, 0.3, 0.35, 0.5}
-		for _, v := range vs[1:] {
-			h.Observe(v)
-		}
-		if h.Count() != 5 {
-			t.Fatalf("count %d after the reset, want 5", h.Count())
-		}
-		now = now.Add(time.Second)
-		checkQuantiles(t, o.Observe(now), 3, vs)
-
-		// A series that halved its resolution within d of its start, then
-		// started again at its family's: the change since the base at the
-		// lower schema is a reset, though the count grew. The buckets show it,
-		// but not the count and sum, so the mean misses it.
-		h = notch.Must(reg.Scope().Histogram("wait_seconds", "", nil, notch.WithNativeBuckets(0, 4), notch.WithNativeReset(200*time.Millisecond)))
-		o = quantileObserver(t, reg, "wait_seconds")
-		sel := o.nodes[0].sel
-		o.Observe(now)
-		vs = []float64{0.1, 0.2, 0.4, 0.8, 1.6, 3.2}
-		for _, v := range vs {
-			h.Observe(v)
-		}
-		now = now.Add(time.Second)
-		rs := o.Observe(now)
-		if sel.cur.schema != -1 {
-			t.Fatalf("schema %d, want -1", sel.cur.schema)
-		}
-		checkQuantiles(t, rs, -1, vs)
-		time.Sleep(250 * time.Millisecond)
-		h.Observe(1e-3)
-		h.Observe(1e3)
-		vs = []float64{1e3, 0.3, 0.3, 0.35, 0.35, 0.5, 0.5, 0.31, 0.32}
-		for _, v := range vs[1:] {
-			h.Observe(v)
-		}
-		now = now.Add(time.Second)
-		rs = o.Observe(now)
-		if sel.cur.schema != 3 || h.Count() != 9 {
-			t.Fatalf("schema %d and count %d after the reset, want 3 and 9", sel.cur.schema, h.Count())
-		}
-		checkQuantiles(t, rs[:len(testQuantiles)], 3, vs)
-	})
-}
-
 // TestObserverNativeNaN reads quantiles of observations that include NaN,
 // which are in no bucket: a rank among them has no value, and a mean of
 // them none either.
 func TestObserverNativeNaN(t *testing.T) {
 	reg := notch.NewRegistry()
-	h := notch.Must(reg.Scope().Histogram("latency_seconds", "", nil, notch.WithNativeBuckets(2, 0)))
+	h := notch.Must(reg.Scope().Histogram("latency_seconds", "", nil, notch.WithNativeBucketFactor(2)))
 	o := notch.Must(newObserver(reg,
 		Heuristic{Name: "p50", Signal: Quantile("latency_seconds", 0.5)},
 		Heuristic{Name: "p99", Signal: Quantile("latency_seconds", 0.99)},
@@ -812,7 +750,7 @@ func TestObserverNativeNaN(t *testing.T) {
 // classic buckets as for a classic one.
 func TestObserverNativeClassic(t *testing.T) {
 	reg := notch.NewRegistry()
-	h := notch.Must(reg.Scope().Histogram("latency_seconds", "", []float64{0.1, 1}, notch.WithNativeBuckets(0, 0)))
+	h := notch.Must(reg.Scope().Histogram("latency_seconds", "", []float64{0.1, 1}, notch.WithNativeBuckets()))
 	o := quantileObserver(t, reg, "latency_seconds")
 	count := notch.Must(newObserver(reg,
 		Heuristic{Name: "count", Signal: Rate("latency_seconds_count")},
@@ -861,12 +799,12 @@ func TestObserverForget(t *testing.T) {
 func TestObserverNamed(t *testing.T) {
 	reg := notch.NewRegistry()
 	var queue, hooks atomic.Int64
-	reg.Scope().GaugeVecFunc("queue_length", "", []string{"queue"}, func(v *notch.Values) {
+	reg.Scope().GaugeVecFunc("queue_length", "", []string{"queue"}, func(_ context.Context, v *notch.Values) {
 		v.Set(float64(queue.Add(1)), "q")
 	})
-	reg.OnCollect(func(context.Context) { hooks.Add(1) })
+	reg.Scope().OnCollect(func(context.Context) { hooks.Add(1) })
 	var other atomic.Int64
-	reg.Scope().GaugeFunc("other", "", func() float64 { return float64(other.Add(1)) })
+	reg.Scope().GaugeFunc("other", "", func(context.Context) float64 { return float64(other.Add(1)) })
 	lat := notch.Must(reg.Scope().Histogram("latency_seconds", "", notch.DefaultBuckets()))
 	lat.Observe(0.1)
 	o := notch.Must(newObserver(reg,
@@ -903,8 +841,8 @@ func TestObserverNamed(t *testing.T) {
 func TestObserverSampleNames(t *testing.T) {
 	reg := notch.NewRegistry(notch.WithUTF8Names())
 	var calls atomic.Int64
-	notch.Must(reg.Scope().GaugeFunc("other", "", func() float64 { return float64(calls.Add(1)) }))
-	h := notch.Must(reg.Scope().Histogram("rpc.wait", "", []float64{1}, notch.WithNativeBuckets(0, 0)))
+	notch.Must(reg.Scope().GaugeFunc("other", "", func(context.Context) float64 { return float64(calls.Add(1)) }))
+	h := notch.Must(reg.Scope().Histogram("rpc.wait", "", []float64{1}, notch.WithNativeBuckets()))
 	o := notch.Must(newObserver(reg,
 		Heuristic{Name: "missing", Signal: Mean("other_sum")},
 		Heuristic{Name: "misfit", Signal: Quantile("rpc_wait_count", 0.9)},

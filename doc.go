@@ -140,10 +140,9 @@
 // cover every value and are kept only where observations land, so no
 // bounds need choosing up front. With nil or empty bounds, a histogram has
 // native buckets only; with bounds, it has both kinds. Each series caps its
-// buckets by halving its resolution, or, with WithNativeReset, by starting
-// again from zero.
+// buckets by halving its resolution down to schema -4.
 //
-//	latency, err := api.Histogram("request_duration_seconds", "Request latency.", nil, notch.WithNativeBuckets(0, 0))
+//	latency, err := api.Histogram("request_duration_seconds", "Request latency.", nil, notch.WithNativeBuckets())
 //
 // The Prometheus protobuf format and OpenMetrics 2.0 carry native buckets,
 // and the otlp package sends them as exponential histograms. The text
@@ -154,11 +153,12 @@
 //
 // WithExemplars makes a counter or histogram family keep exemplars: values
 // recorded with the trace span they came from, by AddWithExemplar and
-// ObserveWithExemplar, which take the span's IDs as a TraceContext, so the
-// package needs no tracing library:
+// ObserveWithExemplar (or ObserveDurationWithExemplar /
+// ObserveSinceWithExemplar), which take the span's IDs as a TraceContext,
+// so the package needs no tracing library:
 //
 //	sc := trace.SpanContextFromContext(ctx) // OpenTelemetry's
-//	latency.ObserveWithExemplar(d.Seconds(), notch.TraceContext{TraceID: sc.TraceID(), SpanID: sc.SpanID()})
+//	latency.ObserveDurationWithExemplar(d, notch.TraceContext{TraceID: sc.TraceID(), SpanID: sc.SpanID()})
 //
 // Exemplars are samples: a counter keeps its latest, and a histogram the
 // latest of each bucket. OpenMetrics, the protobuf format and the otlp
@@ -180,13 +180,13 @@
 // a buffer of the output's size, plus an eighth, between scrapes, until
 // every scraped format's output fits the pool again.
 //
-// Registry.OnCollect, and Scope.OnCollect for code given a scope, run a
-// function before each scrape, with the scrape's context, such as one that
-// refreshes gauges from an expensive source. Keep callbacks short and
-// honor cancellation: a blocked callback delays every other scrape and
-// export of that registry. WithMaxRequestsInFlight limits the requests
-// waiting or running in one handler. A scrape reads each series once,
-// but not all of them at the same instant (see Histogram).
+// Scope.OnCollect runs a function before each full scrape, with the
+// scrape's context, such as one that refreshes gauges from an expensive
+// source. Keep callbacks short and honor cancellation: a blocked callback
+// delays other full scrapes and exports of that registry.
+// WithMaxRequestsInFlight limits the requests waiting or running in one
+// handler. A scrape reads each series once, but not all of them at the
+// same instant (see Histogram).
 // The collectors package registers metrics about
 // the Go runtime, the process and the registry itself, among others, and
 // the otlp package pushes the metrics to an OpenTelemetry Protocol
@@ -198,7 +198,8 @@
 // goroutines at once contends on its cache line, most for float counters,
 // gauges and histograms, whose sums use a compare-and-swap loop.
 // Histograms spread their writes over several cache lines by default,
-// summed on scrape, and WithStripes does the same for counters and float
-// counters, sets the number of cache lines, or turns it off. An IntGauge
-// adds with one atomic instruction, so it contends less than a Gauge.
+// summed on scrape; WithStripes and WithAutoStripes do the same for
+// counters and float counters, and WithoutStripes turns striping off. An
+// IntGauge adds with one atomic instruction, so it contends less than a
+// Gauge.
 package notch

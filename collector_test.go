@@ -58,18 +58,20 @@ func TestRemoveCollector(t *testing.T) {
 	if _, err = link.AddCollector(r.Scope().Tagged(Labels{"i": "2"}), "k", nil, gaugeCollector("g", func() float64 { return 7 })); err != nil {
 		t.Fatal(err)
 	}
-	Must(r.Scope().Tagged(Labels{"i": "3"}).Gauge("g", "")).Set(3)
+	if _, err = r.Scope().Tagged(Labels{"i": "3"}).Gauge("g", ""); !errors.Is(err, ErrConflict) {
+		t.Fatalf("application metric sharing collector family: %v, want ErrConflict", err)
+	}
 	again, err := link.AddCollector(s, "k", nil, build)
 	if err != nil || updates != 1 {
 		t.Fatalf("adding the collector again: %v, %d updates", err, updates)
 	}
-	want := "# TYPE c_total counter\nc_total{i=\"1\",k=\"x\"} 2\n# TYPE g gauge\ng{i=\"1\"} 2\ng{i=\"2\"} 7\ng{i=\"3\"} 3\n"
+	want := "# TYPE c_total counter\nc_total{i=\"1\",k=\"x\"} 2\n# TYPE g gauge\ng{i=\"1\"} 2\ng{i=\"2\"} 7\n"
 	if got := scrape(r); got != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
 	}
 	again()
 	remove()
-	want = "# TYPE g gauge\ng{i=\"2\"} 7\ng{i=\"3\"} 3\n"
+	want = "# TYPE g gauge\ng{i=\"2\"} 7\n"
 	if got := scrape(r); got != want || updates != 2 {
 		t.Errorf("after remove, %d updates, got:\n%s\nwant:\n%s", updates, got, want)
 	}
@@ -78,7 +80,7 @@ func TestRemoveCollector(t *testing.T) {
 		t.Fatalf("adding the collector after remove: %v, %d updates", err, updates)
 	}
 	again()
-	want = "# TYPE c_total counter\nc_total{i=\"1\",k=\"x\"} 4\n# TYPE g gauge\ng{i=\"1\"} 4\ng{i=\"2\"} 7\ng{i=\"3\"} 3\n"
+	want = "# TYPE c_total counter\nc_total{i=\"1\",k=\"x\"} 4\n# TYPE g gauge\ng{i=\"1\"} 4\ng{i=\"2\"} 7\n"
 	if got := scrape(r); got != want {
 		t.Errorf("the remove function of the first collector removed the second:\n%s", got)
 	}
@@ -93,7 +95,7 @@ func TestRemoveCollector(t *testing.T) {
 
 func TestAddCollectorDuringScrape(t *testing.T) {
 	r := NewRegistry()
-	_, err := r.Scope().GaugeFunc("f", "", func() float64 {
+	_, err := r.Scope().GaugeFunc("f", "", func(context.Context) float64 {
 		if _, err := link.AddCollector(r.Scope(), "late", nil, gaugeCollector("late", func() float64 { return 7 })); err != nil {
 			t.Error(err)
 		}
@@ -191,7 +193,7 @@ func TestCollectorNoStart(t *testing.T) {
 	r := NewRegistry()
 	now := fakeClock(r)
 	r.startUnixNano = 1_700_000_000_000_000_000
-	Must(r.Scope().Counter("shared_total", "", WithStripes(1))).Inc()
+	Must(r.Scope().Counter("shared_total", "", WithoutStripes())).Inc()
 	now.Store(int64(2 * time.Second))
 	start := time.Unix(0, r.startUnixNano+int64(time.Second))
 	_, err := link.AddCollector(r.Scope(), "k", nil, func(register link.Registrar) (func(), error) {
@@ -200,7 +202,6 @@ func TestCollectorNoStart(t *testing.T) {
 			{Kind: link.FloatCounter, Name: "nf_total", NoStart: true},
 			{Kind: link.Histogram, Name: "nh", Bounds: []float64{1}, NoStart: true},
 			{Kind: link.Counter, Name: "nv_total", LabelNames: []string{"a"}, NoStart: true},
-			{Kind: link.Counter, Name: "shared_total", NoStart: true},
 			{Kind: link.Counter, Name: "k_total", Start: start},
 		})
 		if err != nil {
@@ -215,6 +216,12 @@ func TestCollectorNoStart(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := link.AddCollector(r.Scope(), "k2", nil, func(register link.Registrar) (func(), error) {
+		_, err := register([]link.Metric{{Kind: link.Counter, Name: "n_total", NoStart: false}})
+		return nil, err
+	}); !errors.Is(err, ErrConflict) {
+		t.Errorf("collector mismatching NoStart: %v, want ErrConflict", err)
 	}
 	now.Store(int64(3 * time.Second))
 
@@ -265,7 +272,7 @@ func TestCollectorNoStart(t *testing.T) {
 	}
 
 	v := &noStartVisitor{t: t, noStart: map[string]bool{}}
-	link.CollectNamed(r, func(name string) bool { return name != "shared_total" }, v, &v.family, new(link.Series))
+	link.CollectNamed(context.Background(), r, func(name string) bool { return name != "shared_total" }, v, &v.family, new(link.Series))
 	wantNoStart := map[string]bool{"n_total": true, "nf_total": true, "nh": true, "nv_total": true, "k_total": false}
 	if !maps.Equal(v.noStart, wantNoStart) {
 		t.Errorf("link.Family.NoStart: got %v, want %v", v.noStart, wantNoStart)
@@ -503,8 +510,8 @@ h_count{c="1",k="x"} 2
 	if got := samplesOnly(scrape(r)); got != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
-	if Must(s.GaugeVec("g", "", []string{"k"}, WithMaxSeries(0))).With("x") != handles[2].(*GaugeVec).With("x") {
-		t.Error("the collector's family isn't the scope's")
+	if _, err := s.GaugeVec("g", "", []string{"k"}, WithMaxSeries(0)); !errors.Is(err, ErrConflict) {
+		t.Errorf("application GaugeVec sharing collector family: %v, want ErrConflict", err)
 	}
 }
 
@@ -556,16 +563,16 @@ func TestCollectNamed(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := r.Scope().GaugeVecFunc("v", "", []string{"k"}, func(v *Values) { vec++; v.Set(1, "x") }); err != nil {
+	if _, err := r.Scope().GaugeVecFunc("v", "", []string{"k"}, func(_ context.Context, v *Values) { vec++; v.Set(1, "x") }); err != nil {
 		t.Fatal(err)
 	}
-	r.OnCollect(func(context.Context) { hooks++ })
+	r.Scope().OnCollect(func(context.Context) { hooks++ })
 	var st link.Stats
 	link.ReadStats(r, &st)
 	a, b = 0, 0
 	var names []string
 	want := func(name string) bool { return name == "a" || name == "v" }
-	link.CollectNamed(r, want, namesVisitor{&names}, new(link.Family), new(link.Series))
+	link.CollectNamed(context.Background(), r, want, namesVisitor{&names}, new(link.Family), new(link.Series))
 	if !slices.Equal(names, []string{"a", "v"}) || a != 1 || b != 0 || vec != 1 || hooks != 0 {
 		t.Errorf("read %q, with %d, %d and %d updates of a, b and v and %d OnCollect calls, want a and v, 1, 0, 1 and 0", names, a, b, vec, hooks)
 	}
@@ -605,35 +612,29 @@ func TestCollectNamedSweep(t *testing.T) {
 	clock := fakeClock(r)
 	a := Must(r.Scope().GaugeVec("a", "", []string{"k"}, WithIdleTimeout(time.Second)))
 	b := Must(r.Scope().GaugeVec("b", "", []string{"k"}, WithIdleTimeout(time.Second)))
-	a.With("x").Set(1)
-	b.With("x").Set(1)
+	a.With("x").Set(0)
+	b.With("x").Set(0)
 	scrape(r) // sees the updates, so the series are idle from now
 	clock.Add(int64(10 * time.Second))
-	link.CollectNamed(r, func(n string) bool { return n == "b" }, nopVisitor{}, new(link.Family), new(link.Series))
+	link.CollectNamed(context.Background(), r, func(n string) bool { return n == "b" }, nopVisitor{}, new(link.Family), new(link.Series))
 	if na, nb := a.v.fam.expired.Load(), b.v.fam.expired.Load(); na != 0 || nb != 1 {
 		t.Errorf("CollectNamed of b expired %d series of a and %d of b, want 0 and 1", na, nb)
 	}
 }
 
-// TestCollectorProgramSeries checks that a collector whose metric the
-// program registered first shares its series without owning it: removing
-// the collector leaves the program's series, which counts as live.
+// TestCollectorProgramSeries checks that collectors and application
+// metrics cannot share a family name in either order.
 func TestCollectorProgramSeries(t *testing.T) {
 	r := NewRegistry()
-	g := Must(r.Scope().Gauge("g", ""))
-	g.Set(5)
-	remove, err := link.AddCollector(r.Scope(), "c", nil, gaugeCollector("g", func() float64 { return 7 }))
-	if err != nil {
+	Must(r.Scope().Gauge("g", "")).Set(5)
+	if _, err := link.AddCollector(r.Scope(), "c", nil, gaugeCollector("g", func() float64 { return 7 })); !errors.Is(err, ErrConflict) {
+		t.Errorf("collector registering application gauge: %v, want ErrConflict", err)
+	}
+	if _, err := link.AddCollector(r.Scope(), "c2", nil, gaugeCollector("cg", func() float64 { return 7 })); err != nil {
 		t.Fatal(err)
 	}
-	f := r.families["g"]
-	if got := scrape(r); got != "# TYPE g gauge\ng 7\n" || f.live.Load() != 1 {
-		t.Errorf("with the collector: %q, %d live", got, f.live.Load())
-	}
-	remove()
-	g.Set(5)
-	if got := scrape(r); got != "# TYPE g gauge\ng 5\n" {
-		t.Errorf("after the collector's removal: %q, want the program's series", got)
+	if _, err := r.Scope().Gauge("cg", ""); !errors.Is(err, ErrConflict) {
+		t.Errorf("application registering collector gauge: %v, want ErrConflict", err)
 	}
 }
 
@@ -652,17 +653,17 @@ func TestCollectorSeriesLive(t *testing.T) {
 func TestCollectContext(t *testing.T) {
 	r := NewRegistry()
 	Must(r.Scope().Counter("c_total", "")).Inc()
-	if _, err := r.Scope().CounterFunc("f_total", "", func() float64 { return 1 }); err != nil {
+	if _, err := r.Scope().CounterFunc("f_total", "", func(context.Context) float64 { return 1 }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Scope().GaugeFunc("g", "", func() float64 { return 1 }); err != nil {
+	if _, err := r.Scope().GaugeFunc("g", "", func(context.Context) float64 { return 1 }); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	funcs := map[string]bool{}
 	calls := 0
-	r.OnCollect(func(context.Context) { calls++ })
+	r.Scope().OnCollect(func(context.Context) { calls++ })
 	link.Collect(ctx, r, funcFlagVisitor{funcs}, new(link.Family), new(link.Series))
 	if calls != 0 || len(funcs) != 0 {
 		t.Fatalf("canceled collection ran %d hooks and visited %v", calls, funcs)

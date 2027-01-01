@@ -272,7 +272,7 @@ func appendSpan(b []byte, num int, offset int32, length uint32) []byte {
 // appendProtoTimestamp appends created, a time of the registry's clock, as
 // a google.protobuf.Timestamp, the field num.
 func (r *Registry) appendProtoTimestamp(b []byte, num int, created int64) []byte {
-	t := r.startUnixNano + created
+	t := r.wallBase() + created
 	sec, ns := t/1e9, t%1e9
 	if ns < 0 {
 		sec, ns = sec-1, ns+1e9

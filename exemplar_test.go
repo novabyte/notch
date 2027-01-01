@@ -21,8 +21,8 @@ func exemplarRegistry() *Registry {
 	requests := Must(r.Scope().CounterVec("requests_total", "Requests.", []string{"code"}, WithExemplars()))
 	busy := Must(r.Scope().FloatCounter("busy_seconds_total", "", WithExemplars(), WithStripes(4)))
 	latency := Must(r.Scope().Histogram("latency_seconds", "", []float64{0.1, 1}, WithExemplars()))
-	native := Must(r.Scope().Histogram("native_seconds", "", nil, WithNativeBuckets(0, 0), WithExemplars()))
-	both := Must(r.Scope().Histogram("both_seconds", "", []float64{1}, WithNativeBuckets(0, 0), WithExemplars(), WithStripes(1)))
+	native := Must(r.Scope().Histogram("native_seconds", "", nil, WithNativeBuckets(), WithExemplars()))
+	both := Must(r.Scope().Histogram("both_seconds", "", []float64{1}, WithNativeBuckets(), WithExemplars(), WithoutStripes()))
 	plain := Must(r.Scope().Counter("plain_total", ""))
 	plainHist := Must(r.Scope().Histogram("plain_seconds", "", []float64{1}))
 
@@ -159,8 +159,8 @@ func TestExemplarsProtoNativeOnly(t *testing.T) {
 	r := NewRegistry()
 	clock := fakeClock(r)
 	r.startUnixNano = 1_700_000_000_000_000_000
-	h := Must(r.Scope().Histogram("n_seconds", "", nil, WithNativeBuckets(0, 0), WithExemplars()))
-	plain := Must(r.Scope().Histogram("plain_seconds", "", nil, WithNativeBuckets(0, 0)))
+	h := Must(r.Scope().Histogram("n_seconds", "", nil, WithNativeBuckets(), WithExemplars()))
+	plain := Must(r.Scope().Histogram("plain_seconds", "", nil, WithNativeBuckets()))
 	for i, step := range []struct {
 		v    float64
 		tc   TraceContext
@@ -291,7 +291,7 @@ func TestExemplarsIdleAndDelete(t *testing.T) {
 func BenchmarkAddWithExemplar(b *testing.B) {
 	r := NewRegistry()
 	c := Must(r.Scope().Counter("c_total", "", WithExemplars()))
-	cs := Must(r.Scope().Counter("cs_total", "", WithExemplars(), WithStripes(0)))
+	cs := Must(r.Scope().Counter("cs_total", "", WithExemplars(), WithAutoStripes()))
 	f := Must(r.Scope().FloatCounter("f_total", "", WithExemplars()))
 	tc := testTrace(0x01, true)
 	b.Run("Counter", func(b *testing.B) {
@@ -323,7 +323,7 @@ func BenchmarkAddWithExemplar(b *testing.B) {
 func BenchmarkObserveWithExemplar(b *testing.B) {
 	r := NewRegistry()
 	h := Must(r.Scope().Histogram("h", "", DefaultBuckets(), WithExemplars()))
-	hn := Must(r.Scope().Histogram("hn", "", nil, WithNativeBuckets(0, 0), WithExemplars()))
+	hn := Must(r.Scope().Histogram("hn", "", nil, WithNativeBuckets(), WithExemplars()))
 	values := latencies(1 << 16)
 	for _, v := range values {
 		hn.Observe(v)

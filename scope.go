@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/novabyte/notch/internal/link"
 )
@@ -50,16 +52,24 @@ type Scope struct {
 	values []string // constant label values, by name
 }
 
-// OnCollect registers fn to run at the start of every scrape of the
-// registry s creates metrics in, and returns a function that removes it,
-// as Registry.OnCollect does. A scope from NewDiscard, and the scopes
-// derived from it, drop fn, since nothing collects their metrics, and so
-// does a nil or zero scope.
+// OnCollect registers fn to run at the start of every full scrape of the
+// registry s creates metrics in, before any metric is read, so it can
+// update gauges or other metrics from a source that is expensive to read
+// more often. fn gets the context of the scrape: an HTTP scrape's request
+// context, the context of an otlp export, or context.Background() for
+// AppendText and WriteTo. Full scrapes serialize OnCollect calls, so fn
+// never runs concurrently with itself or another full scrape's functions,
+// without blocking named collection. fn must not scrape the registry.
+//
+// A scope from NewDiscard, and scopes derived from it, drop fn, and so
+// does a nil or zero scope. OnCollect returns a function that removes fn:
+// scrapes that start after it returns don't call fn, though one already
+// running may still call it once. Calling it again does nothing.
 func (s *Scope) OnCollect(fn func(context.Context)) (remove func()) {
 	if !s.valid() {
 		return noRemove
 	}
-	return s.reg.OnCollect(fn)
+	return s.reg.onCollect(fn)
 }
 
 // valid reports whether s creates metrics: whether it's neither nil nor
@@ -83,7 +93,7 @@ func (s *Scope) Sub(name string) *Scope {
 // metrics are created. On a nil or zero scope, it returns the scope as it
 // is.
 func (s *Scope) Tagged(labels Labels) *Scope {
-	if !s.valid() {
+	if !s.valid() || len(labels) == 0 {
 		return s
 	}
 	merged := make(map[string]string, len(s.names)+len(labels))
@@ -173,7 +183,7 @@ func (s *Scope) family(name, help string, k kind, labelNames []string, bounds []
 // series returns the series of f with the scope's constant label values,
 // the only one if f has no variable labels. fn is stored in a created
 // series, and isNew reports whether this call created it.
-func (s *Scope) series(f *family, fn func() float64) (ser *series, isNew bool) {
+func (s *Scope) series(f *family, fn func(context.Context) float64) (ser *series, isNew bool) {
 	return f.get(f.hashConst(s.values), s.values, nil, fn, false)
 }
 
@@ -188,6 +198,11 @@ type collector struct {
 	views []view
 	// families are the names of the families it registered.
 	families []string
+
+	// mu serializes updates against removal; closed prevents a concurrent
+	// update from resurrecting series after removeCollector resets views.
+	mu     sync.Mutex
+	closed atomic.Bool
 }
 
 // addCollector adds the collector name to the registry once per scope,
@@ -230,7 +245,12 @@ func (s *Scope) addCollector(name string, owner any, build func(link.Registrar) 
 	added = true
 	r.collectors[key] = c
 	if update != nil {
-		c.hook = &hook{update: update, families: c.families}
+		c.hook = &hook{
+			update: func() {
+				c.runUpdate(update)
+			},
+			families: c.families,
+		}
 		r.mu.Lock()
 		r.hooks = append(r.hooks, c.hook)
 		r.mu.Unlock()
@@ -238,17 +258,47 @@ func (s *Scope) addCollector(name string, owner any, build func(link.Registrar) 
 	return func() { r.removeCollector(key, c) }, nil
 }
 
-// drop deletes the series of a collector that wasn't added, which are
-// still hidden, and the series of its views. The caller holds the
-// registry's addMu.
-func (c *collector) drop() {
+func (c *collector) runUpdate(update func()) {
+	c.mu.Lock()
+	defer func() {
+		c.mu.Unlock()
+		if c.closed.Load() {
+			c.tryDeleteAll()
+		}
+	}()
+	if c.closed.Load() {
+		c.deleteAll()
+		return
+	}
+	update()
+}
+
+func (c *collector) deleteAll() {
 	for _, ser := range c.owned {
 		ser.fam.deleteOwn(ser)
 	}
 	for i := range c.views {
 		c.views[i].reset()
 	}
-	*c = collector{}
+	c.owned = nil
+	c.views = nil
+}
+
+func (c *collector) tryDeleteAll() {
+	if c.mu.TryLock() {
+		c.deleteAll()
+		c.mu.Unlock()
+	}
+}
+
+// drop deletes the series of a collector that wasn't added, which are
+// still hidden, and the series of its views. The caller holds the
+// registry's addMu.
+func (c *collector) drop() {
+	c.deleteAll()
+	c.owner = nil
+	c.hook = nil
+	c.families = nil
 }
 
 // removeCollector removes the collector c added under key, if it's still
@@ -261,17 +311,48 @@ func (r *Registry) removeCollector(key string, c *collector) {
 		return
 	}
 	delete(r.collectors, key)
-	if c.hook != nil {
-		r.removeHook(c.hook)
+	hook := c.hook
+	c.owner = nil
+	c.hook = nil
+	c.families = nil
+	c.closed.Store(true)
+	if hook != nil {
+		r.removeHook(hook)
 	}
-	for _, ser := range c.owned {
-		ser.fam.deleteOwn(ser)
+	c.tryDeleteAll()
+}
+
+func linkKind(lk link.Kind, allowIntGauge bool) (kind, bool) {
+	switch lk {
+	case link.Counter:
+		return kindCounter, true
+	case link.FloatCounter:
+		return kindFloatCounter, true
+	case link.Gauge:
+		return kindGauge, true
+	case link.IntGauge:
+		if allowIntGauge {
+			return kindIntGauge, true
+		}
+	case link.Histogram:
+		return kindHistogram, true
 	}
-	for i := range c.views {
-		c.views[i].reset()
+	return 0, false
+}
+
+func handleOf(ser *series) any {
+	switch ser.fam.kind {
+	case kindCounter:
+		return ser.counter()
+	case kindFloatCounter:
+		return ser.floatCounter()
+	case kindGauge:
+		return ser.gauge()
+	case kindIntGauge:
+		return ser.intGauge()
+	default:
+		return ser.histogram()
 	}
-	// The remove functions keep c, but not what it read.
-	*c = collector{}
 }
 
 // register registers the metrics of collector c all at once, and returns
@@ -291,22 +372,17 @@ func (s *Scope) register(ms []link.Metric, c *collector) ([]any, error) {
 			}
 			sc = s.Tagged(m.Labels)
 		}
-		var k kind
-		switch m.Kind {
-		case link.Counter:
-			k = kindCounter
-		case link.FloatCounter:
-			k = kindFloatCounter
-		case link.Gauge:
-			k = kindGauge
-		case link.Histogram:
-			k = kindHistogram
-		default:
+		k, ok := linkKind(m.Kind, false)
+		if !ok {
 			return nil, fmt.Errorf("%w: metric kind %d of %q", ErrInvalid, m.Kind, s.prefix+m.Name)
 		}
 		// Collectors replace the values of their series with load and
 		// set, which need them unstriped.
-		d, err := sc.desc(m.Name, m.Help, k, m.LabelNames, m.Bounds, []Option{WithStripes(1), WithUnit(m.Unit), WithMaxSeries(0)})
+		opts := []Option{WithoutStripes(), WithUnit(m.Unit)}
+		if len(m.LabelNames) > 0 {
+			opts = append(opts, WithMaxSeries(0))
+		}
+		d, err := sc.desc(m.Name, m.Help, k, m.LabelNames, m.Bounds, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -334,22 +410,13 @@ func (s *Scope) register(ms []link.Metric, c *collector) ([]any, error) {
 			c.owned = append(c.owned, ser)
 			// Scrapes leave the series out until it's shown, so nothing
 			// reads created yet. The start is a wall clock time, converted
-			// with startUnixNano alone, so scrapes write it exactly rather
+			// with wallBase alone, so scrapes write it exactly rather
 			// than off by the time between two readings of the clocks.
 			if start := ms[i].Start; !start.IsZero() && !ms[i].NoStart {
-				ser.created = min(ser.created, start.UnixNano()-s.reg.startUnixNano)
+				ser.created = min(ser.created, start.UnixNano()-s.reg.wallBase())
 			}
 		}
-		switch f.kind {
-		case kindCounter:
-			out[i] = ser.counter()
-		case kindFloatCounter:
-			out[i] = ser.floatCounter()
-		case kindGauge:
-			out[i] = ser.gauge()
-		case kindHistogram:
-			out[i] = ser.histogram()
-		}
+		out[i] = handleOf(ser)
 	}
 	return out, nil
 }
@@ -375,24 +442,20 @@ func vecOf(v view) any {
 func (s *Scope) registerAll(specs []link.Spec) ([]any, error) {
 	ds := make([]*desc, len(specs))
 	for i, sp := range specs {
-		var k kind
-		switch sp.Kind {
-		case link.Counter:
-			k = kindCounter
-		case link.FloatCounter:
-			k = kindFloatCounter
-		case link.Gauge:
-			k = kindGauge
-		case link.IntGauge:
-			k = kindIntGauge
-		case link.Histogram:
-			k = kindHistogram
-		default:
+		k, ok := linkKind(sp.Kind, true)
+		if !ok {
 			return nil, fmt.Errorf("%w: metric kind %d of %q", ErrInvalid, sp.Kind, s.prefix+sp.Name)
 		}
 		opts := make([]Option, len(sp.Options))
 		for j, o := range sp.Options {
-			opts[j], _ = o.(Option)
+			if o == nil {
+				continue
+			}
+			opt, ok := o.(Option)
+			if !ok {
+				return nil, fmt.Errorf("%w: option %T for %q is not a notch.Option", ErrInvalid, o, s.prefix+sp.Name)
+			}
+			opts[j] = opt
 		}
 		d, err := s.desc(sp.Name, sp.Help, k, sp.LabelNames, sp.Bounds, opts)
 		if err != nil {
@@ -415,18 +478,7 @@ func (s *Scope) registerAll(specs []link.Spec) ([]any, error) {
 			continue
 		}
 		ser, _ := s.series(f, nil)
-		switch f.kind {
-		case kindCounter:
-			out[i] = ser.counter()
-		case kindFloatCounter:
-			out[i] = ser.floatCounter()
-		case kindGauge:
-			out[i] = ser.gauge()
-		case kindIntGauge:
-			out[i] = ser.intGauge()
-		case kindHistogram:
-			out[i] = ser.histogram()
-		}
+		out[i] = handleOf(ser)
 	}
 	return out, nil
 }
@@ -460,6 +512,12 @@ func (s *Scope) fixed(name, help string, k kind, bounds []float64, opts []Option
 
 // labeled returns the view of a family with variable labels.
 func (s *Scope) labeled(name, help string, k kind, labelNames []string, bounds []float64, opts []Option) (view, error) {
+	if !s.valid() {
+		return view{}, errNilScope
+	}
+	if len(labelNames) == 0 {
+		return view{}, fmt.Errorf("%w: %q needs label names; use the non-Vec constructor", ErrInvalid, s.prefix+name)
+	}
 	f, err := s.family(name, help, k, labelNames, bounds, opts)
 	if err != nil {
 		return view{}, err
@@ -472,7 +530,7 @@ func (s *Scope) labeled(name, help string, k kind, labelNames []string, bounds [
 }
 
 // function registers a CounterFunc or GaugeFunc.
-func (s *Scope) function(name, help string, k kind, fn func() float64, opts []Option) (func(), error) {
+func (s *Scope) function(name, help string, k kind, fn func(context.Context) float64, opts []Option) (func(), error) {
 	switch {
 	case !s.valid():
 		return nil, errNilScope
@@ -492,7 +550,12 @@ func (s *Scope) function(name, help string, k kind, fn func() float64, opts []Op
 	if !isNew {
 		return nil, fmt.Errorf("%w: %q already has a func for labels %q", ErrConflict, f.name, s.values)
 	}
-	return func() { f.deleteOwn(ser) }, nil
+	return func() {
+		if ser.extra != nil && ser.extra.more != nil {
+			ser.extra.more.fn.Store(nil)
+		}
+		f.deleteOwn(ser)
+	}, nil
 }
 
 // Counter returns the counter name, which must end in _total.
@@ -596,10 +659,11 @@ func (s *Scope) HistogramVec(name, help string, labelNames []string, bounds []fl
 }
 
 // CounterFunc registers the counter name, which must end in _total, whose
-// value fn returns on each scrape. fn must return a value that never
-// decreases, must be safe to call concurrently with the code that changes
-// its source, and must not scrape the registry. WithUnit is the only
-// option that applies to funcs.
+// value fn returns on each scrape. fn must return a non-negative, non-NaN
+// value that never decreases, must be safe to call concurrently with the
+// code that changes its source, and must not scrape the registry. Negative
+// or NaN return values are omitted and counted as invalid samples.
+// WithUnit is the only option that applies to funcs.
 //
 // Registering another func for the same full name (with the scope's
 // prefix) and constant label values is an ErrConflict until the first is
@@ -609,7 +673,7 @@ func (s *Scope) HistogramVec(name, help string, labelNames []string, bounds []fl
 // and unit. Calling unregister again does nothing, and it doesn't wait for
 // scrapes: one that started before it returned may still call the removed
 // func once. On error, unregister is nil.
-func (s *Scope) CounterFunc(name, help string, fn func() float64, opts ...Option) (unregister func(), err error) {
+func (s *Scope) CounterFunc(name, help string, fn func(context.Context) float64, opts ...Option) (unregister func(), err error) {
 	return s.function(name, help, kindCounterFunc, fn, opts)
 }
 
@@ -619,7 +683,7 @@ func (s *Scope) CounterFunc(name, help string, fn func() float64, opts ...Option
 // option that applies to funcs. Registering another func for the same
 // full name and constant label values is an ErrConflict until the first
 // is unregistered, as for CounterFunc.
-func (s *Scope) GaugeFunc(name, help string, fn func() float64, opts ...Option) (unregister func(), err error) {
+func (s *Scope) GaugeFunc(name, help string, fn func(context.Context) float64, opts ...Option) (unregister func(), err error) {
 	return s.function(name, help, kindGaugeFunc, fn, opts)
 }
 

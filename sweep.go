@@ -34,9 +34,10 @@ type sweepState struct {
 // and forgets detached series nothing references anymore. It waits for a
 // sweep that's running. It releases the lock between chunks of the index;
 // a series added meanwhile was just updated, so it isn't idle.
-func (f *family) sweep(now int64) {
+func (f *family) sweep() {
 	f.sweeps.mu.Lock()
 	defer f.sweeps.mu.Unlock()
+	now := f.reg.now()
 	f.sweepLocked(max(now, f.sweeps.last.Load()))
 }
 
@@ -81,10 +82,14 @@ func (f *family) sweepLocked(now int64) {
 			f.detached = make(map[uint64][]weak.Pointer[series])
 		}
 		f.detached[s.hash] = append(f.detached[s.hash], weak.Make(s))
+		if len(f.detached) > f.detachedPeak {
+			f.detachedPeak = len(f.detached)
+		}
 		f.unlink(s)
 		expired++
 	}
 	chunk := cmp.Or(f.reg.sweepChunk, sweepChunk)
+	resizes := 0
 	for t, i := f.index.table.Load(), 0; t != nil; {
 		j := min(i+chunk, len(t.slots))
 		t.each(i, j, expire)
@@ -95,11 +100,16 @@ func (f *family) sweepLocked(now int64) {
 		f.mu.Unlock()
 		runtime.Gosched()
 		f.mu.Lock()
+		if curNow := f.reg.now(); curNow > now {
+			now = curNow
+			f.sweeps.last.Store(now)
+		}
 		if cur := f.index.table.Load(); cur != t {
-			// The index was resized meanwhile. Checking a series again
-			// changes nothing, so sweep the new table from the start, under
-			// the lock, which bounds the sweep however busy the family is.
-			t, i, chunk = cur, 0, len(cur.slots)
+			resizes++
+			t, i = cur, 0
+			if resizes > 2 {
+				chunk = len(cur.slots)
+			}
 		}
 	}
 	if expired > 0 {
@@ -107,9 +117,23 @@ func (f *family) sweepLocked(now int64) {
 	}
 	f.index.compact()
 	f.sweeps.swept.Store(f.live.Load())
-	for h, ws := range f.detached {
-		f.setDetached(h, slices.DeleteFunc(ws, func(w weak.Pointer[series]) bool {
-			return w.Value() == nil
-		}))
+	if len(f.detached) > 0 {
+		visited := 0
+		for h, ws := range f.detached {
+			f.setDetached(h, slices.DeleteFunc(ws, func(w weak.Pointer[series]) bool {
+				return w.Value() == nil
+			}))
+			visited++
+			if visited >= chunk {
+				visited = 0
+				f.mu.Unlock()
+				runtime.Gosched()
+				f.mu.Lock()
+				if f.detached == nil {
+					break
+				}
+			}
+		}
+		f.compactDetached()
 	}
 }

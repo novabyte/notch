@@ -186,7 +186,7 @@ func Run(cfg Config) ([]Result, error) {
 	}
 	opts := []notch.Option{notch.WithUnit("seconds")}
 	if cfg.Native {
-		buckets, opts = nil, append(opts, notch.WithNativeBuckets(0, 0))
+		buckets, opts = nil, append(opts, notch.WithNativeBuckets())
 	}
 	scope := reg.Scope()
 	lat, err := scope.Histogram("http_server_request_duration_seconds", "Request latency.", buckets, opts...)

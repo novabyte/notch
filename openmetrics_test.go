@@ -4,6 +4,7 @@
 package notch
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"strconv"
@@ -52,13 +53,13 @@ func openMetricsTestRegistry(t *testing.T) *Registry {
 	capped := Must(r.Scope().CounterVec("capped_total", "", []string{"k"}, WithMaxSeries(1)))
 	capped.With("a").Inc()
 	capped.With("b").Add(2)
-	if _, err := r.Scope().GaugeFunc("up", "", func() float64 { return 1 }); err != nil {
+	if _, err := r.Scope().GaugeFunc("up", "", func(context.Context) float64 { return 1 }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Scope().CounterFunc("ticks_total", "Ticks.", func() float64 { return 4 }); err != nil {
+	if _, err := r.Scope().CounterFunc("ticks_total", "Ticks.", func(context.Context) float64 { return 4 }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Scope().Sub("disk").GaugeFunc("free_bytes", "", func() float64 { return 1 << 40 }, WithUnit("bytes")); err != nil {
+	if _, err := r.Scope().Sub("disk").GaugeFunc("free_bytes", "", func(context.Context) float64 { return 1 << 40 }, WithUnit("bytes")); err != nil {
 		t.Fatal(err)
 	}
 	Must(r.Scope().CounterVec("unused_total", "No series yet.", []string{"a"}))

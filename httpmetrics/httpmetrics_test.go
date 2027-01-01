@@ -808,25 +808,25 @@ func TestHistogramMaxSeries(t *testing.T) {
 // options are part of their identity.
 func TestHistogramOptions(t *testing.T) {
 	reg := notch.NewRegistry()
-	opts := []notch.Option{notch.WithNativeBuckets(0, 0), nil}
+	opts := []notch.Option{notch.WithNativeBuckets(), nil}
 	native := WithHistogramOptions(opts...)
 	opts[0] = nil // Reusing the caller's slice must not change the option.
 	s := notch.Must(NewServer(reg.Scope(), native))
 	s.duration.With("GET", "200", "").Observe(1)
-	c := notch.Must(NewClient(reg.Scope(), WithHistogramOptions(), native, WithHistogramOptions(notch.WithStripes(1))))
+	c := notch.Must(NewClient(reg.Scope(), WithHistogramOptions(), native, WithHistogramOptions(notch.WithoutStripes())))
 	c.duration.With("GET", "200", "").Observe(1)
 	var v nativeVisitor
 	link.Collect(context.Background(), reg, &v, new(link.Family), new(link.Series))
 	if got, want := strings.Join(v.native, " "), "http_client_request_duration_seconds http_server_request_duration_seconds"; got != want {
 		t.Errorf("histograms with native buckets: %s, want %s", got, want)
 	}
-	if _, err := NewServer(reg.Scope(), WithHistogramOptions(notch.WithNativeBuckets(0, 0))); err != nil {
+	if _, err := NewServer(reg.Scope(), WithHistogramOptions(notch.WithNativeBuckets())); err != nil {
 		t.Errorf("a server with the same options: %v", err)
 	}
 	if _, err := NewServer(reg.Scope()); !errors.Is(err, notch.ErrConflict) {
 		t.Errorf("a server without native buckets: %v, want ErrConflict", err)
 	}
-	if _, err := NewClient(notch.NewRegistry().Scope(), WithHistogramOptions(notch.WithNativeBuckets(0.5, 0))); !errors.Is(err, notch.ErrInvalid) {
+	if _, err := NewClient(notch.NewRegistry().Scope(), WithHistogramOptions(notch.WithNativeBucketFactor(0.5))); !errors.Is(err, notch.ErrInvalid) {
 		t.Errorf("an invalid factor: %v, want ErrInvalid", err)
 	}
 }

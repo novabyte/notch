@@ -109,13 +109,9 @@ func TestGoCollector(t *testing.T) {
 	if err := RegisterGo(r.Scope()); err != nil {
 		t.Fatal(err)
 	}
-	// Registering a metric again returns it, so its value can be read
-	// before the first scrape.
-	if v := notch.Must(r.Scope().Gauge("go_goroutines", "Number of goroutines that currently exist.")).Value(); !(v > 0) {
-		t.Errorf("go_goroutines = %v before the first scrape", v)
-	}
-	if v := notch.Must(r.Scope().Gauge("go_threads", "Number of OS threads created.")).Value(); !(v > 0) {
-		t.Errorf("go_threads = %v before the first scrape", v)
+	// Application metrics cannot share a collector's family.
+	if _, err := r.Scope().Gauge("go_goroutines", "Number of goroutines that currently exist."); !errors.Is(err, notch.ErrConflict) {
+		t.Errorf("application gauge colliding with go collector: %v, want ErrConflict", err)
 	}
 
 	want := make(map[string]scrapedFamily)

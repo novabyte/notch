@@ -7,6 +7,7 @@ import (
 	"context"
 	"io"
 	"iter"
+	"math"
 	"slices"
 	"strconv"
 	"sync"
@@ -301,9 +302,6 @@ func (w *seriesWriter) appendSuffix(b []byte, s *series) []byte {
 // two always agree even while observations are recorded concurrently.
 func (w *seriesWriter) appendHistogram(b []byte, s *series, labels string) []byte {
 	f, n := w.f, w.n
-	if nt := s.lockReset(); nt != nil {
-		defer nt.mu.Unlock()
-	}
 	om := w.fm == formatOpenMetrics
 	les := f.textLes()
 	if om {
@@ -373,7 +371,7 @@ func (f *family) floatValue(s *series) float64 {
 	case kindGauge:
 		return s.gauge().Value()
 	}
-	return s.extra.more.fn()
+	return math.Float64frombits(s.bits.Load())
 }
 
 // appendNumber appends v in the text format's float syntax, or in

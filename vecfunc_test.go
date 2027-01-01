@@ -4,6 +4,7 @@
 package notch
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"slices"
@@ -17,7 +18,7 @@ func TestGaugeVecFunc(t *testing.T) {
 	r := NewRegistry()
 	queues := map[string]int{"a": 2, "b": 5}
 	calls := 0
-	_, err := r.Scope().Tagged(Labels{"service": "api"}).GaugeVecFunc("queue_length", "Items waiting.", []string{"queue"}, func(v *Values) {
+	_, err := r.Scope().Tagged(Labels{"service": "api"}).GaugeVecFunc("queue_length", "Items waiting.", []string{"queue"}, func(_ context.Context, v *Values) {
 		calls++
 		for _, name := range slices.Sorted(maps.Keys(queues)) {
 			if !v.Set(float64(queues[name]), name) {
@@ -57,7 +58,7 @@ func TestGaugeVecFunc(t *testing.T) {
 func TestCounterVecFunc(t *testing.T) {
 	r := NewRegistry()
 	total := 0.0
-	_, err := r.Scope().CounterVecFunc("read_bytes_total", "Bytes read.", []string{"disk"}, func(v *Values) {
+	_, err := r.Scope().CounterVecFunc("read_bytes_total", "Bytes read.", []string{"disk"}, func(_ context.Context, v *Values) {
 		total += 1.5
 		v.Set(total, "sda")
 		v.Set(100, "sdb")
@@ -75,7 +76,7 @@ func TestCounterVecFunc(t *testing.T) {
 
 func TestVecFuncRegistration(t *testing.T) {
 	r := NewRegistry()
-	noop := func(*Values) {}
+	noop := func(context.Context, *Values) {}
 	for _, tc := range []struct {
 		name string
 		err  error
@@ -114,14 +115,16 @@ func TestVecFuncRegistration(t *testing.T) {
 func TestVecFuncSet(t *testing.T) {
 	r := NewRegistry()
 	var results []bool
-	_, err := r.Scope().Tagged(Labels{"k": "v"}).GaugeVecFunc("g", "", []string{"a", "b"}, func(v *Values) {
-		results = append(results[:0], v.Set(1, "x"), v.Set(2, "x", "y", "z"), v.Set(3, "x", "\xff"), v.Set(4, "x", "\xff"))
+	_, err := r.Scope().Tagged(Labels{"k": "v"}).GaugeVecFunc("g", "", []string{"a", "b"}, func(_ context.Context, v *Values) {
+		mustPanic(t, "Set with too few labels", func() { v.Set(1, "x") })
+		mustPanic(t, "Set with too many labels", func() { v.Set(2, "x", "y", "z") })
+		results = append(results[:0], v.Set(3, "x", "\xff"), v.Set(4, "x", "\xff"))
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := scrape(r)
-	if want := []bool{false, false, true, true}; !slices.Equal(results, want) {
+	if want := []bool{true, true}; !slices.Equal(results, want) {
 		t.Errorf("Set returned %v, want %v", results, want)
 	}
 	want := "# TYPE g gauge\ng{k=\"v\",a=\"x\",b=\"\uFFFD\"} 4\n"
@@ -134,7 +137,7 @@ func TestVecFuncUnregister(t *testing.T) {
 	r := NewRegistry()
 	s := r.Scope().Tagged(Labels{"k": "v"})
 	n := 0
-	unregister, err := s.GaugeVecFunc("g", "", []string{"a"}, func(v *Values) { n++; v.Set(1, "x") })
+	unregister, err := s.GaugeVecFunc("g", "", []string{"a"}, func(_ context.Context, v *Values) { n++; v.Set(1, "x") })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +149,7 @@ func TestVecFuncUnregister(t *testing.T) {
 	if got := scrape(r); got != "" || n != 1 {
 		t.Errorf("after unregister, got %q and %d calls, want nothing and 1", got, n)
 	}
-	unregister, err = s.GaugeVecFunc("g", "", []string{"a"}, func(v *Values) { v.Set(2, "y") })
+	unregister, err = s.GaugeVecFunc("g", "", []string{"a"}, func(_ context.Context, v *Values) { v.Set(2, "y") })
 	if err != nil {
 		t.Fatalf("registering again: %v", err)
 	}
@@ -162,10 +165,10 @@ func TestVecFuncUnregister(t *testing.T) {
 func TestVecFuncUnregisterDuringScrape(t *testing.T) {
 	r := NewRegistry()
 	var unregister func()
-	replace := func(v *Values) {
+	replace := func(_ context.Context, v *Values) {
 		v.Set(1, "x")
 		unregister()
-		if _, err := r.Scope().GaugeVecFunc("g", "", []string{"a"}, func(v *Values) { v.Set(2, "y") }); err != nil {
+		if _, err := r.Scope().GaugeVecFunc("g", "", []string{"a"}, func(_ context.Context, v *Values) { v.Set(2, "y") }); err != nil {
 			t.Error(err)
 		}
 	}
@@ -189,30 +192,32 @@ func TestVecFuncUnregisterDuringScrape(t *testing.T) {
 }
 
 func TestVecFuncUnregisterDuringPanic(t *testing.T) {
-	r := NewRegistry()
-	s := r.Scope()
 	boom := errors.New("vec func panic")
+	var gotFam string
+	var gotRec any
+	r := NewRegistry(WithOnCallbackPanic(func(fam string, rec any) {
+		gotFam, gotRec = fam, rec
+	}))
+	s := r.Scope()
 	var unregister func()
-	unregister = Must(s.GaugeVecFunc("g", "", []string{"a"}, func(v *Values) {
+	unregister = Must(s.GaugeVecFunc("g", "", []string{"a"}, func(_ context.Context, v *Values) {
 		if !v.Set(1, "x") {
 			t.Fatal("original Set failed")
 		}
 		unregister()
-		Must(s.GaugeVecFunc("g", "", []string{"a"}, func(v *Values) {
+		Must(s.GaugeVecFunc("g", "", []string{"a"}, func(_ context.Context, v *Values) {
 			if !v.Set(2, "x") {
 				t.Error("replacement couldn't set the same labels")
 			}
 		}))
 		panic(boom)
 	}))
-	func() {
-		defer func() {
-			if got := recover(); got != boom {
-				t.Fatalf("recovered %v, want %v", got, boom)
-			}
-		}()
-		scrape(r)
-	}()
+	if got := scrape(r); got != "" {
+		t.Fatalf("panicking scrape wrote %q, want empty", got)
+	}
+	if gotFam != "g" || gotRec != boom {
+		t.Fatalf("callback panic reported (%q, %v), want (%q, %v)", gotFam, gotRec, "g", boom)
+	}
 	if got, want := scrape(r), "# TYPE g gauge\ng{a=\"x\"} 2\n"; got != want {
 		t.Errorf("after panic, got %q, want %q", got, want)
 	}
@@ -223,7 +228,7 @@ func TestVecFuncUnregisterDuringPanic(t *testing.T) {
 func TestVecFuncConcurrentSetAndIdleGuard(t *testing.T) {
 	r := NewRegistry()
 	var kept *Values
-	_, err := r.Scope().GaugeVecFunc("g", "", []string{"k"}, func(v *Values) {
+	_, err := r.Scope().GaugeVecFunc("g", "", []string{"k"}, func(_ context.Context, v *Values) {
 		kept = v
 		var wg sync.WaitGroup
 		for i := range 4 {
@@ -251,7 +256,7 @@ func TestVecFuncConcurrentSetAndIdleGuard(t *testing.T) {
 // them again is still a conflict.
 func TestVecFuncConflictAfterUnregister(t *testing.T) {
 	r := NewRegistry()
-	set := func(*Values) {}
+	set := func(context.Context, *Values) {}
 	a, b := r.Scope().Tagged(Labels{"s": "a"}), r.Scope().Tagged(Labels{"s": "b"})
 	unregisterA := Must(a.GaugeVecFunc("g", "", []string{"k"}, set))
 	Must(b.GaugeVecFunc("g", "", []string{"k"}, set))

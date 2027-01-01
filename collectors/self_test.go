@@ -41,12 +41,12 @@ func TestSelfCollector(t *testing.T) {
 	r := notch.NewRegistry()
 	// Scrapes are timed on the registry's clock, so each one lasts until
 	// it moves on.
-	r.OnCollect(func(context.Context) { tick(r) })
+	r.Scope().OnCollect(func(context.Context) { tick(r) })
 	capped := notch.Must(r.Scope().CounterVec("capped_total", "", []string{"k"}, notch.WithMaxSeries(1)))
 	idle := notch.Must(r.Scope().GaugeVec("idle", "", []string{"k"}, notch.WithIdleTimeout(time.Nanosecond), notch.WithMaxSeries(0)))
 	plain := notch.Must(r.Scope().Tagged(notch.Labels{"t": "1"}).CounterVec("plain_total", "", []string{"k"}))
 	notch.Must(r.Scope().Tagged(notch.Labels{"t": "1"}).Counter("fixed_total", ""))
-	if _, err := r.Scope().GaugeFunc("func", "", func() float64 { return 1 }); err != nil {
+	if _, err := r.Scope().GaugeFunc("func", "", func(context.Context) float64 { return 1 }); err != nil {
 		t.Fatal(err)
 	}
 	if err := RegisterBuildInfo(r.Scope()); err != nil {
@@ -57,13 +57,15 @@ func TestSelfCollector(t *testing.T) {
 	capped.With("c").Inc()
 	plain.With("a").Inc()
 	plain.With("b").Inc()
-	idle.With("a").Set(1)
+	idle.With("a").Set(0)
 	if err := RegisterSelf(r.Scope()); err != nil {
 		t.Fatal(err)
 	}
 
 	out := scrape(r)
-	want := `notch_overflow_lookups_total{family="capped_total"} 2
+	want := `notch_callback_panics_total 0
+notch_invalid_samples_total 0
+notch_overflow_lookups_total{family="capped_total"} 2
 notch_overflow_lookups_total{family="plain_total"} 0
 notch_scrapes_total 0
 notch_series{family="capped_total"} 1
@@ -87,7 +89,9 @@ notch_series_expired_total{family="idle"} 0
 	scrape(r)
 	plain.Delete("b")
 	out = scrape(r)
-	want = `notch_overflow_lookups_total{family="capped_total"} 2
+	want = `notch_callback_panics_total 0
+notch_invalid_samples_total 0
+notch_overflow_lookups_total{family="capped_total"} 2
 notch_overflow_lookups_total{family="plain_total"} 0
 notch_scrapes_total 2
 notch_series{family="capped_total"} 1

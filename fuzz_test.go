@@ -273,7 +273,7 @@ func FuzzNativeKey(f *testing.F) {
 			}
 		}
 		r := NewRegistry()
-		h := Must(r.Scope().Histogram("h", "", nil, WithNativeBuckets(schemaFactor(int(s)), 0)))
+		h := Must(r.Scope().Histogram("h", "", nil, WithNativeBucketFactor(schemaFactor(int(s)))))
 		h.Observe(v)
 		ls := nativeOf(h)
 		var zero uint64

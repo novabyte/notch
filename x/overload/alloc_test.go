@@ -107,7 +107,7 @@ func TestObserveAllocations(t *testing.T) {
 	wait := notch.Must(reg.Scope().Histogram("wait_seconds", "", notch.DefaultBuckets()))
 	workers := notch.Must(reg.Scope().IntGauge("workers", ""))
 	active := notch.Must(reg.Scope().IntGauge("http_server_active_requests", ""))
-	native := notch.Must(reg.Scope().Tagged(notch.Labels{"pool": "db"}).HistogramVec("queue_wait_seconds", "", []string{"queue"}, nil, notch.WithNativeBuckets(0, 4)))
+	native := notch.Must(reg.Scope().Tagged(notch.Labels{"pool": "db"}).HistogramVec("queue_wait_seconds", "", []string{"queue"}, nil, notch.WithNativeMaxBuckets(4)))
 	nativeValues := []float64{1e-4, 0.003, 0.1, 2, 50, -1, 0}
 	observeNative := func() {
 		for _, v := range nativeValues {

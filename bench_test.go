@@ -21,7 +21,7 @@ import (
 func BenchmarkCounter(b *testing.B) {
 	r := NewRegistry()
 	c := Must(r.Scope().Counter("c_total", ""))
-	cs := Must(r.Scope().Counter("cs_total", "", WithStripes(0)))
+	cs := Must(r.Scope().Counter("cs_total", "", WithAutoStripes()))
 	b.Run("Inc", func(b *testing.B) {
 		for b.Loop() {
 			c.Inc()
@@ -46,7 +46,7 @@ func BenchmarkCounter(b *testing.B) {
 func BenchmarkFloatCounter(b *testing.B) {
 	r := NewRegistry()
 	c := Must(r.Scope().FloatCounter("c_total", ""))
-	cs := Must(r.Scope().FloatCounter("cs_total", "", WithStripes(0)))
+	cs := Must(r.Scope().FloatCounter("cs_total", "", WithAutoStripes()))
 	b.Run("Add", func(b *testing.B) {
 		for b.Loop() {
 			c.Add(0.5)
@@ -103,23 +103,21 @@ func latencies(n int) []float64 {
 func BenchmarkHistogram(b *testing.B) {
 	r := NewRegistry()
 	h := Must(r.Scope().Histogram("h", "", DefaultBuckets()))
-	hu := Must(r.Scope().Histogram("hu", "", DefaultBuckets(), WithStripes(1)))
-	hn := Must(r.Scope().Histogram("hn", "", nil, WithNativeBuckets(0, 0)))
-	hnu := Must(r.Scope().Histogram("hnu", "", nil, WithNativeBuckets(0, 0), WithStripes(1)))
-	hb := Must(r.Scope().Histogram("hb", "", DefaultBuckets(), WithNativeBuckets(0, 0), WithStripes(1)))
-	hnr := Must(r.Scope().Histogram("hnr", "", nil, WithNativeBuckets(0, 0), WithNativeReset(time.Hour)))
+	hu := Must(r.Scope().Histogram("hu", "", DefaultBuckets(), WithoutStripes()))
+	hn := Must(r.Scope().Histogram("hn", "", nil, WithNativeBuckets()))
+	hnu := Must(r.Scope().Histogram("hnu", "", nil, WithNativeBuckets(), WithoutStripes()))
+	hb := Must(r.Scope().Histogram("hb", "", DefaultBuckets(), WithNativeBuckets(), WithoutStripes()))
 	hl := Must(r.Scope().HistogramVec("hl", "", []string{"route"}, DefaultBuckets())).With("/")
 	values := latencies(1 << 16)
 	for _, v := range values {
 		hn.Observe(v)
 		hnu.Observe(v)
 		hb.Observe(v)
-		hnr.Observe(v)
 	}
 	for _, tc := range []struct {
 		name string
 		h    *Histogram
-	}{{"", h}, {"Unstriped", hu}, {"Native", hn}, {"NativeUnstriped", hnu}, {"Both", hb}, {"NativeReset", hnr}, {"Labeled", hl}} {
+	}{{"", h}, {"Unstriped", hu}, {"Native", hn}, {"NativeUnstriped", hnu}, {"Both", hb}, {"Labeled", hl}} {
 		b.Run("Observe"+tc.name, func(b *testing.B) {
 			i := 0
 			for b.Loop() {
@@ -315,10 +313,10 @@ func BenchmarkSweepHuge(b *testing.B) {
 		v.With(fmt.Sprintf("/svc/Method%d", i/10), fmt.Sprint(200+i%10))
 	}
 	f := v.v.fam
-	f.sweep(r.now())
+	f.sweep()
 	b.Run("Quiet", func(b *testing.B) {
 		for b.Loop() {
-			f.sweep(r.now())
+			f.sweep()
 		}
 	})
 	b.Run("Churn", func(b *testing.B) {
@@ -344,7 +342,7 @@ func BenchmarkSweepHuge(b *testing.B) {
 			}
 		}()
 		for b.Loop() {
-			f.sweep(r.now())
+			f.sweep()
 			b.StopTimer()
 			time.Sleep(time.Millisecond)
 			b.StartTimer()

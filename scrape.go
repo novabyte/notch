@@ -5,6 +5,7 @@ package notch
 
 import (
 	"context"
+	"math"
 	"slices"
 	"time"
 
@@ -21,6 +22,49 @@ func (r *Registry) scrapeContext(ctx context.Context, fn func(f *family, list []
 	return r.scrapeFamilies(ctx, nil, nil, fn)
 }
 
+func acquireSlot(ctx context.Context, slot chan struct{}) bool {
+	// Done may allocate, so a scrape that doesn't wait doesn't call it.
+	select {
+	case slot <- struct{}{}:
+		return true
+	default:
+		select {
+		case slot <- struct{}{}:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+func (r *Registry) runOnCollect(ctx context.Context, fn func(context.Context)) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			r.reportCallbackPanic("", rec)
+		}
+	}()
+	fn(ctx)
+}
+
+func (r *Registry) evalScalarFunc(ctx context.Context, f *family, s *series) (v float64, ok bool) {
+	p := s.extra.more.fn.Load()
+	if p == nil {
+		return 0, false
+	}
+	defer func() {
+		if rec := recover(); rec != nil {
+			r.reportCallbackPanic(f.name, rec)
+			ok = false
+		}
+	}()
+	v = (*p)(ctx)
+	if f.kind == kindCounterFunc && (v < 0 || math.IsNaN(v)) {
+		r.invalidSamples.Add(1)
+		return 0, false
+	}
+	return v, true
+}
+
 // scrapeFamilies is the scrape every format goes through. An export can
 // also stop once the scrape is underway (see link.CollectUntil). If want
 // isn't nil, it calls fn only for the families whose names want accepts,
@@ -28,35 +72,77 @@ func (r *Registry) scrapeContext(ctx context.Context, fn func(f *family, list []
 // function, and doesn't count as a scrape (see link.CollectNamed).
 func (r *Registry) scrapeFamilies(ctx context.Context, stop func() bool, want func(string) bool, fn func(f *family, list []*series)) bool {
 	r.mustInit()
-	// Done may allocate, so a scrape that doesn't wait doesn't call it.
-	select {
-	case r.scrapeSlot <- struct{}{}:
-	default:
-		select {
-		case r.scrapeSlot <- struct{}{}:
-		case <-ctx.Done():
+	if r.discard {
+		return ctx.Err() == nil
+	}
+	var start int64
+	if want == nil {
+		if !acquireSlot(ctx, r.collectSlot) {
+			return false
+		}
+		defer func() { <-r.collectSlot }()
+		if ctx.Err() != nil {
+			return false
+		}
+		if r.timeScrapes.Load() {
+			start = r.now()
+			defer r.countScrape(start)
+		}
+		r.mu.Lock()
+		hooks := r.hooks
+		r.mu.Unlock()
+		for _, h := range hooks {
+			if stop != nil && stop() {
+				return false
+			}
+			if h.collect != nil {
+				r.runOnCollect(ctx, h.collect)
+			}
+		}
+		if stop != nil && stop() {
 			return false
 		}
 	}
-	defer func() { <-r.scrapeSlot }()
-	if ctx.Err() != nil {
-		return false
+
+	if want == nil {
+		r.scrapeSlot <- struct{}{}
+		defer func() { <-r.scrapeSlot }()
+	} else {
+		if !acquireSlot(ctx, r.scrapeSlot) {
+			return false
+		}
+		defer func() { <-r.scrapeSlot }()
+		if ctx.Err() != nil {
+			return false
+		}
 	}
-	if want == nil && r.timeScrapes.Load() {
-		defer r.countScrape(r.now())
-	}
+	r.resyncWall()
 
 	r.mu.Lock()
 	hooks := r.hooks
 	r.mu.Unlock()
+	var skipped []*family
+	defer func() {
+		for _, f := range skipped {
+			f.skipScrape = false
+		}
+	}()
 	for _, h := range hooks {
 		if stop != nil && stop() {
 			return false
 		}
-		switch {
-		case want == nil:
-			h.run(ctx)
-		case h.update != nil && slices.ContainsFunc(h.families, want):
+		if h.collect != nil {
+			continue
+		}
+		if want != nil && !slices.ContainsFunc(h.families, want) {
+			continue
+		}
+		if h.updateCtx != nil {
+			if h.updateCtx(ctx) && h.fam != nil && !h.fam.skipScrape {
+				h.fam.skipScrape = true
+				skipped = append(skipped, h.fam)
+			}
+		} else if h.update != nil {
 			h.update()
 		}
 	}
@@ -75,7 +161,6 @@ func (r *Registry) scrapeFamilies(ctx context.Context, stop func() bool, want fu
 		clear(r.fams)
 		clear(r.shown[:shown])
 	}()
-	now := r.now()
 	for _, f := range r.fams {
 		if stop != nil && stop() {
 			return false
@@ -83,8 +168,11 @@ func (r *Registry) scrapeFamilies(ctx context.Context, stop func() bool, want fu
 		if want != nil && !want(f.name) {
 			continue
 		}
+		if f.skipScrape {
+			continue
+		}
 		if f.idle > 0 {
-			f.sweep(now)
+			f.sweep()
 		}
 		// mayHide is set before a hidden series is added, so loading it
 		// after listing the series sees it for every hidden one. A hidden
@@ -99,6 +187,35 @@ func (r *Registry) scrapeFamilies(ctx context.Context, stop func() bool, want fu
 			}
 			list = r.shown
 			shown = max(shown, len(list))
+		}
+		if (f.kind == kindCounterFunc || f.kind == kindGaugeFunc) && len(list) > 0 {
+			// Scalar CounterFunc/GaugeFunc series carry extra.more; VecFunc
+			// series already have their values in series.bits.
+			hasScalar := false
+			for _, s := range list {
+				if s.extra != nil && s.extra.more != nil {
+					hasScalar = true
+					break
+				}
+			}
+			if hasScalar {
+				r.shown = r.shown[:0]
+				for _, s := range list {
+					if stop != nil && stop() {
+						return false
+					}
+					if s.extra != nil && s.extra.more != nil {
+						v, ok := r.evalScalarFunc(ctx, f, s)
+						if !ok {
+							continue
+						}
+						s.bits.Store(math.Float64bits(v))
+					}
+					r.shown = append(r.shown, s)
+				}
+				list = r.shown
+				shown = max(shown, len(list))
+			}
 		}
 		if len(list) > 0 {
 			fn(f, list)
@@ -117,9 +234,6 @@ func (r *Registry) collect(ctx context.Context, stop func() bool, want func(stri
 				return
 			}
 			f.fillSeries(ls, s)
-			if lf.Func && stop != nil && stop() {
-				return
-			}
 			v.Series(ls)
 		}
 	})
@@ -160,10 +274,8 @@ func (f *family) fillSeries(ls *link.Series, s *series) {
 	case kindIntGauge:
 		ls.Int = s.intGauge().Value()
 	case kindCounterFunc, kindGaugeFunc:
-		ls.Float = s.extra.more.fn()
+		ls.Float = math.Float64frombits(s.bits.Load())
 	case kindHistogram:
-		// A reset changes the counts and the created time of a histogram
-		// with native buckets, so readNative reads them together.
 		if f.hasNative {
 			s.readNative(ls)
 			break

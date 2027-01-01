@@ -496,7 +496,7 @@ func NewThrottle(scope *notch.Scope, cfg ThrottleConfig) (*Throttle, error) {
 // which conflict with another throttle's. Its gauges are funcs too, and
 // its other series are in vecs, so that Close removes every series.
 func (th *Throttle) register(scope *notch.Scope) error {
-	remove, err := scope.CounterVecFunc("overload_admitted_total", "Requests the throttle admitted.", []string{"priority"}, func(v *notch.Values) {
+	remove, err := scope.CounterVecFunc("overload_admitted_total", "Requests the throttle admitted.", []string{"priority"}, func(_ context.Context, v *notch.Values) {
 		for p := range th.admitted {
 			v.Set(float64(th.admitted[p].load()), priorityNames[p])
 		}
@@ -509,7 +509,7 @@ func (th *Throttle) register(scope *notch.Scope) error {
 	if th.cfg.DryRun {
 		shedName, shedHelp = "overload_would_shed_total", "Requests the throttle would have shed, in a dry run."
 	}
-	remove, err = scope.CounterVecFunc(shedName, shedHelp, []string{"priority", "reason"}, func(v *notch.Values) {
+	remove, err = scope.CounterVecFunc(shedName, shedHelp, []string{"priority", "reason"}, func(_ context.Context, v *notch.Values) {
 		for p := range th.shed {
 			for r := range th.shed[p] {
 				v.Set(float64(th.shed[p][r].load()), priorityNames[p], reasonNames[r])
@@ -520,7 +520,7 @@ func (th *Throttle) register(scope *notch.Scope) error {
 		return err
 	}
 	th.remove = append(th.remove, remove)
-	remove, err = scope.CounterFunc("overload_step_panics_total", "Steps of the throttle that panicked, after which it stopped limiting.", func() float64 {
+	remove, err = scope.CounterFunc("overload_step_panics_total", "Steps of the throttle that panicked, after which it stopped limiting.", func(context.Context) float64 {
 		return float64(th.panics.Load())
 	})
 	if err != nil {
@@ -529,19 +529,19 @@ func (th *Throttle) register(scope *notch.Scope) error {
 	th.remove = append(th.remove, remove)
 	for _, g := range []struct {
 		name, help string
-		fn         func() float64
+		fn         func(context.Context) float64
 	}{
-		{"overload_limit", "Requests per second the throttle admits, +Inf while it doesn't limit them.", th.Limit},
-		{"overload_capacity", "The server's capacity the throttle remembers, in requests per second, 0 without one.", func() float64 {
+		{"overload_limit", "Requests per second the throttle admits, +Inf while it doesn't limit them.", func(context.Context) float64 { return th.Limit() }},
+		{"overload_capacity", "The server's capacity the throttle remembers, in requests per second, 0 without one.", func(context.Context) float64 {
 			return math.Float64frombits(th.capacityBits.Load())
 		}},
-		{"overload_client_share", "Requests per second the throttle admits from each client, +Inf while it doesn't cap them.", func() float64 {
+		{"overload_client_share", "Requests per second the throttle admits from each client, +Inf while it doesn't cap them.", func(context.Context) float64 {
 			return math.Float64frombits(th.clients.share.Load())
 		}},
-		{"overload_clients", "Clients the throttle tracks for fairness.", func() float64 {
+		{"overload_clients", "Clients the throttle tracks for fairness.", func(context.Context) float64 {
 			return float64(th.clients.n.Load())
 		}},
-		{"overload_throughput_unresolved", "1 while the throttle's throughput signal names a metric the registry doesn't have, 0 otherwise.", func() float64 {
+		{"overload_throughput_unresolved", "1 while the throttle's throughput signal names a metric the registry doesn't have, 0 otherwise.", func(context.Context) float64 {
 			return b2f(th.tputUnresolved.Load())
 		}},
 	} {
@@ -557,7 +557,7 @@ func (th *Throttle) register(scope *notch.Scope) error {
 			Help:    "Time the throttle's steps took.",
 			Vec:     true,
 			Bounds:  stepBuckets,
-			Options: []any{notch.WithUnit("seconds"), notch.WithStripes(1)},
+			Options: []any{notch.WithUnit("seconds"), notch.WithoutStripes()},
 		},
 		{
 			Kind:       link.Gauge,

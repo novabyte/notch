@@ -14,35 +14,41 @@ import (
 )
 
 func TestStripes(t *testing.T) {
-	for _, tc := range []struct{ n, want int }{{-1, autoStripes}, {0, autoStripes}, {1, 0}, {2, 2}, {3, 4}, {9, 16}, {1000, maxStripes}} {
+	for _, n := range []int{-1, 0, 1} {
+		if _, err := applyOptions([]Option{WithStripes(n)}, kindCounter, false, 0); !errors.Is(err, ErrInvalid) {
+			t.Errorf("WithStripes(%d) = %v, want ErrInvalid", n, err)
+		}
+	}
+	for _, tc := range []struct{ n, want int }{{2, 2}, {3, 4}, {9, 16}, {1000, maxStripes}} {
 		o, err := applyOptions([]Option{WithStripes(tc.n)}, kindCounter, false, 0)
 		if err != nil || o.stripes != tc.want {
 			t.Errorf("WithStripes(%d) = %d, %v, want %d", tc.n, o.stripes, err, tc.want)
 		}
 	}
-	// Histograms are striped unless the option says otherwise; counters
-	// aren't.
+	// Histograms are striped unless WithoutStripes is given; counters aren't.
 	for _, tc := range []struct {
 		k    kind
 		opts []Option
 		want int
 	}{
 		{kindHistogram, nil, autoStripes},
-		{kindHistogram, []Option{WithStripes(0)}, autoStripes},
-		{kindHistogram, []Option{WithStripes(1)}, 0},
+		{kindHistogram, []Option{WithAutoStripes()}, autoStripes},
+		{kindHistogram, []Option{WithoutStripes()}, 0},
 		{kindHistogram, []Option{WithStripes(4)}, 4},
 		{kindCounter, nil, 0},
+		{kindCounter, []Option{WithAutoStripes()}, autoStripes},
+		{kindCounter, []Option{WithoutStripes()}, 0},
 		{kindFloatCounter, nil, 0},
-		{kindGauge, []Option{WithStripes(1)}, 0},
+		{kindGauge, []Option{WithoutStripes()}, 0},
 	} {
 		if o, err := applyOptions(tc.opts, tc.k, false, 0); err != nil || o.stripes != tc.want {
 			t.Errorf("%s with %d options: stripes %d, %v, want %d", tc.k, len(tc.opts), o.stripes, err, tc.want)
 		}
 	}
 	for _, tc := range []struct{ stripes, want int }{{0, 1}, {2, 2}, {maxStripes, maxStripes}} {
-		for _, labeled := range []bool{false, true} {
-			if got := stripeCount(tc.stripes, labeled); got != tc.want {
-				t.Errorf("stripeCount(%d, %v) = %d, want %d", tc.stripes, labeled, got, tc.want)
+		for _, vec := range []bool{false, true} {
+			if got := stripeCount(tc.stripes, vec); got != tc.want {
+				t.Errorf("stripeCount(%d, %v) = %d, want %d", tc.stripes, vec, got, tc.want)
 			}
 		}
 	}
@@ -53,14 +59,15 @@ func TestStripes(t *testing.T) {
 	if n := stripeCount(autoStripes, true); n < 1 || n > maxAutoStripesLabeled || n&(n-1) != 0 || n < min(procs, maxAutoStripesLabeled) {
 		t.Errorf("stripeCount(autoStripes, true) = %d with GOMAXPROCS %d", n, procs)
 	}
-	// A family with labels, constant or variable, picks fewer stripes.
+	// Only families with variable labels pick fewer auto stripes; tagged
+	// scalar histograms get full auto stripes.
 	sr := NewRegistry()
 	for _, tc := range []struct {
 		f    *family
 		want int
 	}{
 		{seriesOf(Must(sr.Scope().Histogram("plain", "", []float64{}))).fam, stripeCount(autoStripes, false)},
-		{seriesOf(Must(sr.Scope().Tagged(Labels{"a": "b"}).Histogram("tagged", "", []float64{}))).fam, stripeCount(autoStripes, true)},
+		{seriesOf(Must(sr.Scope().Tagged(Labels{"a": "b"}).Histogram("tagged", "", []float64{}))).fam, stripeCount(autoStripes, false)},
 		{seriesOf(Must(sr.Scope().HistogramVec("vec", "", []string{"a"}, []float64{})).With("b")).fam, stripeCount(autoStripes, true)},
 		{seriesOf(Must(sr.Scope().HistogramVec("vec16", "", []string{"a"}, []float64{}, WithStripes(16))).With("b")).fam, 16},
 	} {
@@ -120,11 +127,12 @@ func TestStripedHistogram(t *testing.T) {
 
 // TestStripesIdentity checks that stripes aren't part of a family's
 // identity: the first registration sets them, and later ones with other
-// stripes get the same family, but a collector can't use a striped one.
+// stripes get the same family, while collectors cannot share application
+// families at all.
 func TestStripesIdentity(t *testing.T) {
 	r := NewRegistry()
 	a := Must(r.Scope().Counter("a_total", "", WithStripes(4)))
-	if Must(r.Scope().Counter("a_total", "")) != a || Must(r.Scope().Counter("a_total", "", WithStripes(1))) != a {
+	if Must(r.Scope().Counter("a_total", "")) != a || Must(r.Scope().Counter("a_total", "", WithoutStripes())) != a {
 		t.Error("registering a striped counter again without stripes gave another counter")
 	}
 	if a.s.fam.nstripes != 4 {
@@ -133,29 +141,29 @@ func TestStripesIdentity(t *testing.T) {
 	if Must(r.Scope().Counter("b_total", "")) != Must(r.Scope().Counter("b_total", "", WithStripes(8))) {
 		t.Error("registering a counter again with stripes gave another counter")
 	}
-	if u := Must(r.Scope().Histogram("u", "", []float64{}, WithStripes(1))); u.s.fam.nstripes != 1 || len(u.s.cells) != 2 {
-		t.Errorf("WithStripes(1) histogram: %d stripes, %d words, want 1 and 2", u.s.fam.nstripes, len(u.s.cells))
+	if u := Must(r.Scope().Histogram("u", "", []float64{}, WithoutStripes())); u.s.fam.nstripes != 1 || len(u.s.cells) != 2 {
+		t.Errorf("WithoutStripes histogram: %d stripes, %d words, want 1 and 2", u.s.fam.nstripes, len(u.s.cells))
 	}
 	h := Must(r.Scope().Histogram("h", "", []float64{}))
 	prev := runtime.GOMAXPROCS(runtime.GOMAXPROCS(0) + 3)
 	defer runtime.GOMAXPROCS(prev)
-	for _, n := range []int{0, 1, 2} {
-		if Must(r.Scope().Histogram("h", "", []float64{}, WithStripes(n))) != h {
-			t.Errorf("WithStripes(%d) after the default stripes gave another histogram", n)
+	for _, opt := range []Option{WithAutoStripes(), WithoutStripes(), WithStripes(2)} {
+		if Must(r.Scope().Histogram("h", "", []float64{}, opt)) != h {
+			t.Error("reregistering histogram with another striping option gave another histogram")
 		}
 	}
 	_, err := link.AddCollector(r.Scope(), "c", nil, func(reg link.Registrar) (func(), error) {
 		_, err := reg([]link.Metric{{Kind: link.Counter, Name: "a_total"}})
 		return nil, err
 	})
-	if !errors.Is(err, ErrConflict) || !strings.HasSuffix(err.Error(), "stripes 4, which a collector can't use") {
-		t.Errorf("a collector registering a striped counter: %v", err)
+	if !errors.Is(err, ErrConflict) {
+		t.Errorf("a collector registering an application counter: %v, want ErrConflict", err)
 	}
 	_, err = link.AddCollector(r.Scope(), "c", nil, func(reg link.Registrar) (func(), error) {
 		_, regErr := reg([]link.Metric{{Kind: link.Histogram, Name: "h", Bounds: []float64{}}})
 		return nil, regErr
 	})
-	if !errors.Is(err, ErrConflict) || !strings.HasSuffix(err.Error(), "stripes auto, which a collector can't use") {
-		t.Errorf("a collector registering a histogram with the default stripes: %v", err)
+	if !errors.Is(err, ErrConflict) {
+		t.Errorf("a collector registering an application histogram: %v, want ErrConflict", err)
 	}
 }

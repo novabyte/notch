@@ -4,6 +4,7 @@
 package notch
 
 import (
+	"context"
 	"hash/maphash"
 	"slices"
 	"strings"
@@ -81,12 +82,11 @@ type desc struct {
 	bounds []float64
 	options
 	// collector is set if a collector registered the family, which
-	// requires unstriped series. Registrations don't compare it, and a
-	// family keeps the value of the registration that created it.
+	// requires unstriped series and cannot share a family with application
+	// metrics.
 	collector bool
 	// noStart is set if a collector registered the family with
-	// link.Metric.NoStart. Registrations don't compare it, and a family
-	// keeps the value of the registration that created it.
+	// link.Metric.NoStart.
 	noStart bool
 }
 
@@ -173,9 +173,10 @@ type family struct {
 	nstripes   int // cells per series of a counter or histogram, 1 if unstriped
 	histStride int // words per histogram stripe: the bucket counts, the sum, nativeWords if native, padding
 	// overflows counts the lookups that got the overflow series. It's set
-	// if the family has a max series, on a cache line of its own, so that
-	// counting doesn't slow down lookups of other series.
-	overflows *paddedCount
+	// on every family with variable labels, on a cache line of its own, so
+	// that counting doesn't slow down lookups of other series.
+	overflows        *paddedCount
+	overflowNotified atomic.Bool
 	// sweeps is set in a family with an idle timeout.
 	sweeps *sweepState
 
@@ -186,8 +187,9 @@ type family struct {
 	// detached holds the idle series removed from index that may still be
 	// referenced by handles, so updating a handle, or asking for its label
 	// values again, gets the same series back. A hash without series has
-	// no entry.
-	detached map[uint64][]weak.Pointer[series]
+	// no entry. detachedPeak tracks the peak key count for map compaction.
+	detached     map[uint64][]weak.Pointer[series]
+	detachedPeak int
 	// live counts the series in index, except overflow series.
 	live atomic.Int64
 	// changes holds the series linked to or unlinked from index since the
@@ -198,14 +200,18 @@ type family struct {
 	// that scrapes check flagHidden only in such families.
 	mayHide atomic.Bool
 	// unlinked is set once a series was unlinked since the last listing
-	// (see track). It's guarded by mu.
-	unlinked bool
+	// (see track), and unlinkedCount counts unlinks since the last
+	// compaction of changes. Both are guarded by mu.
+	unlinked      bool
+	unlinkedCount int
 	// expired counts the series sweep removed.
 	expired atomic.Uint64
 
-	// sorted holds the series sorted by labels, with flagListed set. Only
-	// scrapes use it, under the registry's scrape slot.
-	sorted []*series
+	// sorted holds the series sorted by labels, with flagListed set.
+	// skipScrape omits the family from the current scrape after a callback
+	// panic. Both are only touched under the registry's scrape slot.
+	sorted     []*series
+	skipScrape bool
 
 	// Rendered once at registration.
 	//
@@ -227,8 +233,8 @@ type family struct {
 }
 
 func newFamily(r *Registry, d *desc) *family {
-	f := &family{desc: *d, reg: r, nstripes: stripeCount(d.stripes, len(d.labelNames) > 0)}
-	if d.maxSeries > 0 {
+	f := &family{desc: *d, reg: r, nstripes: stripeCount(d.stripes, d.vec())}
+	if d.vec() && !r.discard {
 		f.overflows = new(paddedCount)
 	}
 	if d.idle > 0 {
@@ -240,7 +246,7 @@ func newFamily(r *Registry, d *desc) *family {
 		if d.hasNative {
 			f.histStride += nativeWords
 		}
-		if f.nstripes > 1 {
+		if f.nstripes > 1 || d.exemplars {
 			f.histStride = (f.histStride + cellWords - 1) / cellWords * cellWords
 		}
 	}
@@ -320,7 +326,7 @@ func validValues(vv []string) (valid []string, changed bool) {
 
 // get returns the series with the hash h and the label values cv and vv,
 // creating it if needed. See create.
-func (f *family) get(h uint64, cv, vv []string, fn func() float64, overflow bool) (*series, bool) {
+func (f *family) get(h uint64, cv, vv []string, fn func(context.Context) float64, overflow bool) (*series, bool) {
 	if s := f.index.lookup(h, cv, vv); s != nil {
 		return s, false
 	}
@@ -332,6 +338,21 @@ func (f *family) full() bool {
 	return f.maxSeries > 0 && f.live.Load() >= int64(f.maxSeries)
 }
 
+func (f *family) recordOverflow() {
+	if f.overflows != nil {
+		f.overflows.Add(1)
+	}
+	if fn := f.reg.onOverflow; fn != nil && !f.overflowNotified.Load() && f.overflowNotified.CompareAndSwap(false, true) {
+		fn(f.name)
+	}
+}
+
+func (f *family) overflowSeries(overflowHash uint64, cv []string) *series {
+	f.recordOverflow()
+	s, _ := f.get(overflowHash, cv, f.overflowValues[len(cv):], nil, true)
+	return s
+}
+
 // create returns the series with the hash h and the label values cv and
 // vv, creating it, or bringing it back if it was detached, if needed. It
 // returns nil if the family is full, unless overflow is set, which marks a
@@ -339,7 +360,7 @@ func (f *family) full() bool {
 // brings a detached series back into a full family (see reattach), so
 // label values received from outside can't exceed the cap. fn is stored
 // in a created series, and isNew reports whether this call created it.
-func (f *family) create(h uint64, cv, vv []string, fn func() float64, overflow bool) (s *series, isNew bool) {
+func (f *family) create(h uint64, cv, vv []string, fn func(context.Context) float64, overflow bool) (s *series, isNew bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if s = f.index.lookup(h, cv, vv); s != nil {
@@ -379,15 +400,30 @@ func (f *family) getHidden(h uint64, cv []string) (s *series, isNew bool) {
 	return s, true
 }
 
-func (f *family) newSeries(h uint64, cv, vv []string, fn func() float64, overflow bool) *series {
+func (f *family) newSeries(h uint64, cv, vv []string, fn func(context.Context) float64, overflow bool) *series {
 	s := &series{fam: f, hash: h, created: f.reg.now()}
+	if f.reg.discard {
+		flags := flagDiscard
+		if overflow {
+			flags |= flagOverflow
+		}
+		s.flags.Store(flags)
+		if len(cv) > 0 || len(vv) > 0 {
+			values := make([]string, 0, len(cv)+len(vv))
+			s.values = append(append(values, cv...), vv...)
+		}
+		return s
+	}
 	switch {
 	case f.hasNative:
 		s.extra = &newNativeBuckets(f.nativeSchema).seriesExtra
 	case f.idle > 0 || fn != nil:
 		s.extra = new(seriesExtra)
 		if fn != nil {
-			s.extra.more = &extraMore{fn: fn}
+			m := &extraMore{}
+			holder := fn
+			m.fn.Store(&holder)
+			s.extra.more = m
 		}
 	}
 	if s.extra != nil {
@@ -408,8 +444,10 @@ func (f *family) newSeries(h uint64, cv, vv []string, fn func() float64, overflo
 		s.cells = alignedCells(f.nstripes*cellWords, ex)
 	case f.nstripes > 1 && f.kind == kindHistogram:
 		s.cells = alignedCells(f.nstripes*f.histStride, ex)
+	case f.kind == kindHistogram && ex > 0:
+		s.cells = alignedCells(f.histStride, ex)
 	case f.kind == kindHistogram:
-		s.cells = make([]atomic.Uint64, f.histStride, f.histStride+ex)
+		s.cells = make([]atomic.Uint64, f.histStride)
 	case ex > 0 && (f.kind == kindCounter || f.kind == kindFloatCounter):
 		s.cells = make([]atomic.Uint64, 0, ex)
 	}
@@ -422,11 +460,19 @@ func (f *family) newSeries(h uint64, cv, vv []string, fn func() float64, overflo
 // series' rendered labels if it's in them, as it is unless it needed
 // escaping, and the others are sliced from one new string.
 func ownValues(values []string, labels string) {
+	var stack [8]bool
+	escaped := stack[:0]
+	if len(values) <= len(stack) {
+		escaped = stack[:len(values)]
+	} else {
+		escaped = make([]bool, len(values))
+	}
 	rest := 0
 	for i, v := range values {
 		if j := strings.Index(labels, v); j >= 0 {
 			values[i] = labels[j : j+len(v)]
 		} else {
+			escaped[i] = true
 			rest += len(v)
 		}
 	}
@@ -435,14 +481,14 @@ func ownValues(values []string, labels string) {
 	}
 	var b strings.Builder
 	b.Grow(rest)
-	for _, v := range values {
-		if !strings.Contains(labels, v) {
+	for i, v := range values {
+		if escaped[i] {
 			b.WriteString(v)
 		}
 	}
 	joined := b.String()
 	for i, v := range values {
-		if !strings.Contains(labels, v) {
+		if escaped[i] {
 			values[i] = joined[:len(v)]
 			joined = joined[len(v):]
 		}
@@ -469,8 +515,15 @@ func (f *family) unlink(s *series) {
 	f.index.remove(s)
 	s.set(flagLinked, false)
 	f.unlinked = true
+	f.unlinkedCount++
 	if !s.is(flagOverflow) {
 		f.live.Add(-1)
+	}
+	if f.index.n == 0 {
+		if !f.reg.discard {
+			f.changes.Store(&relistAll)
+		}
+		return
 	}
 	if s.is(flagListed) {
 		f.track(s)
@@ -498,10 +551,26 @@ func (f *family) setDetached(h uint64, ws []weak.Pointer[series]) {
 		delete(f.detached, h)
 		if len(f.detached) == 0 {
 			f.detached = nil
+			f.detachedPeak = 0
 		}
 	} else {
 		f.detached[h] = ws
+		if len(f.detached) > f.detachedPeak {
+			f.detachedPeak = len(f.detached)
+		}
 	}
+}
+
+func (f *family) compactDetached() {
+	if f.detached == nil || f.detachedPeak < largeSeriesList || len(f.detached) > f.detachedPeak/8 {
+		return
+	}
+	m := make(map[uint64][]weak.Pointer[series], len(f.detached))
+	for h, ws := range f.detached {
+		m[h] = ws
+	}
+	f.detached = m
+	f.detachedPeak = len(m)
 }
 
 // reattach puts a detached series that was updated back into its family,
@@ -513,9 +582,13 @@ func (f *family) reattach(s *series) {
 		return
 	}
 	wp := weak.Make(s)
-	f.setDetached(s.hash, slices.DeleteFunc(f.detached[s.hash], func(w weak.Pointer[series]) bool {
-		return w == wp
-	}))
+	ws := f.detached[s.hash]
+	i := slices.Index(ws, wp)
+	if i < 0 {
+		return
+	}
+	f.setDetached(s.hash, slices.Delete(ws, i, i+1))
+	s.touched.Store(1)
 	s.set(flagDetached, false)
 	f.link(s)
 }

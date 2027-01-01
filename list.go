@@ -34,8 +34,9 @@ func (f *family) track(s *series) {
 	case p == nil:
 		f.changes.Store(&[]*series{s})
 		return
-	case len(*p) == cap(*p) && f.unlinked:
+	case len(*p) == cap(*p) && f.unlinkedCount >= max(1, cap(*p)/4):
 		*p = slices.DeleteFunc(*p, (*series).settled)
+		f.unlinkedCount = 0
 	}
 	if len(*p) >= f.index.n {
 		f.changes.Store(&relistAll)
@@ -72,6 +73,7 @@ func (f *family) mergeChanges() {
 	p := f.changes.Swap(nil)
 	unlinked := f.unlinked
 	f.unlinked = false
+	f.unlinkedCount = 0
 	f.mu.Unlock()
 	if p == &relistAll {
 		f.listAll()
@@ -159,6 +161,7 @@ func (f *family) listAll() {
 	f.mu.Lock()
 	f.changes.Store(nil)
 	f.unlinked = false
+	f.unlinkedCount = 0
 	f.index.each(func(s *series) {
 		f.sorted = append(f.sorted, s)
 	})

@@ -14,10 +14,11 @@ import (
 // cumulative _bucket series per bound with an le label, then _sum and
 // _count. WithNativeBuckets adds native buckets, or replaces the classic
 // ones with nil bounds. Its methods are safe for concurrent use and don't
-// allocate, except for an observation of a histogram with native buckets
-// that lands where none of its buckets were yet (see WithNativeBuckets),
-// or that resets it (see WithNativeReset). Histograms come from a Scope or
-// a HistogramVec: the zero value isn't usable.
+// allocate on live series, except for an observation of a histogram with
+// native buckets that lands where none of its buckets were yet (see
+// WithNativeBuckets). Histograms come from a Scope or a HistogramVec: the
+// zero value isn't usable, and a Histogram must not be copied after
+// creation; retain and pass the returned pointer.
 //
 // A scrape reads a series' count and its sum one after the other, while
 // observations go on, so they aren't one snapshot: _count always matches
@@ -37,17 +38,16 @@ type Histogram struct {
 // none of their buckets.
 func (h *Histogram) Observe(v float64) {
 	s := &h.s
+	if s.is(flagDiscard) {
+		return
+	}
 	f := s.fam
 	c := s.cells
 	if f.nstripes > 1 {
 		c = c[stripe(f.nstripes)*f.histStride:]
 	}
 	if f.hasNative {
-		if f.nativeReset > 0 {
-			s.observeReset(c, v)
-		} else {
-			s.observeNative(c, v)
-		}
+		s.observeNative(c, v)
 		return
 	}
 	c[bucket(f.bounds, v)].Add(1)
@@ -60,6 +60,9 @@ func (h *Histogram) Observe(v float64) {
 // exemplars (see WithExemplars) and tc has a trace ID.
 func (h *Histogram) ObserveWithExemplar(v float64, tc TraceContext) {
 	s := &h.s
+	if s.is(flagDiscard) {
+		return
+	}
 	f := s.fam
 	c := s.cells
 	if f.nstripes > 1 {
@@ -67,11 +70,7 @@ func (h *Histogram) ObserveWithExemplar(v float64, tc TraceContext) {
 	}
 	var i int
 	if f.hasNative {
-		if f.nativeReset > 0 {
-			i = s.observeReset(c, v)
-		} else {
-			i = s.observeNative(c, v)
-		}
+		i = s.observeNative(c, v)
 		if len(f.bounds) == 0 {
 			i = nativeExemplarSlot(v)
 		}
@@ -91,18 +90,29 @@ func (h *Histogram) ObserveDuration(d time.Duration) {
 	h.Observe(float64(d) / 1e9)
 }
 
+// ObserveDurationWithExemplar records d in seconds with the trace span tc,
+// using the same conversion as DurationBuckets.
+func (h *Histogram) ObserveDurationWithExemplar(d time.Duration, tc TraceContext) {
+	h.ObserveWithExemplar(float64(d)/1e9, tc)
+}
+
 // ObserveSince records the seconds elapsed since start. It suits a deferred
 // call: defer h.ObserveSince(time.Now()).
 func (h *Histogram) ObserveSince(start time.Time) {
 	h.ObserveDuration(time.Since(start))
 }
 
-// Count returns the number of observations, since the last reset with
-// WithNativeReset.
+// ObserveSinceWithExemplar records the seconds elapsed since start with
+// the trace span tc.
+func (h *Histogram) ObserveSinceWithExemplar(start time.Time, tc TraceContext) {
+	h.ObserveDurationWithExemplar(time.Since(start), tc)
+}
+
+// Count returns the number of observations.
 func (h *Histogram) Count() uint64 {
 	s := &h.s
-	if nt := s.lockReset(); nt != nil {
-		defer nt.mu.Unlock()
+	if s.is(flagDiscard) {
+		return 0
 	}
 	var n uint64
 	for i := range len(s.fam.bounds) + 1 {
@@ -111,12 +121,11 @@ func (h *Histogram) Count() uint64 {
 	return n
 }
 
-// Sum returns the sum of observations, since the last reset with
-// WithNativeReset.
+// Sum returns the sum of observations.
 func (h *Histogram) Sum() float64 {
 	s := &h.s
-	if n := s.lockReset(); n != nil {
-		defer n.mu.Unlock()
+	if s.is(flagDiscard) {
+		return 0
 	}
 	return s.histSum()
 }
@@ -126,6 +135,9 @@ func (h *Histogram) Sum() float64 {
 // kept elsewhere.
 func (h *Histogram) load(counts []uint64, sum float64) {
 	s := &h.s
+	if s.fam.nstripes != 1 {
+		panic("notch: LoadHistogram requires an unstriped histogram")
+	}
 	for i, n := range counts[:len(s.fam.bounds)+1] {
 		s.cells[i].Store(n)
 	}
@@ -168,13 +180,15 @@ func DefaultBuckets() []float64 {
 // LinearBuckets returns count bounds, the first start and each next one
 // width larger. The bounds after the first are computed from their index
 // and rounded to 15 significant digits, so LinearBuckets(0.1, 0.1, 10) ends
-// at 1, not at 0.9999999999999999. It panics if count < 1 or width <= 0.
+// at 1, not at 0.9999999999999999. It panics if count < 1, width <= 0, or
+// start or width isn't finite.
 func LinearBuckets(start, width float64, count int) []float64 {
-	if count < 1 || !(width > 0) {
-		panic("notch: LinearBuckets needs count >= 1 and width > 0")
+	if count < 1 || !(width > 0) || math.IsNaN(start) || math.IsInf(start, 0) || math.IsInf(width, 0) {
+		panic("notch: LinearBuckets needs count >= 1, finite start and finite width > 0")
 	}
 	bounds := make([]float64, count)
-	for i := range count {
+	bounds[0] = start
+	for i := 1; i < count; i++ {
 		bounds[i] = start + float64(i)*width
 	}
 	roundBounds(bounds, count)
@@ -184,14 +198,22 @@ func LinearBuckets(start, width float64, count int) []float64 {
 // ExponentialBuckets returns count bounds, the first start and each next
 // one factor times larger. The bounds after the first are computed from
 // their index and rounded to 15 significant digits, like LinearBuckets. It
-// panics if count < 1, start <= 0 or factor <= 1.
+// panics if count < 1, start <= 0, factor <= 1, or start or factor isn't
+// finite.
 func ExponentialBuckets(start, factor float64, count int) []float64 {
-	if count < 1 || !(start > 0) || !(factor > 1) {
-		panic("notch: ExponentialBuckets needs count >= 1, start > 0 and factor > 1")
+	if count < 1 || !(start > 0) || !(factor > 1) || math.IsInf(start, 0) || math.IsInf(factor, 0) {
+		panic("notch: ExponentialBuckets needs count >= 1, finite start > 0 and finite factor > 1")
 	}
 	bounds := make([]float64, count)
-	for i := range count {
-		bounds[i] = start * math.Pow(factor, float64(i))
+	bounds[0] = start
+	logStart, logFactor := math.Log(start), math.Log(factor)
+	for i := 1; i < count; i++ {
+		p := math.Pow(factor, float64(i))
+		if math.IsInf(p, 1) {
+			bounds[i] = math.Exp(logStart + float64(i)*logFactor)
+		} else {
+			bounds[i] = start * p
+		}
 	}
 	roundBounds(bounds, count)
 	return bounds
@@ -199,15 +221,15 @@ func ExponentialBuckets(start, factor float64, count int) []float64 {
 
 // ExponentialBucketsRange returns count bounds growing by a constant
 // factor from lo to hi. The bounds between lo and hi are rounded to 15
-// significant digits, like LinearBuckets. It panics if count < 2, lo <= 0
-// or hi <= lo.
+// significant digits, like LinearBuckets. It panics if count < 2, lo <= 0,
+// hi <= lo, or lo or hi isn't finite.
 func ExponentialBucketsRange(lo, hi float64, count int) []float64 {
-	if count < 2 || !(lo > 0) || !(hi > lo) {
-		panic("notch: ExponentialBucketsRange needs count >= 2, lo > 0 and hi > lo")
+	if count < 2 || !(lo > 0) || !(hi > lo) || math.IsInf(lo, 0) || math.IsInf(hi, 0) {
+		panic("notch: ExponentialBucketsRange needs count >= 2, finite lo > 0 and finite hi > lo")
 	}
 	bounds := make([]float64, count)
 	bounds[0] = lo
-	if ratio := hi / lo; math.IsInf(ratio, 0) && !math.IsInf(hi, 0) {
+	if ratio := hi / lo; math.IsInf(ratio, 0) {
 		logLo, logHi := math.Log(lo), math.Log(hi)
 		for i := 1; i < count-1; i++ {
 			t := float64(i) / float64(count-1)

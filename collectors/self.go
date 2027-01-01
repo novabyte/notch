@@ -21,7 +21,11 @@ import (
 //   - notch_scrapes_total and notch_scrape_duration_seconds_total, the
 //     scrapes of the registry in every format (the otlp package's exports
 //     included) and the time they took, from the start of the OnCollect
-//     functions to the end of the encoding, without writing the response.
+//     functions to the end of the encoding, without writing the response;
+//   - notch_callback_panics_total, panics recovered from OnCollect and
+//     func callbacks during scrapes;
+//   - notch_invalid_samples_total, counter callback samples omitted
+//     because they were negative or NaN.
 //
 // The per-family metrics have a family label with the family's name.
 // Families without variable labels are left out, since their number of
@@ -46,6 +50,8 @@ func RegisterSelf(s *notch.Scope) error {
 		p.counterVec(&c.expired, "notch_series_expired_total", "Series idle expiry removed from a family.", "family")
 		p.counter(&c.scrapes, "notch_scrapes_total", "Scrapes of the registry in every format.")
 		p.floatCounter(&c.scrapeTime, "notch_scrape_duration_seconds_total", "Time spent in scrapes of the registry, without writing the response.")
+		p.counter(&c.callbackPanics, "notch_callback_panics_total", "Panics recovered from scrape callbacks.")
+		p.counter(&c.invalidSamples, "notch_invalid_samples_total", "Counter callback samples omitted because they were negative or NaN.")
 		if err := p.register(register); err != nil {
 			return nil, err
 		}
@@ -63,12 +69,16 @@ type selfCollector struct {
 	overflows, expired *notch.CounterVec
 	scrapes            *notch.Counter
 	scrapeTime         *notch.FloatCounter
+	callbackPanics     *notch.Counter
+	invalidSamples     *notch.Counter
 }
 
 func (c *selfCollector) update() {
 	link.ReadStats(c.reg, &c.stats)
 	link.SetCounter(c.scrapes, c.stats.Scrapes)
 	link.SetFloatCounter(c.scrapeTime, c.stats.ScrapeTime.Seconds())
+	link.SetCounter(c.callbackPanics, c.stats.CallbackPanics)
+	link.SetCounter(c.invalidSamples, c.stats.InvalidSamples)
 	for _, f := range c.stats.Families {
 		c.series.With(f.Name).Set(float64(f.Series))
 		if f.Capped {

@@ -193,11 +193,19 @@ func newNotchSide(p *program) (*notchSide, error) {
 				s = s.Tagged(labels)
 			}
 			var opts []notch.Option
-			if f.stripes >= 0 {
+			switch {
+			case f.stripes == 0:
+				opts = append(opts, notch.WithAutoStripes())
+			case f.stripes == 1:
+				opts = append(opts, notch.WithoutStripes())
+			case f.stripes >= 2:
 				opts = append(opts, notch.WithStripes(f.stripes))
 			}
 			if f.native {
-				opts = append(opts, notch.WithNativeBuckets(f.notchFactor, nativeMax))
+				opts = append(opts, notch.WithNativeMaxBuckets(nativeMax))
+				if f.notchFactor > 0 {
+					opts = append(opts, notch.WithNativeBucketFactor(f.notchFactor))
+				}
 			}
 			m, err := newNotchMetric(s, f, opts)
 			if err != nil {
@@ -483,8 +491,8 @@ func (c *clientSide) apply(p *program, o *op) bool {
 			m.(prometheus.Counter).Add(float64(o.n))
 		}
 	case kindFloatCounter:
-		if math.IsNaN(o.v) {
-			// Exception floatCounterNaN: notch ignores the increment.
+		if math.IsNaN(o.v) || math.IsInf(o.v, 1) {
+			// Exception floatCounterNonFinite: notch ignores NaN and +Inf increments.
 			return false
 		}
 		m.(prometheus.Counter).Add(o.v)

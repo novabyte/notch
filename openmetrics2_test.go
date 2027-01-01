@@ -92,8 +92,8 @@ func TestOpenMetrics2Spec(t *testing.T) {
 	cpu := Must(r.Scope().FloatCounterVec("process.cpu_seconds_total", "Total user and system CPU time spent in seconds.", []string{"node.name"}, WithUnit("seconds")))
 	reads := Must(r.Scope().CounterVec("foodb.read.errors_total", "The number of errors in the read path for fooDb.", []string{"service.name"}))
 	classic := Must(r.Scope().Histogram("foo_seconds", "", []float64{0, 1e-05, 0.0001, 0.1, 1, 10, 100000, 1e+06, 1e+23, 1.1e+23}))
-	get := Must(r.Scope().HistogramVec("acme_http_request_seconds", "", []string{"path", "method"}, nil, WithNativeBuckets(schemaFactor(7), 0))).With("/api/v1", "GET")
-	both := Must(r.Scope().Histogram("bar_seconds", "", []float64{0.01, 0.1, 1, 10}, WithNativeBuckets(schemaFactor(0), 0), WithExemplars()))
+	get := Must(r.Scope().HistogramVec("acme_http_request_seconds", "", []string{"path", "method"}, nil, WithNativeBucketFactor(schemaFactor(7)))).With("/api/v1", "GET")
+	both := Must(r.Scope().Histogram("bar_seconds", "", []float64{0.01, 0.1, 1, 10}, WithNativeBucketFactor(schemaFactor(0)), WithExemplars()))
 
 	foo.Add(16)
 	at(1520879606_100000000)
@@ -176,7 +176,7 @@ func TestOpenMetrics2Native(t *testing.T) {
 	r := NewRegistry()
 	fakeClock(r)
 	r.startUnixNano = 1_700_000_000_000_000_000
-	h := Must(r.Scope().Histogram("h_seconds", "", nil, WithNativeBuckets(schemaFactor(0), 0)))
+	h := Must(r.Scope().Histogram("h_seconds", "", nil, WithNativeBucketFactor(schemaFactor(0))))
 	for _, v := range []float64{
 		1, 2, 2, 8, 64, 64, 64, // keys 0, 1, 3 and 6: gaps of one and two
 		1 << 20, math.Inf(1), // keys 20 and 1025, spans of their own
@@ -186,13 +186,13 @@ func TestOpenMetrics2Native(t *testing.T) {
 	}
 	// The 8 slots of a histogram with native buckets only keep the latest
 	// exemplar of each range of values (see nativeExemplarSlot).
-	ex := Must(r.Scope().Histogram("ex_seconds", "", nil, WithNativeBuckets(schemaFactor(0), 0), WithExemplars()))
+	ex := Must(r.Scope().Histogram("ex_seconds", "", nil, WithNativeBucketFactor(schemaFactor(0)), WithExemplars()))
 	for _, v := range []float64{20, 300, 1, math.NaN(), 0.1, -2000, 100, 8} {
 		ex.ObserveWithExemplar(v, testTrace(0x01, false))
 	}
-	empty := Must(r.Scope().Histogram("empty_seconds", "", nil, WithNativeBuckets(0, 0)))
+	empty := Must(r.Scope().Histogram("empty_seconds", "", nil, WithNativeBuckets()))
 	empty.Observe(math.NaN())
-	both := Must(r.Scope().Histogram("both_seconds", "", []float64{1}, WithNativeBuckets(schemaFactor(-4), 0)))
+	both := Must(r.Scope().Histogram("both_seconds", "", []float64{1}, WithNativeBucketFactor(schemaFactor(-4))))
 	both.Observe(math.NaN())
 	both.Observe(0.5)
 

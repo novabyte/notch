@@ -49,10 +49,6 @@ const (
 	nativeWords   = 5
 
 	hotBit = 1 << 63
-	// closedBit is set in the started words while a reset runs, in a
-	// family with WithNativeReset, whose observations all count themselves
-	// started and done (see observeReset).
-	closedBit = 1 << 62
 )
 
 // nativeBounds are the bounds of the fraction of math.Frexp for each
@@ -318,38 +314,6 @@ func (t *chunkTable) fill() {
 	}
 }
 
-// clear zeroes the chunks of t, which nothing adds to, and returns a table
-// of those that counted something, or nil if none did: it drops the
-// others, where observations likely won't land again. It returns t if
-// every chunk counted something, so it allocates only if it drops one.
-func (t *chunkTable) clear() *chunkTable {
-	var kept []chunkSlot
-	for i, sl := range t.sorted {
-		used := false
-		for j := range sl.c {
-			if sl.c[j].Load() != 0 {
-				sl.c[j].Store(0)
-				used = true
-			}
-		}
-		switch {
-		case !used && kept == nil:
-			kept = append(make([]chunkSlot, 0, len(t.sorted)-1), t.sorted[:i]...)
-		case used && kept != nil:
-			kept = append(kept, sl)
-		}
-	}
-	switch {
-	case kept == nil:
-		return t
-	case len(kept) == 0:
-		return nil
-	}
-	nt := &chunkTable{sorted: kept}
-	nt.fill()
-	return nt
-}
-
 // nativeState holds the native buckets of a series at one schema. A
 // series has two, the hot one observations add to, and a cold one, empty,
 // that halving the resolution switches to.
@@ -371,10 +335,7 @@ type nativeBuckets struct {
 	seriesExtra
 	extraMore
 	// mu serializes halving the resolution and scrapes, which read the
-	// buckets, and guards which state is hot. In a family with
-	// WithNativeReset, resets hold it too, and so does every reader of the
-	// series' counts and of its created time, which a reset changes, so it
-	// sees all of them from one period.
+	// buckets, and guards which state is hot.
 	mu sync.Mutex
 	// allocMu serializes the creation of chunks. Halving the resolution
 	// doesn't hold it while it waits for observations.
@@ -465,7 +426,7 @@ func (s *series) observeNative(c []atomic.Uint64, v float64) int {
 		w[nativeDone+hot].Add(1)
 		// A scrape halves the resolution too, so a busy lock skips it.
 		if newBucket && st.n.Load() > int32(f.nativeMax) && n.mu.TryLock() {
-			s.reduce(true)
+			s.reduce()
 			n.mu.Unlock()
 		}
 	} else if math.IsNaN(v) {
@@ -487,70 +448,16 @@ func (s *series) observeNative(c []atomic.Uint64, v float64) int {
 	return i
 }
 
-// observeReset is observeNative for a family with WithNativeReset, whose
-// resets clear the classic buckets and the sum too. Observe calls one or
-// the other, so families without resets don't check for them. Every
-// observation counts itself started, and done once it counted its classic
-// bucket and sum too, so a reset can wait for all of it. One that starts
-// while a reset runs, which the closed bit of the started word says,
-// counts itself done and nothing else: it's lost, as if it had been
-// counted before the reset. One that resets s, which the reset clears with
-// the others, is recorded again after it, under the native mutex, so the
-// new period starts with it, as in the Prometheus Go client.
-func (s *series) observeReset(c []atomic.Uint64, v float64) int {
-	f := s.fam
-	nb := len(f.bounds)
-	w := c[nb+2 : nb+2+nativeWords]
-	i := bucket(f.bounds, v)
-	started := w[nativeStarted].Add(1)
-	hot := started >> 63
-	if started&closedBit != 0 {
-		w[nativeDone+hot].Add(1)
-		s.touch()
-		return i
-	}
-	n := s.nat()
-	st := &n.states[hot]
-	newBucket := false
-	if a := math.Abs(v); a > nativeZeroThreshold {
-		newBucket = st.add(n, v < 0, nativeKey(a, st.schema.Load()), 1)
-	} else if math.IsNaN(v) {
-		// As in observeNative.
-		addFloat(&c[nb+1], v)
-		w[nativeNaN].Add(1)
-		c[i].Add(1)
-		w[nativeDone+hot].Add(1)
-		s.touch()
-		return i
-	} else {
-		w[nativeZero].Add(1)
-	}
-	c[i].Add(1)
-	addFloat(&c[nb+1], v)
-	w[nativeDone+hot].Add(1)
-	if newBucket && st.n.Load() > int32(f.nativeMax) && n.mu.TryLock() {
-		if s.reduce(true) {
-			s.observeReset(c, v)
-		}
-		n.mu.Unlock()
-	}
-	s.touch()
-	return i
-}
-
 // reduce halves the resolution of the native buckets of s, merging them in
-// pairs, until they're no more than the family's max, or the schema is
-// -4. In a family with WithNativeReset, s is due a reset instead once it
-// started at least the family's reset duration ago: reduce resets it if
-// reset is set, and reports whether it's due. The caller holds the native
-// mutex.
+// pairs, until they're no more than the family's max, or the schema is -4.
+// The caller holds the native mutex.
 //
 // Observations don't wait. reduce gives the cold state the lower schema,
 // then flips the hot index of each stripe, so observations that start
 // after the flip go to the cold state, and waits for those that started
 // before to be done. The old state is then quiet: its buckets are added to
 // the new one at the new schema and dropped.
-func (s *series) reduce(reset bool) bool {
+func (s *series) reduce() {
 	f := s.fam
 	n := s.nat()
 	off := len(f.bounds) + 2
@@ -558,19 +465,8 @@ func (s *series) reduce(reset bool) bool {
 		hot := s.hotState()
 		old := &n.states[hot]
 		schema := old.schema.Load()
-		if old.n.Load() <= int32(f.nativeMax) {
-			return false
-		}
-		if f.nativeReset > 0 {
-			if now := f.reg.now(); now-s.created >= int64(f.nativeReset) {
-				if reset {
-					s.reset(now)
-				}
-				return true
-			}
-		}
-		if schema <= minSchema {
-			return false
+		if old.n.Load() <= int32(f.nativeMax) || schema <= minSchema {
+			return
 		}
 		next := 1 - hot
 		st := &n.states[next]
@@ -602,100 +498,29 @@ func (s *series) reduce(reset bool) bool {
 	}
 }
 
-// reset starts the counts of s, a series of a family with WithNativeReset,
-// again from zero at the family's schema, with now as its created time.
-// The caller holds the native mutex, as every reader of the counts and the
-// created time does.
-//
-// Observations don't wait. As reduce does, reset flips the hot index of
-// each stripe and waits for the observations that started before to be
-// done, but it sets the closed bit of the started word with it, so those
-// that start after are dropped, counting themselves done in the cold
-// state, and the wait has a fixed end however busy the series is. Nothing
-// counts then: it clears every count, gives the cold state the family's
-// schema and the chunks of the old one that counted something, cleared,
-// and clears the closed bits. An observation that started before is
-// counted before the reset, one that started after the closed bit was
-// cleared after it, and one in between in neither. The observation that
-// took s past its cap, if one did, is recorded again after (see
-// observeReset).
-func (s *series) reset(now int64) {
-	f := s.fam
-	n := s.nat()
-	nb := len(f.bounds)
-	hot := s.hotState()
-	next := 1 - hot
-	for i := nb + 2; i < len(s.cells); i += f.histStride {
-		w := s.cells[i : i+nativeWords]
-		started := w[nativeStarted].Add(hotBit|closedBit) &^ (hotBit | closedBit)
-		for w[nativeDone+hot].Load() != started {
-			runtime.Gosched()
-		}
-		// The cold state's done count is 0 until the next flip.
-		w[nativeDone+next].Add(started)
-		w[nativeDone+hot].Store(0)
-	}
-	for i := 0; i < len(s.cells); i += f.histStride {
-		c := s.cells[i : i+nb+2+nativeWords]
-		for j := range nb + 2 {
-			c[j].Store(0)
-		}
-		c[nb+2+nativeZero].Store(0)
-		c[nb+2+nativeNaN].Store(0)
-	}
-	// The chunks of another schema cover other values.
-	old, st := &n.states[hot], &n.states[next]
-	same := old.schema.Load() == int32(f.nativeSchema)
-	for sign := range old.tables {
-		if t := old.tables[sign].Load(); t != nil && same {
-			st.tables[sign].Store(t.clear())
-		} else {
-			st.tables[sign].Store(nil)
-		}
-		old.tables[sign].Store(nil)
-	}
-	st.schema.Store(int32(f.nativeSchema))
-	st.n.Store(0)
-	old.n.Store(0)
-	s.created = now
-	for i := nb + 2; i < len(s.cells); i += f.histStride {
-		s.cells[i+nativeStarted].And(^uint64(closedBit))
-	}
-}
-
-// lockReset locks the native mutex of s if its family has WithNativeReset,
-// so the caller reads its counts and created time from one period, and
-// returns the native buckets to unlock, or nil.
-func (s *series) lockReset() *nativeBuckets {
-	if s.fam.nativeReset == 0 {
-		return nil
-	}
-	n := s.nat()
-	n.mu.Lock()
-	return n
-}
-
 // readNative reads the values of s, a histogram with native buckets, into
-// ls, under the native mutex, so no reset comes between them: its created
-// time, classic buckets, native buckets and sum. Observations go on while
-// it reads, so Count is what it read of the native buckets: the NaN
-// observations, the zero bucket and the buckets, so they always add up. It
-// reads them in that order, after the classic buckets and before the sum
-// (see observeNative).
+// ls, under the native mutex: its created time, classic buckets, native
+// buckets and sum. Observations go on while it reads, so Count is what it
+// read of the native buckets: the NaN observations, the zero bucket and
+// the buckets, so they always add up. It reads them in that order, after
+// the classic buckets and before the sum (see observeNative), and aligns
+// the classic +Inf bucket so sum(ls.Counts) == ls.Count.
 //
 // If an observation couldn't halve the resolution, readNative halves it
-// before it reads, so what it reads stays within the cap. If s is due a
-// reset (see WithNativeReset), it resets s after it reads instead, so the
-// scrape exports what s counted before the reset.
+// before it reads, so what it reads stays within the cap.
 func (s *series) readNative(ls *link.Series) {
 	f := s.fam
 	n := s.nat()
 	off := len(f.bounds) + 2
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	resetDue := s.reduce(false)
+	s.reduce()
 	ls.Created = time.Duration(s.created)
 	ls.Counts = s.appendCounts(ls.Counts[:0])
+	var classicTotal uint64
+	for _, c := range ls.Counts {
+		classicTotal += c
+	}
 	var count, zero uint64
 	for i := off; i < len(s.cells); i += f.histStride {
 		count += s.cells[i+nativeNaN].Load()
@@ -711,10 +536,10 @@ func (s *series) readNative(ls *link.Series) {
 	ls.Positive, count = appendBuckets(ls.Positive[:0], st.tables[0].Load(), count)
 	ls.Negative, count = appendBuckets(ls.Negative[:0], st.tables[1].Load(), count)
 	ls.Count = count
-	ls.Sum = s.histSum()
-	if resetDue {
-		s.reset(f.reg.now())
+	if count > classicTotal {
+		ls.Counts[len(f.bounds)] += count - classicTotal
 	}
+	ls.Sum = s.histSum()
 }
 
 // appendBuckets appends the buckets of t with observations, and returns

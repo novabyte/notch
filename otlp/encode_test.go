@@ -547,20 +547,20 @@ func TestEncode(t *testing.T) {
 	h.Observe(2)
 	notch.Must(r.Scope().Histogram("only_inf", "", []float64{})).Observe(3)
 	notch.Must(r.Scope().GaugeVec("escape", "", []string{"v"})).With("a\"b\nc\xff").Set(1)
-	if _, err := r.Scope().GaugeFunc("up", "", func() float64 { return 1 }); err != nil {
+	if _, err := r.Scope().GaugeFunc("up", "", func(context.Context) float64 { return 1 }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Scope().CounterFunc("ticks_total", "", func() float64 { return 2.5 }); err != nil {
+	if _, err := r.Scope().CounterFunc("ticks_total", "", func(context.Context) float64 { return 2.5 }); err != nil {
 		t.Fatal(err)
 	}
 	notch.Must(r.Scope().CounterVec("unused_total", "No series yet.", []string{"a"}))
-	if _, err := r.Scope().CounterVecFunc("reads_total", "", []string{"disk"}, func(v *notch.Values) {
+	if _, err := r.Scope().CounterVecFunc("reads_total", "", []string{"disk"}, func(_ context.Context, v *notch.Values) {
 		v.Set(3, "sda")
 		v.Set(5, "sdb")
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Scope().GaugeVecFunc("free_bytes", "", []string{"disk"}, func(v *notch.Values) { v.Set(1.5, "sda") }); err != nil {
+	if _, err := r.Scope().GaugeVecFunc("free_bytes", "", []string{"disk"}, func(_ context.Context, v *notch.Values) { v.Set(1.5, "sda") }); err != nil {
 		t.Fatal(err)
 	}
 
@@ -618,7 +618,7 @@ up gauge ""
 // TestEncodeLarge covers lengths of two and three bytes, and the
 // moves they take.
 func TestEncodeLarge(t *testing.T) {
-	r := notch.NewRegistry()
+	r := notch.NewRegistry(notch.WithMaxLabelValueLength(0))
 	g := notch.Must(r.Scope().GaugeVec("g", "", []string{"v"}))
 	long := strings.Repeat("x", 20000)
 	g.With(long).Set(1)
@@ -755,12 +755,12 @@ func TestStartTimes(t *testing.T) {
 	notch.Must(r.Scope().CounterVec("cv_total", "", []string{"k"})).With("a").Inc()
 	notch.Must(r.Scope().FloatCounter("f_total", "")).Add(0.5)
 	notch.Must(r.Scope().Histogram("h", "", []float64{1}, notch.WithExemplars())).ObserveWithExemplar(0.5, traceContext(0x22, false))
-	notch.Must(r.Scope().Histogram("n", "", nil, notch.WithNativeBuckets(0, 0), notch.WithExemplars())).ObserveWithExemplar(2, traceContext(0x33, true))
+	notch.Must(r.Scope().Histogram("n", "", nil, notch.WithNativeBuckets(), notch.WithExemplars())).ObserveWithExemplar(2, traceContext(0x33, true))
 	notch.Must(r.Scope().Gauge("g", "")).Set(1)
-	if _, err := r.Scope().CounterFunc("fn_total", "", func() float64 { return 7 }); err != nil {
+	if _, err := r.Scope().CounterFunc("fn_total", "", func(context.Context) float64 { return 7 }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Scope().CounterVecFunc("fnv_total", "", []string{"k"}, func(v *notch.Values) { v.Set(3, "a") }); err != nil {
+	if _, err := r.Scope().CounterVecFunc("fnv_total", "", []string{"k"}, func(_ context.Context, v *notch.Values) { v.Set(3, "a") }); err != nil {
 		t.Fatal(err)
 	}
 	start := time.Unix(1_700_000_000, 670_000_001)

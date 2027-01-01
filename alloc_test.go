@@ -4,6 +4,7 @@
 package notch
 
 import (
+	"context"
 	"math"
 	"strconv"
 	"testing"
@@ -27,30 +28,29 @@ func TestZeroAllocations(t *testing.T) {
 	ig := Must(s.IntGauge("ig", ""))
 	h := Must(s.Histogram("h", "", DefaultBuckets()))
 	hs := Must(s.Histogram("hs", "", ExponentialBuckets(1e-6, 2, 30), WithStripes(4)))
-	hu := Must(s.Histogram("hu", "", DefaultBuckets(), WithStripes(1)))
+	hu := Must(s.Histogram("hu", "", DefaultBuckets(), WithoutStripes()))
 	cv := Must(s.CounterVec("cv_total", "", []string{"method", "code"}))
 	fv := Must(r.Scope().FloatCounterVec("fv_total", "", []string{"k"}))
 	hv := Must(s.HistogramVec("hv", "", []string{"method"}, DefaultBuckets(), WithIdleTimeout(time.Hour)))
 	gv := Must(s.GaugeVec("gv", "", []string{"k"}, WithMaxSeries(1)))
 	igv := Must(s.IntGaugeVec("igv", "", []string{"k"}, WithIdleTimeout(time.Hour)))
-	nh := Must(s.Histogram("nh", "", nil, WithNativeBuckets(0, 0)))
-	nhu := Must(s.Histogram("nhu", "", DefaultBuckets(), WithNativeBuckets(0, 0), WithStripes(1)))
-	nhv := Must(s.HistogramVec("nhv", "", []string{"method"}, nil, WithNativeBuckets(0, 0), WithIdleTimeout(time.Hour)))
-	nhr := Must(s.Histogram("nhr", "", DefaultBuckets(), WithNativeBuckets(0, 0), WithNativeReset(time.Hour)))
+	nh := Must(s.Histogram("nh", "", nil, WithNativeBuckets()))
+	nhu := Must(s.Histogram("nhu", "", DefaultBuckets(), WithNativeBuckets(), WithoutStripes()))
+	nhv := Must(s.HistogramVec("nhv", "", []string{"method"}, nil, WithNativeBuckets(), WithIdleTimeout(time.Hour)))
 	tc := testTrace(0x01, true)
 	ce := Must(s.Counter("ce_total", "", WithExemplars()))
 	ces := Must(s.Counter("ces_total", "", WithExemplars(), WithStripes(4)))
 	fce := Must(s.FloatCounter("fce_total", "", WithExemplars()))
 	he := Must(s.Histogram("he", "", DefaultBuckets(), WithExemplars()))
-	heu := Must(s.Histogram("heu", "", DefaultBuckets(), WithExemplars(), WithStripes(1)))
-	nhe := Must(s.Histogram("nhe", "", nil, WithNativeBuckets(0, 0), WithExemplars()))
-	nhbe := Must(s.Histogram("nhbe", "", DefaultBuckets(), WithNativeBuckets(0, 0), WithExemplars()))
+	heu := Must(s.Histogram("heu", "", DefaultBuckets(), WithExemplars(), WithoutStripes()))
+	nhe := Must(s.Histogram("nhe", "", nil, WithNativeBuckets(), WithExemplars()))
+	nhbe := Must(s.Histogram("nhbe", "", DefaultBuckets(), WithNativeBuckets(), WithExemplars()))
 	hve := Must(s.HistogramVec("hve", "", []string{"method"}, DefaultBuckets(), WithExemplars(), WithIdleTimeout(time.Hour)))
-	if _, err := s.GaugeFunc("gf", "", func() float64 { return 1 }); err != nil {
+	if _, err := s.GaugeFunc("gf", "", func(context.Context) float64 { return 1 }); err != nil {
 		t.Fatal(err)
 	}
 	queues := []string{"a", "b", "c"}
-	_, err := s.GaugeVecFunc("gvf", "", []string{"queue", "kind"}, func(v *Values) {
+	_, err := s.GaugeVecFunc("gvf", "", []string{"queue", "kind"}, func(_ context.Context, v *Values) {
 		for i, q := range queues {
 			v.Set(float64(i), q, "x")
 		}
@@ -62,7 +62,7 @@ func TestZeroAllocations(t *testing.T) {
 	dc := Must(ds.Counter("c_total", ""))
 	dh := Must(ds.Histogram("h", "", DefaultBuckets()))
 	dcv := Must(ds.CounterVec("cv_total", "", []string{"method", "code"}))
-	dnhv := Must(ds.HistogramVec("nhv", "", []string{"method"}, nil, WithNativeBuckets(0, 0), WithExemplars()))
+	dnhv := Must(ds.HistogramVec("nhv", "", []string{"method"}, nil, WithNativeBuckets(), WithExemplars()))
 	dnhv.With("Get").Observe(0.2)
 	fresh := make([]string, 1024)
 	for i := range fresh {
@@ -79,7 +79,6 @@ func TestZeroAllocations(t *testing.T) {
 		nh.Observe(v)
 		nhu.Observe(v)
 		nhv.With("Get").Observe(v)
-		nhr.Observe(v)
 		nhe.ObserveWithExemplar(v, tc)
 		nhbe.ObserveWithExemplar(v, tc)
 	}
@@ -116,11 +115,6 @@ func TestZeroAllocations(t *testing.T) {
 		{"Histogram.Observe native NaN", func() { nh.Observe(math.NaN()) }},
 		{"Histogram.Observe native unstriped", func() { nhu.Observe(0.2) }},
 		{"HistogramVec.With native idle", func() { nhv.With(method).Observe(-0.2) }},
-		{"Histogram.Observe native reset", func() { nhr.Observe(0.2) }},
-		{"Histogram.Observe native reset negative", func() { nhr.Observe(-0.2) }},
-		{"Histogram.Observe native reset zero", func() { nhr.Observe(0) }},
-		{"Histogram.Observe native reset NaN", func() { nhr.Observe(math.NaN()) }},
-		{"Histogram.Count native reset", func() { _ = nhr.Count() }},
 		{"Counter.AddWithExemplar", func() { ce.AddWithExemplar(2, tc) }},
 		{"Counter.AddWithExemplar striped", func() { ces.AddWithExemplar(2, tc) }},
 		{"Counter.AddWithExemplar no option", func() { c.AddWithExemplar(2, tc) }},
@@ -175,12 +169,10 @@ func TestZeroAllocations(t *testing.T) {
 	}
 
 	u := utf8TestRegistry()
-	un := Must(u.Scope().HistogramVec("native.seconds", "", []string{"http.route"}, []float64{1}, WithNativeBuckets(0, 0), WithExemplars()))
-	ur := Must(u.Scope().Histogram("reset.seconds", "", []float64{1}, WithNativeBuckets(0, 0), WithNativeReset(time.Hour)))
+	un := Must(u.Scope().HistogramVec("native.seconds", "", []string{"http.route"}, []float64{1}, WithNativeBuckets(), WithExemplars()))
 	uc := Must(u.Scope().Counter("ex.requests_total", "Requests.", WithExemplars()))
 	for _, v := range []float64{0.2, -0.2, 0, math.NaN()} {
 		un.With("/").ObserveWithExemplar(v, tc)
-		ur.Observe(v)
 	}
 	uc.AddWithExemplar(1, tc)
 	for esc := range numEscapings {

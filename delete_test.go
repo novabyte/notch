@@ -4,6 +4,7 @@
 package notch
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"runtime"
@@ -214,7 +215,7 @@ func TestDeleteIdle(t *testing.T) {
 	v := Must(r.Scope().GaugeVec("g", "", []string{"k"}, WithIdleTimeout(time.Second), WithMaxSeries(10)))
 	f := v.v.fam
 	a := v.With("a")
-	a.Set(1)
+	a.Set(0)
 	b := v.With("b")
 	b.Set(2)
 	scrape(r)
@@ -266,11 +267,11 @@ func TestDeleteIdle(t *testing.T) {
 
 func TestUnregisterFunc(t *testing.T) {
 	r := NewRegistry()
-	unregister, err := r.Scope().GaugeFunc("f", "Help.", func() float64 { return 1 })
+	unregister, err := r.Scope().GaugeFunc("f", "Help.", func(context.Context) float64 { return 1 })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if u, err2 := r.Scope().GaugeFunc("f", "Help.", func() float64 { return 2 }); !errors.Is(err2, ErrConflict) || u != nil {
+	if u, err2 := r.Scope().GaugeFunc("f", "Help.", func(context.Context) float64 { return 2 }); !errors.Is(err2, ErrConflict) || u != nil {
 		t.Fatalf("second GaugeFunc: %v", err2)
 	}
 	unregister()
@@ -278,7 +279,7 @@ func TestUnregisterFunc(t *testing.T) {
 	if got := scrape(r); got != "" {
 		t.Errorf("after unregister: %q", got)
 	}
-	unregister, err = r.Scope().GaugeFunc("f", "Help.", func() float64 { return 2 })
+	unregister, err = r.Scope().GaugeFunc("f", "Help.", func(context.Context) float64 { return 2 })
 	if err != nil {
 		t.Fatalf("GaugeFunc after unregister: %v", err)
 	}
@@ -287,24 +288,24 @@ func TestUnregisterFunc(t *testing.T) {
 	}
 	// The family stays registered.
 	unregister()
-	if _, err = r.Scope().GaugeFunc("f", "Other help.", func() float64 { return 3 }); !errors.Is(err, ErrConflict) {
+	if _, err = r.Scope().GaugeFunc("f", "Other help.", func(context.Context) float64 { return 3 }); !errors.Is(err, ErrConflict) {
 		t.Errorf("GaugeFunc with other help after unregister: %v", err)
 	}
-	if _, err = r.Scope().CounterFunc("f", "Help.", func() float64 { return 3 }); err == nil {
+	if _, err = r.Scope().CounterFunc("f", "Help.", func(context.Context) float64 { return 3 }); err == nil {
 		t.Error("CounterFunc of a gauge func's name succeeded")
 	}
 
 	// The full name counts, whatever the scope's prefix.
 	sub := r.Scope().Sub("app")
-	unregister, err = sub.CounterFunc("ticks_total", "", func() float64 { return 4 })
+	unregister, err = sub.CounterFunc("ticks_total", "", func(context.Context) float64 { return 4 })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = r.Scope().CounterFunc("app_ticks_total", "", func() float64 { return 5 }); !errors.Is(err, ErrConflict) {
+	if _, err = r.Scope().CounterFunc("app_ticks_total", "", func(context.Context) float64 { return 5 }); !errors.Is(err, ErrConflict) {
 		t.Errorf("CounterFunc of the same full name: %v", err)
 	}
 	unregister()
-	unregister, err = r.Scope().CounterFunc("app_ticks_total", "", func() float64 { return 5 })
+	unregister, err = r.Scope().CounterFunc("app_ticks_total", "", func(context.Context) float64 { return 5 })
 	if err != nil {
 		t.Errorf("CounterFunc after unregister: %v", err)
 	}
@@ -321,7 +322,7 @@ func TestUnregisterFuncScopes(t *testing.T) {
 	r := NewRegistry()
 	unregisters := map[string]func(){}
 	for _, svc := range []string{"api", "admin"} {
-		u, err := r.Scope().Tagged(Labels{"service": svc}).GaugeFunc("up", "", func() float64 { return 1 })
+		u, err := r.Scope().Tagged(Labels{"service": svc}).GaugeFunc("up", "", func(context.Context) float64 { return 1 })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -331,7 +332,7 @@ func TestUnregisterFuncScopes(t *testing.T) {
 	if got, want := scrape(r), "# TYPE up gauge\nup{service=\"admin\"} 1\n"; got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
-	again, err := r.Scope().Tagged(Labels{"service": "api"}).GaugeFunc("up", "", func() float64 { return 0 })
+	again, err := r.Scope().Tagged(Labels{"service": "api"}).GaugeFunc("up", "", func(context.Context) float64 { return 0 })
 	if err != nil {
 		t.Errorf("GaugeFunc after unregister: %v", err)
 	}
@@ -350,9 +351,9 @@ func TestUnregisterFuncScopes(t *testing.T) {
 func TestUnregisterFuncDuringScrape(t *testing.T) {
 	r := NewRegistry()
 	var unregister func()
-	replace := func() float64 {
+	replace := func(context.Context) float64 {
 		unregister()
-		if _, err := r.Scope().GaugeFunc("f", "", func() float64 { return 2 }); err != nil {
+		if _, err := r.Scope().GaugeFunc("f", "", func(context.Context) float64 { return 2 }); err != nil {
 			t.Error(err)
 		}
 		return 1
@@ -436,7 +437,7 @@ func TestDeleteConcurrent(t *testing.T) {
 	bg.Go(func() {
 		sc := r.Scope().Tagged(Labels{"t": "1"})
 		for i := 0; !stop.Load(); i++ {
-			unregister, err := sc.GaugeFunc("f", "", func() float64 { return float64(i) })
+			unregister, err := sc.GaugeFunc("f", "", func(context.Context) float64 { return float64(i) })
 			if err != nil {
 				t.Errorf("GaugeFunc after unregister: %v", err)
 				return

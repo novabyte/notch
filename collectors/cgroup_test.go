@@ -230,9 +230,8 @@ func TestCgroupCollector(t *testing.T) {
 	if err := registerCgroupAt(r.Scope(), dir); err != nil {
 		t.Fatal(err)
 	}
-	usage := notch.Must(r.Scope().Gauge("cgroup_memory_usage_bytes", "Memory used by the cgroup's tasks in bytes, including the page cache.", notch.WithUnit("bytes")))
-	if v := usage.Value(); v != 104857600 {
-		t.Errorf("cgroup_memory_usage_bytes = %v before the first scrape", v)
+	if _, err := r.Scope().Gauge("cgroup_memory_usage_bytes", "Memory used by the cgroup's tasks in bytes, including the page cache.", notch.WithUnit("bytes")); !errors.Is(err, notch.ErrConflict) {
+		t.Errorf("application gauge colliding with cgroup collector: %v, want ErrConflict", err)
 	}
 	out := scrape(r)
 	vals := scrapeSamples(t, r)

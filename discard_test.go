@@ -38,10 +38,10 @@ func TestDiscard(t *testing.T) {
 	h := Must(s.Histogram("h", "", []float64{1}, WithExemplars()))
 	h.ObserveWithExemplar(0.5, testTrace(0x01, true))
 	h.Observe(2)
-	nh := Must(s.Histogram("nh", "", nil, WithNativeBuckets(0, 0)))
+	nh := Must(s.Histogram("nh", "", nil, WithNativeBuckets()))
 	nh.Observe(-1)
-	if c.Value() != 2 || fc.Value() != 0.5 || g.Value() != 3 || ig.Value() != -1 || h.Count() != 2 || h.Sum() != 2.5 || nh.Count() != 1 || nh.Sum() != -1 {
-		t.Errorf("values %v %v %v %v, histograms %v %v and %v %v", c.Value(), fc.Value(), g.Value(), ig.Value(), h.Count(), h.Sum(), nh.Count(), nh.Sum())
+	if c.Value() != 0 || fc.Value() != 0 || g.Value() != 0 || ig.Value() != 0 || h.Count() != 0 || h.Sum() != 0 || nh.Count() != 0 || nh.Sum() != 0 {
+		t.Errorf("values %v %v %v %v, histograms %v %v and %v %v, want all 0", c.Value(), fc.Value(), g.Value(), ig.Value(), h.Count(), h.Sum(), nh.Count(), nh.Sum())
 	}
 
 	// Registering a metric again returns it, through any scope with the
@@ -75,8 +75,8 @@ func TestDiscard(t *testing.T) {
 		}
 	}
 	cv.With("\xff").Inc()
-	if got, err := cv.TryWith("__overflow__"); err != nil || got != first || first.Value() != 1 {
-		t.Errorf("TryWith = %p, %v, value %d", got, err, first.Value())
+	if got, err := cv.TryWith("__overflow__"); err != nil || got != first || first.Value() != 0 {
+		t.Errorf("TryWith = %p, %v, value %d, want 0", got, err, first.Value())
 	}
 	again := Must(same.CounterVec("cv_total", "", []string{"code"}, WithMaxSeries(2), WithIdleTimeout(time.Second)))
 	other := Must(d.Sub("app").Tagged(Labels{"service": "web"}).CounterVec("cv_total", "", []string{"code"}, WithMaxSeries(2), WithIdleTimeout(time.Second)))
@@ -93,14 +93,14 @@ func TestDiscard(t *testing.T) {
 		t.Error("Delete() = true, want false")
 	}
 	cv.Reset()
-	if cv.With("200") != first || first.Value() != 1 {
+	if cv.With("200") != first || first.Value() != 0 {
 		t.Error("Reset changed the series")
 	}
-	hv := Must(s.HistogramVec("hv", "", []string{"method"}, nil, WithNativeBuckets(0, 0)))
+	hv := Must(s.HistogramVec("hv", "", []string{"method"}, nil, WithNativeBuckets()))
 	hv.With("GET").Observe(1)
 	hv.With("POST").Observe(2)
-	if n := hv.With("PUT").Count(); n != 2 {
-		t.Errorf("HistogramVec counted %d observations, want 2", n)
+	if n := hv.With("PUT").Count(); n != 0 {
+		t.Errorf("HistogramVec counted %d observations, want 0", n)
 	}
 	fv := Must(s.FloatCounterVec("fv_total", "", []string{"k"}))
 	gv := Must(s.GaugeVec("gv", "", []string{"k"}))
@@ -110,26 +110,26 @@ func TestDiscard(t *testing.T) {
 		gv.With(k).Add(1)
 		iv.With(k).Add(1)
 	}
-	if f, g, i := fv.With("c").Value(), gv.With("c").Value(), iv.With("c").Value(); f != 2 || g != 2 || i != 2 {
-		t.Errorf("FloatCounterVec %v, GaugeVec %v, IntGaugeVec %d, want 2 from the updates of other values", f, g, i)
+	if f, g, i := fv.With("c").Value(), gv.With("c").Value(), iv.With("c").Value(); f != 0 || g != 0 || i != 0 {
+		t.Errorf("FloatCounterVec %v, GaugeVec %v, IntGaugeVec %d, want all 0", f, g, i)
 	}
 
 	// Funcs are kept for conflicts, but never called, not even by scrapes.
 	called := false
-	fn := func() float64 { called = true; return 1 }
+	fn := func(context.Context) float64 { called = true; return 1 }
 	if _, err := s.CounterFunc("ticks_total", "", fn); err != nil {
 		t.Error(err)
 	}
 	if _, err := s.GaugeFunc("up", "", fn); err != nil {
 		t.Error(err)
 	}
-	if _, err := s.GaugeVecFunc("pool", "", []string{"k"}, func(*Values) { called = true }); err != nil {
+	if _, err := s.GaugeVecFunc("pool", "", []string{"k"}, func(context.Context, *Values) { called = true }); err != nil {
 		t.Error(err)
 	}
 
 	// The registry serves nothing, in any format, and keeps no hook.
 	r := d.reg
-	r.OnCollect(func(context.Context) { called = true })
+	d.OnCollect(func(context.Context) { called = true })
 	if b := r.AppendText(nil); len(b) != 0 {
 		t.Errorf("AppendText wrote %q", b)
 	}
@@ -200,7 +200,7 @@ func TestDiscardIndependent(t *testing.T) {
 	if va.With("1") == vb.With("1") {
 		t.Error("the Vecs of both scopes share a series")
 	}
-	one := func() float64 { return 1 }
+	one := func(context.Context) float64 { return 1 }
 	if _, err := a.Tagged(Labels{"pool": "main"}).GaugeFunc("up", "", one); err != nil {
 		t.Error(err)
 	}
@@ -232,11 +232,11 @@ func useDiscard(t *testing.T, freed chan struct{}) {
 	s := d.Sub("app").Tagged(Labels{"service": "api"})
 	Must(s.Counter("c_total", "")).Inc()
 	Must(s.CounterVec("cv_total", "", []string{"code"})).With("200").Inc()
-	Must(s.HistogramVec("h", "", []string{"route"}, nil, WithNativeBuckets(0, 0))).With("/").Observe(1)
-	if _, err := s.GaugeFunc("up", "", func() float64 { return 1 }); err != nil {
+	Must(s.HistogramVec("h", "", []string{"route"}, nil, WithNativeBuckets())).With("/").Observe(1)
+	if _, err := s.GaugeFunc("up", "", func(context.Context) float64 { return 1 }); err != nil {
 		t.Error(err)
 	}
-	d.reg.OnCollect(func(context.Context) {})
+	d.OnCollect(func(context.Context) {})
 	if _, err := link.AddCollector(s, "test", new(int), func(link.Registrar) (func(), error) { return nil, nil }); err != nil {
 		t.Error(err)
 	}
@@ -274,17 +274,17 @@ func TestDiscardFuncs(t *testing.T) {
 	waitFreed(t, freed, "a func")
 	unregister()
 	unregister()
-	if _, err := s.GaugeFunc("held", "", func() float64 { return 0 }); err != nil {
+	if _, err := s.GaugeFunc("held", "", func(context.Context) float64 { return 0 }); err != nil {
 		t.Errorf("a func after unregister: %v", err)
 	}
 }
 
 // heldFunc returns a func holding an object, which closes freed once the
 // garbage collector frees it.
-func heldFunc(freed chan struct{}) func() float64 {
+func heldFunc(freed chan struct{}) func(context.Context) float64 {
 	p := new([64]byte)
 	runtime.AddCleanup(p, func(ch chan struct{}) { close(ch) }, freed)
-	return func() float64 { return float64(p[0]) }
+	return func(context.Context) float64 { return float64(p[0]) }
 }
 
 // TestDiscardCollectors checks that collectors aren't built on a scope

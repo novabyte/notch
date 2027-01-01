@@ -4,6 +4,7 @@
 package notch
 
 import (
+	"context"
 	"math"
 	"math/rand/v2"
 	"sync/atomic"
@@ -49,9 +50,7 @@ type series struct {
 	labels string   // rendered label pairs: a="x",b="y"
 
 	// created is when the series was created, as returned by the
-	// registry's now: the start of its cumulative values in OTLP. In a
-	// family with WithNativeReset, a reset moves it to the reset, under
-	// the series' native mutex, which every reader of it holds there.
+	// registry's now: the start of its cumulative values in OTLP.
 	created int64
 }
 
@@ -69,7 +68,7 @@ type seriesExtra struct {
 // extraMore holds the fields of the series of funcs and of histograms with
 // native buckets.
 type extraMore struct {
-	fn func() float64 // CounterFunc or GaugeFunc
+	fn atomic.Pointer[func(context.Context) float64] // CounterFunc or GaugeFunc
 	// nat is the nativeBuckets the series' seriesExtra and extraMore are
 	// part of, in a histogram series with native buckets.
 	nat *nativeBuckets
@@ -90,6 +89,9 @@ const (
 	// flagListed is set while the series is in its family's sorted list.
 	// It changes under the registry's scrape slot (see family.list).
 	flagListed
+	// flagDiscard marks a series of NewDiscard whose updates are no-ops.
+	// It never changes.
+	flagDiscard
 )
 
 // counter, floatCounter, gauge, intGauge and histogram return the handle
@@ -148,21 +150,23 @@ func (s *series) settled() bool {
 // touch records an update for idle expiry. It's on every hot path, so the
 // common case is one predictable branch.
 func (s *series) touch() {
-	if s.extra != nil && s.touched.Load() == 0 {
+	if s.extra != nil && (s.touched.Load() == 0 || s.is(flagDetached)) {
 		s.touchSlow()
 	}
 }
 
 func (s *series) touchSlow() {
-	if s.touched.CompareAndSwap(0, 1) && s.is(flagDetached) {
+	s.touched.Store(1)
+	if s.is(flagDetached) {
 		s.fam.reattach(s)
 	}
 }
 
 // expired reports whether s has been idle for ttl, and if so marks it
-// detached. The caller holds the family's lock. An update racing with this
-// either sees detached and reattaches s once the lock is released, or is
-// seen here and keeps s.
+// detached. Non-zero Gauge and IntGauge series do not expire until they
+// return to zero. The caller holds the family's lock. An update racing
+// with this either sees detached and reattaches s once the lock is
+// released, or is seen here and keeps s.
 func (s *series) expired(now, ttl int64) bool {
 	if s.extra == nil {
 		return false
@@ -172,6 +176,18 @@ func (s *series) expired(now, ttl int64) bool {
 		s.touched.Swap(0)
 		s.extra.lastActive.Store(now)
 		return false
+	}
+	switch s.fam.kind {
+	case kindGauge:
+		if math.Float64frombits(s.bits.Load()) != 0 {
+			s.extra.lastActive.Store(now)
+			return false
+		}
+	case kindIntGauge:
+		if int64(s.bits.Load()) != 0 {
+			s.extra.lastActive.Store(now)
+			return false
+		}
 	}
 	if now-s.extra.lastActive.Load() < ttl {
 		return false

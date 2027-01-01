@@ -4,6 +4,7 @@
 package notch_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -175,14 +176,14 @@ func ExampleNewDiscard() {
 	hits.With("users").Inc()
 	hits.With("orders").Add(2)
 
-	// The series of a Vec from it are one series, which nothing scrapes.
+	// Discard metrics are contention-free no-ops, and nothing scrapes them.
 	fmt.Println(hits.With("users").Value())
 
 	// It compares registrations as a registry does.
 	_, err := scope.Gauge("cache_hits_total", "Cache hits.")
 	fmt.Println(errors.Is(err, notch.ErrConflict))
 	// Output:
-	// 3
+	// 0
 	// true
 }
 
@@ -190,7 +191,7 @@ func ExampleScope_GaugeFunc() {
 	reg := notch.NewRegistry()
 	queue := make(chan int, 10)
 	queue <- 1
-	if _, err := reg.Scope().GaugeFunc("queue_length", "Items waiting.", func() float64 { return float64(len(queue)) }); err != nil {
+	if _, err := reg.Scope().GaugeFunc("queue_length", "Items waiting.", func(context.Context) float64 { return float64(len(queue)) }); err != nil {
 		fmt.Println(err)
 	}
 
@@ -207,7 +208,7 @@ func ExampleScope_GaugeFunc() {
 func ExampleScope_GaugeVecFunc() {
 	reg := notch.NewRegistry()
 	queues := map[string][]string{"emails": {"a", "b"}, "reports": {"c"}}
-	if _, err := reg.Scope().GaugeVecFunc("queue_length", "Items waiting, by queue.", []string{"queue"}, func(v *notch.Values) {
+	if _, err := reg.Scope().GaugeVecFunc("queue_length", "Items waiting, by queue.", []string{"queue"}, func(_ context.Context, v *notch.Values) {
 		for name, items := range queues {
 			v.Set(float64(len(items)), name)
 		}
@@ -272,14 +273,14 @@ func ExampleCounterVec_Reset() {
 func ExampleScope_GaugeFunc_unregister() {
 	reg := notch.NewRegistry()
 	scope := reg.Scope().Tagged(notch.Labels{"cache": "users"})
-	unregister, err := scope.GaugeFunc("cache_entries", "Entries in the cache.", func() float64 { return 10 })
+	unregister, err := scope.GaugeFunc("cache_entries", "Entries in the cache.", func(context.Context) float64 { return 10 })
 	if err != nil {
 		fmt.Println(err)
 	}
 
 	// The cache is rebuilt.
 	unregister()
-	if _, err := scope.GaugeFunc("cache_entries", "Entries in the cache.", func() float64 { return 0 }); err != nil {
+	if _, err := scope.GaugeFunc("cache_entries", "Entries in the cache.", func(context.Context) float64 { return 0 }); err != nil {
 		fmt.Println(err)
 	}
 
@@ -295,7 +296,7 @@ func ExampleWithUnit() {
 	db := reg.Scope().Sub("db")
 	latency := notch.Must(db.Histogram("query_duration_seconds", "Query latency.", []float64{0.1, 1}, notch.WithUnit("seconds")))
 	latency.Observe(0.25)
-	if _, err := db.CounterFunc("sent_bytes_total", "Bytes sent.", func() float64 { return 2048 }, notch.WithUnit("bytes")); err != nil {
+	if _, err := db.CounterFunc("sent_bytes_total", "Bytes sent.", func(context.Context) float64 { return 2048 }, notch.WithUnit("bytes")); err != nil {
 		fmt.Println(err)
 	}
 
@@ -325,7 +326,7 @@ func ExampleWithUnit() {
 // its scrape_native_histograms setting is on.
 func ExampleWithNativeBuckets() {
 	reg := notch.NewRegistry()
-	latency := notch.Must(reg.Scope().Histogram("request_duration_seconds", "Request latency.", nil, notch.WithNativeBuckets(0, 0)))
+	latency := notch.Must(reg.Scope().Histogram("request_duration_seconds", "Request latency.", nil, notch.WithNativeBuckets()))
 	for _, v := range []float64{0.015625, 0.03125, 0.25, 0.5} {
 		latency.Observe(v)
 	}
@@ -343,35 +344,6 @@ func ExampleWithNativeBuckets() {
 	// request_duration_seconds_sum 0.796875
 	// request_duration_seconds_count 4
 	// application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited
-}
-
-// With WithNativeReset, a series whose native buckets reach their cap at
-// least the given duration after it started starts again from zero,
-// rather than halving its resolution for the rest of its life. Programs
-// pick durations such as an hour; this one, a millisecond.
-func ExampleWithNativeReset() {
-	reg := notch.NewRegistry()
-	latency := notch.Must(reg.Scope().Histogram("request_duration_seconds", "Request latency.", nil,
-		notch.WithNativeBuckets(0, 4), notch.WithNativeReset(time.Millisecond)))
-	time.Sleep(2 * time.Millisecond)
-	for _, v := range []float64{0.001, 0.01, 0.1, 1} {
-		latency.Observe(v)
-	}
-	fmt.Println(latency.Count())
-	// A fifth bucket: the series starts again, as after a restart, with
-	// the observation that took it past its cap.
-	latency.Observe(10)
-	fmt.Println(latency.Count())
-	latency.Observe(0.25)
-	_, _ = reg.WriteTo(os.Stdout)
-	// Output:
-	// 4
-	// 1
-	// # HELP request_duration_seconds Request latency.
-	// # TYPE request_duration_seconds histogram
-	// request_duration_seconds_bucket{le="+Inf"} 2
-	// request_duration_seconds_sum 10.25
-	// request_duration_seconds_count 2
 }
 
 // A registry with UTF-8 names writes them quoted to scrapers that ask for
@@ -458,7 +430,7 @@ func ExampleWithOpenMetrics2() {
 	jobs.Add(3)
 	queued := notch.Must(reg.Scope().IntGauge("queued_jobs", "Jobs waiting."))
 	queued.Set(2)
-	latency := notch.Must(reg.Scope().Histogram("job_duration_seconds", "Job run time.", []float64{0.5, 1}, notch.WithNativeBuckets(2, 0)))
+	latency := notch.Must(reg.Scope().Histogram("job_duration_seconds", "Job run time.", []float64{0.5, 1}, notch.WithNativeBucketFactor(2)))
 	latency.Observe(0.25)
 	latency.Observe(0.75)
 

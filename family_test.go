@@ -20,16 +20,16 @@ func TestIdleTimeout(t *testing.T) {
 	now := fakeClock(r)
 	v := Must(r.Scope().GaugeVec("g", "", []string{"k"}, WithIdleTimeout(time.Minute)))
 	a := v.With("a")
-	a.Set(1)
+	a.Set(0)
 	b := v.With("b")
 	b.Set(2)
 
-	if got, want := scrape(r), "# TYPE g gauge\ng{k=\"a\"} 1\ng{k=\"b\"} 2\n"; got != want {
+	if got, want := scrape(r), "# TYPE g gauge\ng{k=\"a\"} 0\ng{k=\"b\"} 2\n"; got != want {
 		t.Fatalf("first scrape: got %q, want %q", got, want)
 	}
 	now.Store(int64(30 * time.Second))
 	b.Set(3)
-	if got, want := scrape(r), "# TYPE g gauge\ng{k=\"a\"} 1\ng{k=\"b\"} 3\n"; got != want {
+	if got, want := scrape(r), "# TYPE g gauge\ng{k=\"a\"} 0\ng{k=\"b\"} 3\n"; got != want {
 		t.Fatalf("after 30s: got %q, want %q", got, want)
 	}
 	now.Store(int64(61 * time.Second))
@@ -41,13 +41,15 @@ func TestIdleTimeout(t *testing.T) {
 	}
 
 	a.Add(4)
-	if got, want := scrape(r), "# TYPE g gauge\ng{k=\"a\"} 5\ng{k=\"b\"} 3\n"; got != want {
+	if got, want := scrape(r), "# TYPE g gauge\ng{k=\"a\"} 4\ng{k=\"b\"} 3\n"; got != want {
 		t.Fatalf("after updating a held handle: got %q, want %q", got, want)
 	}
 	if detachedCount(t, v.v.fam) != 0 || v.v.fam.live.Load() != 2 {
 		t.Fatalf("%d detached, %d live", detachedCount(t, v.v.fam), v.v.fam.live.Load())
 	}
 
+	a.Set(0)
+	b.Set(0)
 	now.Store(int64(200 * time.Second))
 	scrape(r)
 	now.Store(int64(300 * time.Second))
@@ -57,7 +59,7 @@ func TestIdleTimeout(t *testing.T) {
 	if v.With("a") != a {
 		t.Fatal("With didn't return the detached series a handle still references")
 	}
-	if got, want := scrape(r), "# TYPE g gauge\ng{k=\"a\"} 5\n"; got != want {
+	if got, want := scrape(r), "# TYPE g gauge\ng{k=\"a\"} 0\n"; got != want {
 		t.Fatalf("after With: got %q, want %q", got, want)
 	}
 }
@@ -386,7 +388,7 @@ func TestListIncremental(t *testing.T) {
 		change()
 		if rng.IntN(3) == 0 {
 			now.Add(int64(time.Second))
-			f.sweep(now.Load())
+			f.sweep()
 			change()
 		}
 		if round%97 == 96 {
@@ -564,19 +566,11 @@ func TestIdleTimeoutUpdates(t *testing.T) {
 			return func() { v.With("x").ObserveWithExemplar(1, tc) }
 		}},
 		{"native Observe", func(r *Registry) func() {
-			v := Must(r.Scope().HistogramVec("h", "", []string{"k"}, nil, WithIdleTimeout(time.Second), WithNativeBuckets(0, 0)))
+			v := Must(r.Scope().HistogramVec("h", "", []string{"k"}, nil, WithIdleTimeout(time.Second), WithNativeBuckets()))
 			return func() { v.With("x").Observe(1) }
 		}},
 		{"native Observe of zero", func(r *Registry) func() {
-			v := Must(r.Scope().HistogramVec("h", "", []string{"k"}, nil, WithIdleTimeout(time.Second), WithNativeBuckets(0, 0)))
-			return func() { v.With("x").Observe(0) }
-		}},
-		{"native reset Observe", func(r *Registry) func() {
-			v := Must(r.Scope().HistogramVec("h", "", []string{"k"}, nil, WithIdleTimeout(time.Second), WithNativeBuckets(0, 0), WithNativeReset(time.Hour)))
-			return func() { v.With("x").Observe(1) }
-		}},
-		{"native reset Observe of zero", func(r *Registry) func() {
-			v := Must(r.Scope().HistogramVec("h", "", []string{"k"}, nil, WithIdleTimeout(time.Second), WithNativeBuckets(0, 0), WithNativeReset(time.Hour)))
+			v := Must(r.Scope().HistogramVec("h", "", []string{"k"}, nil, WithIdleTimeout(time.Second), WithNativeBuckets()))
 			return func() { v.With("x").Observe(0) }
 		}},
 	} {
@@ -599,10 +593,11 @@ func TestIdleTimeoutUpdates(t *testing.T) {
 	}
 }
 
-// TestOverflowValuesUncapped checks that in a family without a cap, the
-// overflow values are a series like any other, counted as live.
+// TestOverflowValuesUncapped checks that in a family without a series cap
+// or label length cap, the overflow values are a series like any other,
+// counted as live.
 func TestOverflowValuesUncapped(t *testing.T) {
-	r := NewRegistry()
+	r := NewRegistry(WithMaxLabelValueLength(0))
 	v := Must(r.Scope().CounterVec("c_total", "", []string{"k"}, WithMaxSeries(0)))
 	v.With(overflowValue).Inc()
 	if n := v.v.fam.live.Load(); n != 1 || seriesOf(v.With(overflowValue)).is(flagOverflow) {

@@ -4,6 +4,7 @@
 package otlp_test
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"maps"
@@ -259,7 +260,13 @@ func (a *app) register(f *family) error {
 		opts = append(opts, notch.WithExemplars())
 	}
 	if f.native {
-		opts = append(opts, notch.WithNativeBuckets(f.factor, f.maxBuckets))
+		opts = append(opts, notch.WithNativeBuckets())
+		if f.factor > 0 {
+			opts = append(opts, notch.WithNativeBucketFactor(f.factor))
+		}
+		if f.maxBuckets > 0 {
+			opts = append(opts, notch.WithNativeMaxBuckets(f.maxBuckets))
+		}
 	}
 	s := a.reg.Scope()
 	if f.constant != nil {
@@ -300,7 +307,7 @@ func (a *app) register(f *family) error {
 		a.steps = append(a.steps, func(k int) { c.AddWithExemplar(ser.addF(k), traceContext(ser.ex, k, true)) })
 	case counterFuncKind, gaugeFuncKind:
 		ser := f.series[0]
-		fn := func() float64 { return ser.value(int(a.tick.Load())) }
+		fn := func(context.Context) float64 { return ser.value(int(a.tick.Load())) }
 		var err error
 		if f.kind == counterFuncKind {
 			_, err = s.CounterFunc(f.name, f.help, fn, opts...)

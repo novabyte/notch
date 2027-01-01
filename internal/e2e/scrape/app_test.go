@@ -207,12 +207,12 @@ func newApp(t *testing.T) *app {
 	a.queue = notch.Must(r.Scope().IntGauge("e2e_queue_length", "Items in the queue."))
 	a.escapes = notch.Must(r.Scope().CounterVec("e2e_escapes_total", escHelp, []string{"value", "kind"}))
 	a.escGauge = notch.Must(r.Scope().GaugeVec("e2e_escapes_value", escHelp, []string{"value"}))
-	if _, err := r.Scope().CounterFunc("e2e_func_ticks_total", "Ticks, read from a func.", func() float64 {
+	if _, err := r.Scope().CounterFunc("e2e_func_ticks_total", "Ticks, read from a func.", func(context.Context) float64 {
 		return float64(a.funcTicks.Load())
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Scope().GaugeFunc("e2e_func_level_ratio", "A ratio, read from a func.", func() float64 {
+	if _, err := r.Scope().GaugeFunc("e2e_func_level_ratio", "A ratio, read from a func.", func(context.Context) float64 {
 		return math.Mod(float64(a.funcTicks.Load()), 10) / 10
 	}, notch.WithUnit("ratio")); err != nil {
 		t.Fatal(err)
@@ -229,10 +229,10 @@ func newApp(t *testing.T) *app {
 	a.level = notch.Must(r.Scope().Sub("e2e_sub").Gauge("level", "A gauge in a Sub scope."))
 	a.classic = notch.Must(r.Scope().Histogram("e2e_classic_seconds", "Classic histogram with negative and zero bounds.", classicBounds, notch.WithUnit("seconds"), notch.WithExemplars()))
 	a.exp.created["e2e_classic_seconds"] = time.Now()
-	a.native = notch.Must(r.Scope().Histogram("e2e_native_seconds", "Native-only histogram.", nil, notch.WithNativeBuckets(0, 0), notch.WithUnit("seconds"), notch.WithExemplars()))
+	a.native = notch.Must(r.Scope().Histogram("e2e_native_seconds", "Native-only histogram.", nil, notch.WithNativeBuckets(), notch.WithUnit("seconds"), notch.WithExemplars()))
 	a.exp.created["e2e_native_seconds"] = time.Now()
-	a.both = notch.Must(r.Scope().Histogram("e2e_both_seconds", "Histogram with classic and native buckets.", bothBounds, notch.WithNativeBuckets(2, 0), notch.WithUnit("seconds"), notch.WithExemplars()))
-	a.nativeVec = notch.Must(r.Scope().HistogramVec("e2e_native_vec_seconds", "Labeled native-only histogram.", []string{"op"}, nil, notch.WithNativeBuckets(1.1, 0), notch.WithUnit("seconds")))
+	a.both = notch.Must(r.Scope().Histogram("e2e_both_seconds", "Histogram with classic and native buckets.", bothBounds, notch.WithNativeBucketFactor(2), notch.WithUnit("seconds"), notch.WithExemplars()))
+	a.nativeVec = notch.Must(r.Scope().HistogramVec("e2e_native_vec_seconds", "Labeled native-only histogram.", []string{"op"}, nil, notch.WithNativeBucketFactor(1.1), notch.WithUnit("seconds")))
 	a.exCounter = notch.Must(r.Scope().Counter("e2e_exemplar_requests_total", "Counter with exemplars.", notch.WithExemplars()))
 	a.exFloat = notch.Must(r.Scope().FloatCounter("e2e_exemplar_cost_dollars_total", "Float counter with exemplars.", notch.WithExemplars(), notch.WithUnit("dollars")))
 
@@ -255,7 +255,7 @@ func newApp(t *testing.T) *app {
 	}
 
 	u := a.utf8
-	a.uDuration = notch.Must(u.Scope().HistogramVec("http.server.request.duration", "Duration of HTTP server requests.", []string{"http.request.method", "http.response.status_code"}, utf8Bounds, notch.WithNativeBuckets(0, 0)))
+	a.uDuration = notch.Must(u.Scope().HistogramVec("http.server.request.duration", "Duration of HTTP server requests.", []string{"http.request.method", "http.response.status_code"}, utf8Bounds, notch.WithNativeBuckets()))
 	a.uActive = notch.Must(u.Scope().IntGaugeVec("http.server.active_requests", "Requests in flight.", []string{"http.request.method"}))
 	a.uJobs = notch.Must(u.Scope().CounterVec("app.jobs.processed_total", "Jobs processed.", []string{"job.kind"}))
 	a.uTemp = notch.Must(u.Scope().Gauge("app.température", "Gauge with a non-ASCII name."))
@@ -543,18 +543,18 @@ func newEdgeApp() *edgeApp {
 	h := notch.Must(r.Scope().Histogram("edge_nan_classic", "Classic histogram with a NaN observation.", []float64{1, 2}))
 	h.Observe(1)
 	h.Observe(math.NaN())
-	h = notch.Must(r.Scope().Histogram("edge_nan_native", "Native-only histogram with a NaN observation.", nil, notch.WithNativeBuckets(0, 0)))
+	h = notch.Must(r.Scope().Histogram("edge_nan_native", "Native-only histogram with a NaN observation.", nil, notch.WithNativeBuckets()))
 	h.Observe(1)
 	h.Observe(math.NaN())
-	h = notch.Must(r.Scope().Histogram("edge_inf_native", "Native-only histogram with infinite observations.", nil, notch.WithNativeBuckets(0, 0)))
+	h = notch.Must(r.Scope().Histogram("edge_inf_native", "Native-only histogram with infinite observations.", nil, notch.WithNativeBuckets()))
 	h.Observe(1)
 	h.Observe(math.Inf(1))
 	h.Observe(math.Inf(-1))
-	h = notch.Must(r.Scope().Histogram("edge_wide_native", "Native-only histogram with values far apart.", nil, notch.WithNativeBuckets(0, 0)))
+	h = notch.Must(r.Scope().Histogram("edge_wide_native", "Native-only histogram with values far apart.", nil, notch.WithNativeBuckets()))
 	for _, v := range []float64{1e-300, 1e300, 1, -1e300, 5e-324} {
 		h.Observe(v)
 	}
-	h = notch.Must(r.Scope().Histogram("edge_inf_both", "Histogram with both kinds and infinite observations.", []float64{1}, notch.WithNativeBuckets(0, 0)))
+	h = notch.Must(r.Scope().Histogram("edge_inf_both", "Histogram with both kinds and infinite observations.", []float64{1}, notch.WithNativeBuckets()))
 	h.Observe(0.5)
 	h.Observe(math.Inf(1))
 	g := notch.Must(r.Scope().GaugeVec("edge_special", "Special gauge values.", []string{"v"}))

@@ -169,8 +169,8 @@ func BenchmarkObserve(b *testing.B) {
 		mean   bool
 	}{
 		{"Classic", nil, false, false},
-		{"Native", []notch.Option{notch.WithNativeBuckets(0, 0)}, false, false},
-		{"NativeMean", []notch.Option{notch.WithNativeBuckets(0, 0)}, false, true},
+		{"Native", []notch.Option{notch.WithNativeBuckets()}, false, false},
+		{"NativeMean", []notch.Option{notch.WithNativeBuckets()}, false, true},
 		{"Unread", nil, true, false},
 	} {
 		b.Run(c.name, func(b *testing.B) {
@@ -203,7 +203,7 @@ func BenchmarkStep(b *testing.B) {
 		opts []notch.Option
 	}{
 		{"Classic", nil},
-		{"Native", []notch.Option{notch.WithNativeBuckets(0, 0)}},
+		{"Native", []notch.Option{notch.WithNativeBuckets()}},
 	} {
 		b.Run(c.name, func(b *testing.B) {
 			reg, observe := benchServer(b, c.opts, false)
