@@ -907,29 +907,33 @@ func TestNativeQuantilePastBuckets(t *testing.T) {
 // at one observation and reappears at the next starts from zero at the
 // missing observation, rather than subtracting the stale pre-absence value.
 func TestRateAbsentResetsBase(t *testing.T) {
-	reg := notch.NewRegistry()
-	vec := notch.Must(reg.Scope().CounterVec("events_total", "", []string{"k"}))
-	o := notch.Must(newObserver(reg, Heuristic{Name: "r", Signal: Rate("events_total"), Threshold: 1000}))
-	t0 := time.Unix(0, 0)
+	synctest.Test(t, func(t *testing.T) {
+		reg := notch.NewRegistry()
+		vec := notch.Must(reg.Scope().CounterVec("events_total", "", []string{"k"}))
+		o := notch.Must(newObserver(reg, Heuristic{Name: "r", Signal: Rate("events_total"), Threshold: 1000}))
 
-	vec.With("a").Add(50)
-	o.Observe(t0)
-	vec.With("a").Add(50) // total 100
-	if rs := o.Observe(t0.Add(time.Second)); !rs[0].Valid || rs[0].Value != 50 {
-		t.Fatalf("before absence: got %+v, want 50", rs[0])
-	}
+		vec.With("a").Add(50)
+		o.Observe(time.Now())
+		time.Sleep(time.Second)
+		vec.With("a").Add(50) // total 100
+		if rs := o.Observe(time.Now()); !rs[0].Valid || rs[0].Value != 50 {
+			t.Fatalf("before absence: got %+v, want 50", rs[0])
+		}
 
-	// Delete the series so the signal is absent for one observation.
-	vec.Delete("a")
-	if rs := o.Observe(t0.Add(2 * time.Second)); rs[0].Valid {
-		t.Fatalf("during absence: got %+v, want invalid", rs[0])
-	}
+		// Delete the series so the signal is absent for one observation.
+		time.Sleep(time.Second)
+		vec.Delete("a")
+		if rs := o.Observe(time.Now()); rs[0].Valid {
+			t.Fatalf("during absence: got %+v, want invalid", rs[0])
+		}
 
-	// Recreate the series with value 120 one second later: rate should be 120/s.
-	vec.With("a").Add(120)
-	if rs := o.Observe(t0.Add(3 * time.Second)); !rs[0].Valid || rs[0].Value != 120 {
-		t.Fatalf("after reappearance: got %+v, want 120", rs[0])
-	}
+		// Recreate the series with value 120 one second later: rate should be 120/s.
+		time.Sleep(time.Second)
+		vec.With("a").Add(120)
+		if rs := o.Observe(time.Now()); !rs[0].Valid || rs[0].Value != 120 {
+			t.Fatalf("after reappearance: got %+v, want 120", rs[0])
+		}
+	})
 }
 
 func TestPerSeriesDeltaOnSeriesExpiry(t *testing.T) {

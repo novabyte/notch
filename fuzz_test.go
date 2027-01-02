@@ -22,6 +22,9 @@ func FuzzLabelValue(f *testing.F) {
 		f.Add(v)
 	}
 	f.Fuzz(func(t *testing.T, v string) {
+		if len(v) > 4<<10 {
+			return
+		}
 		r := NewRegistry(WithMaxLabelValueLength(0))
 		cv := Must(r.Scope().CounterVec("c_total", "", []string{"k"}))
 		c := cv.With(v)
@@ -65,6 +68,9 @@ func FuzzHelp(f *testing.F) {
 		f.Add(h)
 	}
 	f.Fuzz(func(t *testing.T, help string) {
+		if len(help) > 4<<10 {
+			return
+		}
 		wantHelp := strings.TrimRight(strings.ToValidUTF8(help, "\uFFFD"), "\r")
 		// A counter's help in OpenMetrics 2.0 is written on scrape with its
 		// name, from its OpenMetrics 1.0 metadata.

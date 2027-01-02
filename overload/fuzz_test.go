@@ -66,6 +66,9 @@ func FuzzObserve(f *testing.F) {
 			3, 0, 0, 1, 1, 1, 2, 1, 0, 1, 5, 0, 1, 1, 3, 1, 1, 0, // step 1
 			2, 0, 0, 1, 1, 1, 0, 1, 0, 2, 3, 2, // step 2
 		},
+		// Regression seed: distinct invalid UTF-8 bytes sanitizing to the same
+		// U+FFFD series key on delete+recreate within one step.
+		[]byte("0010101000C00000A10002A00101000M0010000111700000019000120001000001\xa71000011110000000001000011100001000010000000000002\xfa\x8400001\xf810"),
 	} {
 		f.Add(seed)
 	}
@@ -405,10 +408,12 @@ func (w *world) update(in *fuzzInput) {
 		return
 	}
 	values := make([]string, f.vars)
+	clean := make([]string, f.vars)
 	for j := range values {
 		values[j] = in.labelValue()
+		clean[j] = strings.ToValidUTF8(values[j], "\uFFFD")
 	}
-	delKey := fmt.Sprintf("%s\x00%d\x00%q", f.text, i, values)
+	delKey := fmt.Sprintf("%s\x00%d\x00%q", f.text, i, clean)
 	if f.del != nil && in.intn(8) == 0 {
 		f.del(i, values)
 		w.deletedThisStep[delKey] = true
