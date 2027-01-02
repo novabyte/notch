@@ -8,11 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- **Breaking:** `collectors.RegisterGoRuntimeMetrics` now validates requested runtime metric names against eligible `runtime/metrics` entries (returning `notch.ErrInvalid` on unknown or ineligible names) and returns `notch.ErrConflict` when re-registered in the same scope with a different name set.
 - Cumulative series start times remain frozen at creation across wall-clock steps while gauges and exemplar timestamps track resynced wall time.
 
 ### Fixed
 
 - Core registry: Fixed collector and `VecFunc` unregister/re-registration races during scrapes, staged `VecFunc` updates for atomic publication, kept slow scrape callbacks from blocking unrelated targeted reads (`overload`) while preserving per-func serialization, context cancellation, and zero-allocation named scalar reads, fixed double-counted wall-clock offsets on OpenMetrics 2.0 histogram exemplars and native histogram negative-sum ordering, enforced raw label-value length bounds before UTF-8 sanitization, cleaned up panicking vector callbacks without affecting sibling scopes, and checked scrape cancellation through the final family.
+- `collectors`: Exempted internal self-collector metrics from label-value length caps and aligned `notch_callback_panics_total` help text with all recovered callbacks.
 
 ## [0.10.0] - 2027-01-02
 

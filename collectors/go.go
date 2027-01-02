@@ -133,18 +133,31 @@ func RegisterGo(s *notch.Scope) error {
 //
 // The values are read when the collector is registered, then on each
 // scrape with a single runtime/metrics.Read call, which doesn't allocate.
-// Registering the collector again in the same scope does nothing.
+// Each requested name must match an eligible runtime/metrics entry (not
+// deprecated, not /godebug/*, not already owned by RegisterGo, and of a
+// supported kind); otherwise RegisterGoRuntimeMetrics returns an error
+// wrapping notch.ErrInvalid. Re-registering the same canonical name set in
+// the same scope does nothing; re-registering with a different name set in
+// the same scope returns an error wrapping notch.ErrConflict.
+type runtimeMetricSet string
+
 func RegisterGoRuntimeMetrics(s *notch.Scope, names ...string) error {
-	for _, name := range names {
-		if !strings.HasPrefix(name, "/") {
-			return fmt.Errorf("%w: invalid runtime metric name %q", notch.ErrInvalid, name)
+	var owner runtimeMetricSet
+	var canon []string
+	if len(names) > 0 {
+		eligible := eligibleRuntimeMetrics()
+		for _, name := range names {
+			if !eligible[name] {
+				return fmt.Errorf("%w: unsupported or unknown runtime metric %q", notch.ErrInvalid, name)
+			}
 		}
-		if _, ok := goMetricName(name, false); !ok {
-			return fmt.Errorf("%w: invalid runtime metric name %q", notch.ErrInvalid, name)
-		}
+		canon = slices.Clone(names)
+		slices.Sort(canon)
+		canon = slices.Compact(canon)
+		owner = runtimeMetricSet(strings.Join(canon, "\x00"))
 	}
-	_, err := link.AddCollector(s, "goruntime", nil, func(register link.Registrar) (func(), error) {
-		c, err := newGoRuntimeCollector(register, names)
+	_, err := link.AddCollector(s, "goruntime", owner, func(register link.Registrar) (func(), error) {
+		c, err := newGoRuntimeCollector(register, canon)
 		if err != nil {
 			return nil, err
 		}
@@ -154,6 +167,33 @@ func RegisterGoRuntimeMetrics(s *notch.Scope, names ...string) error {
 		return c.update, nil
 	})
 	return err
+}
+
+func isEligibleRuntimeMetric(d rtmetrics.Description) bool {
+	switch {
+	case strings.HasPrefix(d.Name, "/godebug/"), strings.HasPrefix(d.Description, "Deprecated"):
+		return false
+	case d.Kind != rtmetrics.KindUint64 && d.Kind != rtmetrics.KindFloat64 && d.Kind != rtmetrics.KindFloat64Histogram:
+		return false
+	case d.Kind == rtmetrics.KindFloat64Histogram && !d.Cumulative:
+		return false
+	case slices.Contains(goDefaultMetrics, d.Name):
+		return false
+	}
+	hist := d.Kind == rtmetrics.KindFloat64Histogram
+	_, ok := goMetricName(d.Name, d.Cumulative && !hist)
+	return ok
+}
+
+func eligibleRuntimeMetrics() map[string]bool {
+	all := rtmetrics.All()
+	eligible := make(map[string]bool, len(all))
+	for _, d := range all {
+		if isEligibleRuntimeMetric(d) {
+			eligible[d.Name] = true
+		}
+	}
+	return eligible
 }
 
 // goCollector mirrors runtime metrics, one sample per metric. memStats and
@@ -232,17 +272,10 @@ func newGoRuntimeCollector(register link.Registrar, names []string) (*goCollecto
 	var descs []rtmetrics.Description
 	hasHist := false
 	for _, d := range rtmetrics.All() {
-		switch {
-		case strings.HasPrefix(d.Name, "/godebug/"), strings.HasPrefix(d.Description, "Deprecated"):
+		if !isEligibleRuntimeMetric(d) {
 			continue
-		case d.Kind != rtmetrics.KindUint64 && d.Kind != rtmetrics.KindFloat64 && d.Kind != rtmetrics.KindFloat64Histogram:
-			continue
-		case d.Kind == rtmetrics.KindFloat64Histogram && !d.Cumulative:
-			// Prometheus/Notch histograms are cumulative distributions.
-			continue
-		case slices.Contains(goDefaultMetrics, d.Name):
-			continue
-		case len(names) > 0 && !slices.Contains(names, d.Name):
+		}
+		if len(names) > 0 && !slices.Contains(names, d.Name) {
 			continue
 		}
 		if d.Kind == rtmetrics.KindFloat64Histogram {

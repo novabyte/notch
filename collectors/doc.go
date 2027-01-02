@@ -21,8 +21,9 @@
 // has read its source once. It registers its metrics all at once: if one
 // of them conflicts with a metric already registered, none of them is, and
 // the error wraps notch.ErrConflict. Registering a collector again in
-// the same scope does nothing, except that registering another *sql.DB in
-// a scope that has one is an ErrConflict. RegisterDB returns a function
+// the same scope does nothing, except that registering another *sql.DB or
+// a different RegisterGoRuntimeMetrics name set in a scope that already
+// has one is an ErrConflict. RegisterDB returns a function
 // that removes its collector and series, for a pool closed before the
 // program ends. A nil scope, or a nil *sql.DB for RegisterDB, is an error
 // wrapping notch.ErrInvalid. On a scope from notch.NewDiscard, the

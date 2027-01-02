@@ -350,9 +350,16 @@ func TestGoSelectiveRuntimeMetrics(t *testing.T) {
 		if _, ok := fams["go_gc_heap_allocs_by_size_bytes"]; ok {
 			t.Error("unselected histogram go_gc_heap_allocs_by_size_bytes was registered")
 		}
-		// Registering again in the same scope is idempotent.
-		if err := RegisterGoRuntimeMetrics(r.Scope()); err != nil {
+		// Registering the same canonical name set (reordered / duplicated) is idempotent.
+		if err := RegisterGoRuntimeMetrics(r.Scope(), "/gc/heap/live:bytes", "/sched/latencies:seconds", "/gc/heap/live:bytes"); err != nil {
 			t.Fatal(err)
+		}
+		// Registering a different name set (or all metrics) in the same scope conflicts.
+		if err := RegisterGoRuntimeMetrics(r.Scope()); !errors.Is(err, notch.ErrConflict) {
+			t.Errorf("RegisterGoRuntimeMetrics(all) after subset = %v, want ErrConflict", err)
+		}
+		if err := RegisterGoRuntimeMetrics(r.Scope(), "/sched/latencies:seconds"); !errors.Is(err, notch.ErrConflict) {
+			t.Errorf("RegisterGoRuntimeMetrics(different subset) = %v, want ErrConflict", err)
 		}
 		if out := scrape(r); strings.Count(out, "# TYPE go_sched_latencies_seconds histogram") != 1 {
 			t.Fatalf("go_sched_latencies_seconds emitted %d times, want 1", strings.Count(out, "# TYPE go_sched_latencies_seconds histogram"))
@@ -380,7 +387,15 @@ func TestGoSelectiveRuntimeMetrics(t *testing.T) {
 
 	t.Run("InvalidNames", func(t *testing.T) {
 		r := notch.NewRegistry()
-		for _, bad := range []string{"", "sched/latencies:seconds", "/no-unit", "/:bytes", "/x:"} {
+		for _, bad := range []string{
+			"",
+			"sched/latencies:seconds",
+			"/no-unit",
+			"/:bytes",
+			"/x:",
+			"/sched/latenciez:seconds", // typo
+			"/gc/gomemlimit:bytes",     // owned by RegisterGo
+		} {
 			if err := RegisterGoRuntimeMetrics(r.Scope(), bad); !errors.Is(err, notch.ErrInvalid) {
 				t.Errorf("RegisterGoRuntimeMetrics(%q) = %v, want ErrInvalid", bad, err)
 			}

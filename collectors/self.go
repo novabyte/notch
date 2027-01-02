@@ -15,7 +15,8 @@ import (
 //     idle expiry removed and the deleted ones;
 //   - notch_overflow_lookups_total, for each family capped by default or
 //     by WithMaxSeries, the lookups (With or TryWith) of label values
-//     that got the overflow series because the family was full;
+//     that got the overflow series because the family was full or a label
+//     value exceeded WithMaxLabelValueLength;
 //   - notch_series_expired_total, for each family with an idle timeout,
 //     the series idle expiry removed, including the ones that came back;
 //   - notch_scrapes_total and notch_scrape_duration_seconds_total, the
@@ -24,8 +25,8 @@ import (
 //     functions to the end of the encoding, without writing the response;
 //   - notch_scrapes_rejected_total, HTTP scrape requests rejected with
 //     503 Service Unavailable because WithMaxRequestsInFlight was reached;
-//   - notch_callback_panics_total, panics recovered from OnCollect and
-//     func callbacks during scrapes;
+//   - notch_callback_panics_total, panics recovered from OnCollect, func,
+//     WithOnOverflow, and overload Classify callbacks;
 //   - notch_invalid_samples_total, counter callback samples omitted
 //     because they were negative or NaN.
 //
@@ -49,10 +50,10 @@ func RegisterSelf(s *notch.Scope) error {
 		var p plan
 		p.gaugeVec(&c.series, "notch_series", "Series of each family with variable labels, without the overflow series.", "family")
 		p.noStart = true
-		p.counterVec(&c.overflows, "notch_overflow_lookups_total", "Lookups of label values that got the overflow series of a full family.", "family")
+		p.counterVec(&c.overflows, "notch_overflow_lookups_total", "Lookups of label values that got the overflow series because a family was full or a label value exceeded the maximum length.", "family")
 		p.counterVec(&c.expired, "notch_series_expired_total", "Series idle expiry removed from a family.", "family")
 		p.counter(&c.scrapesRejected, "notch_scrapes_rejected_total", "HTTP scrape requests rejected because the in-flight scrape limit was reached.")
-		p.counter(&c.callbackPanics, "notch_callback_panics_total", "Panics recovered from scrape callbacks.")
+		p.counter(&c.callbackPanics, "notch_callback_panics_total", "Panics recovered from callbacks.")
 		p.counter(&c.invalidSamples, "notch_invalid_samples_total", "Counter callback samples omitted because they were negative or NaN.")
 		p.noStart = false
 		p.counter(&c.scrapes, "notch_scrapes_total", "Scrapes of the registry in every format.")

@@ -156,3 +156,29 @@ type noStartVisitor struct{ noStart map[string]bool }
 
 func (v *noStartVisitor) Family(f *link.Family) { v.noStart[f.Name] = f.NoStart }
 func (v *noStartVisitor) Series(*link.Series)   {}
+
+func TestSelfCollectorExemptFromMaxLabelValueLength(t *testing.T) {
+	var overflowed []string
+	r := notch.NewRegistry(
+		notch.WithMaxLabelValueLength(8),
+		notch.WithOnOverflow(func(family string) {
+			overflowed = append(overflowed, family)
+		}),
+	)
+	longName := "very_long_application_requests_total"
+	v := notch.Must(r.Scope().CounterVec(longName, "", []string{"k"}))
+	v.With("ok").Inc()
+	if err := RegisterSelf(r.Scope()); err != nil {
+		t.Fatal(err)
+	}
+	out := scrape(r)
+	if !strings.Contains(out, `notch_series{family="`+longName+`"} 1`) {
+		t.Errorf("self collector truncated/overflowed family name %q:\n%s", longName, out)
+	}
+	if strings.Contains(out, `notch_series{family="__overflow__"}`) {
+		t.Errorf("self collector routed internal family name to __overflow__:\n%s", out)
+	}
+	if len(overflowed) != 0 {
+		t.Errorf("WithOnOverflow called during self-collector scrape: %v", overflowed)
+	}
+}
