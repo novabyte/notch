@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.10.0] - 2027-01-02
+
 ### Added
 
 - `rpcmetrics`: New zero-dependency package recording ConnectRPC and `grpc-go` server and client call durations, active calls, canonical status codes, `error_type`, and trace exemplars without steady-state allocations (`Config`, `Start`/`End`/`EndPanic`, `CodeOK`, `Server.Scope`).
@@ -72,5 +74,6 @@ The first preview release. It requires Go 1.26 or later and has no dependencies 
 - The `otlp` package pushes metrics over OTLP/HTTP, in protobuf or JSON, to an OpenTelemetry Collector, Prometheus or another backend. It's configured by the standard `OTEL_*` environment variables, retries failed exports, exports one last time on `Shutdown`, and supports delta temporality.
 - **Experimental:** the `x/overload` package sheds load from HTTP, gRPC and ConnectRPC servers when heuristics it reads from their metrics show overload, such as their latency or the time requests wait for a resource. A `Throttle` adapts its limit several times a second, with fair shares per client and priorities, and answers the requests it sheds in their own protocol.
 
-[Unreleased]: https://github.com/novabyte/notch/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/novabyte/notch/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/novabyte/notch/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/novabyte/notch/releases/tag/v0.9.0
