@@ -22,9 +22,8 @@ const other = "_OTHER"
 var epoch = time.Now()
 
 // since returns the monotonic time since epoch. Unlike time.Now, it doesn't
-// read the wall clock, which takes longer on some systems. Tests replace
-// it.
-var since = func() time.Duration {
+// read the wall clock, which takes longer on some systems.
+func since() time.Duration {
 	return time.Since(epoch)
 }
 

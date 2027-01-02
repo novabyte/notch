@@ -6,7 +6,6 @@ package overload
 import (
 	"context"
 	"fmt"
-	"io"
 	"log/slog"
 	"math"
 	"math/rand/v2"
@@ -619,7 +618,7 @@ func checkThrottleLiveness(t *testing.T, data []byte) {
 		}
 		maxInFlight := []int{0, 4, 16}[in.intn(3)]
 
-		discard := slog.NewTextHandler(io.Discard, nil)
+		discard := slog.DiscardHandler
 		cfg := ThrottleConfig{
 			Heuristics: []Heuristic{
 				{

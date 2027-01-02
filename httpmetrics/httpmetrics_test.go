@@ -19,8 +19,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/novabyte/notch"
@@ -773,45 +773,50 @@ func TestRegistration(t *testing.T) {
 	}
 }
 
-// fakeClock makes since advance by step at each call until the test ends.
-func fakeClock(t *testing.T, step time.Duration) {
-	t.Helper()
-	var calls atomic.Int64
-	old := since
-	since = func() time.Duration { return time.Duration(calls.Add(1)) * step }
-	t.Cleanup(func() { since = old })
+type sleepTransport struct {
+	delay time.Duration
+	resp  *http.Response
+}
+
+func (t sleepTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	time.Sleep(t.delay)
+	return t.resp, nil
 }
 
 // TestLatency checks the latency a Server and a Client record: the time
 // between the clock readings before and after the request.
 func TestLatency(t *testing.T) {
-	fakeClock(t, 300*time.Millisecond)
-	reg := notch.NewRegistry()
-	s := notch.Must(NewServer(reg.Scope(), ServerConfig{}))
-	s.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
-	c := notch.Must(NewClient(reg.Scope(), ClientConfig{}))
-	_, _ = c.Wrap(staticTransport{&http.Response{StatusCode: http.StatusOK}}).RoundTrip(httptest.NewRequest("GET", "/", nil))
-	equalLines(t, samples(t, reg, `le="0.25"`, `le="0.5"`, "_sum"), []string{
-		`http_client_request_duration_seconds_bucket{error_type="",http_request_method="GET",http_response_status_code="200",le="0.25"} 0`,
-		`http_client_request_duration_seconds_bucket{error_type="",http_request_method="GET",http_response_status_code="200",le="0.5"} 1`,
-		`http_client_request_duration_seconds_sum{error_type="",http_request_method="GET",http_response_status_code="200"} 0.3`,
-		`http_server_request_duration_seconds_bucket{error_type="",http_request_method="GET",http_response_status_code="200",http_route="",le="0.25"} 0`,
-		`http_server_request_duration_seconds_bucket{error_type="",http_request_method="GET",http_response_status_code="200",http_route="",le="0.5"} 1`,
-		`http_server_request_duration_seconds_sum{error_type="",http_request_method="GET",http_response_status_code="200",http_route=""} 0.3`,
-	})
+	synctest.Test(t, func(t *testing.T) {
+		reg := notch.NewRegistry()
+		s := notch.Must(NewServer(reg.Scope(), ServerConfig{}))
+		s.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(300 * time.Millisecond)
+		})).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+		c := notch.Must(NewClient(reg.Scope(), ClientConfig{}))
+		_, _ = c.Wrap(sleepTransport{300 * time.Millisecond, &http.Response{StatusCode: http.StatusOK}}).RoundTrip(httptest.NewRequest("GET", "/", nil))
+		equalLines(t, samples(t, reg, `le="0.25"`, `le="0.5"`, "_sum"), []string{
+			`http_client_request_duration_seconds_bucket{error_type="",http_request_method="GET",http_response_status_code="200",le="0.25"} 0`,
+			`http_client_request_duration_seconds_bucket{error_type="",http_request_method="GET",http_response_status_code="200",le="0.5"} 1`,
+			`http_client_request_duration_seconds_sum{error_type="",http_request_method="GET",http_response_status_code="200"} 0.3`,
+			`http_server_request_duration_seconds_bucket{error_type="",http_request_method="GET",http_response_status_code="200",http_route="",le="0.25"} 0`,
+			`http_server_request_duration_seconds_bucket{error_type="",http_request_method="GET",http_response_status_code="200",http_route="",le="0.5"} 1`,
+			`http_server_request_duration_seconds_sum{error_type="",http_request_method="GET",http_response_status_code="200",http_route=""} 0.3`,
+		})
 
-	// Exact match with notch.DurationBuckets at 1128ms, where
-	// time.Duration.Seconds rounds 1 ULP higher.
-	fakeClock(t, 1128*time.Millisecond)
-	reg2 := notch.NewRegistry()
-	bounds := notch.DurationBuckets(1128 * time.Millisecond)
-	s2 := notch.Must(NewServer(reg2.Scope(), ServerConfig{Buckets: bounds}))
-	s2.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
-	c2 := notch.Must(NewClient(reg2.Scope(), ClientConfig{Buckets: bounds}))
-	_, _ = c2.Wrap(staticTransport{&http.Response{StatusCode: http.StatusOK}}).RoundTrip(httptest.NewRequest("GET", "/", nil))
-	equalLines(t, samples(t, reg2, `le="1.128"`), []string{
-		`http_client_request_duration_seconds_bucket{error_type="",http_request_method="GET",http_response_status_code="200",le="1.128"} 1`,
-		`http_server_request_duration_seconds_bucket{error_type="",http_request_method="GET",http_response_status_code="200",http_route="",le="1.128"} 1`,
+		// Exact match with notch.DurationBuckets at 1128ms, where
+		// time.Duration.Seconds rounds 1 ULP higher.
+		reg2 := notch.NewRegistry()
+		bounds := notch.DurationBuckets(1128 * time.Millisecond)
+		s2 := notch.Must(NewServer(reg2.Scope(), ServerConfig{Buckets: bounds}))
+		s2.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(1128 * time.Millisecond)
+		})).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+		c2 := notch.Must(NewClient(reg2.Scope(), ClientConfig{Buckets: bounds}))
+		_, _ = c2.Wrap(sleepTransport{1128 * time.Millisecond, &http.Response{StatusCode: http.StatusOK}}).RoundTrip(httptest.NewRequest("GET", "/", nil))
+		equalLines(t, samples(t, reg2, `le="1.128"`), []string{
+			`http_client_request_duration_seconds_bucket{error_type="",http_request_method="GET",http_response_status_code="200",le="1.128"} 1`,
+			`http_server_request_duration_seconds_bucket{error_type="",http_request_method="GET",http_response_status_code="200",http_route="",le="1.128"} 1`,
+		})
 	})
 }
 

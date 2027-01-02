@@ -10,8 +10,8 @@ import (
 	"math"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/novabyte/notch"
@@ -42,54 +42,55 @@ func equalLines(t *testing.T, got, want []string) {
 	}
 }
 
-func fakeClock(t *testing.T, step time.Duration) {
-	t.Helper()
-	var calls atomic.Int64
-	old := since
-	since = func() time.Duration { return time.Duration(calls.Add(1)) * step }
-	t.Cleanup(func() { since = old })
-}
-
 func TestServerAndClient(t *testing.T) {
-	fakeClock(t, 100*time.Millisecond)
-	reg := notch.NewRegistry()
-	srv := notch.Must(NewServer(reg.Scope(), ServerConfig{
-		System: SystemConnect,
-	}))
-	cli := notch.Must(NewClient(reg.Scope().Tagged(notch.Labels{"peer": "users"}), ClientConfig{
-		System: SystemGRPC,
-	}))
+	synctest.Test(t, func(t *testing.T) {
+		reg := notch.NewRegistry()
+		srv := notch.Must(NewServer(reg.Scope(), ServerConfig{
+			System: SystemConnect,
+		}))
+		cli := notch.Must(NewClient(reg.Scope().Tagged(notch.Labels{"peer": "users"}), ClientConfig{
+			System: SystemGRPC,
+		}))
 
-	c1 := srv.Start("/acme.users.v1.UserService/GetUser")
-	if got := srv.active.Value(); got != 1 {
-		t.Fatalf("server active = %d, want 1", got)
-	}
-	c1.End(t.Context(), CodeOK)
-	// Idempotent End must not double-count or go negative.
-	c1.End(t.Context(), CodeUnavailable)
+		c1 := srv.Start("/acme.users.v1.UserService/GetUser")
+		if got := srv.active.Value(); got != 1 {
+			t.Fatalf("server active = %d, want 1", got)
+		}
+		time.Sleep(100 * time.Millisecond)
+		c1.End(t.Context(), CodeOK)
+		// Idempotent End must not double-count or go negative.
+		c1.End(t.Context(), CodeUnavailable)
 
-	c2 := srv.Start("acme.users.v1.UserService/GetUser")
-	c2.End(t.Context(), "NOT_FOUND")
+		c2 := srv.Start("acme.users.v1.UserService/GetUser")
+		time.Sleep(100 * time.Millisecond)
+		c2.End(t.Context(), "NOT_FOUND")
 
-	c3 := srv.Start("/acme.users.v1.UserService/DeleteUser")
-	c3.EndPanic(t.Context())
-	c3.EndPanic(t.Context())
+		c3 := srv.Start("/acme.users.v1.UserService/DeleteUser")
+		time.Sleep(100 * time.Millisecond)
+		c3.EndPanic(t.Context())
+		c3.EndPanic(t.Context())
 
-	// Zero Call is a no-op.
-	var zero Call
-	zero.End(t.Context(), CodeOK)
-	zero.EndPanic(t.Context())
+		// Zero Call is a no-op.
+		var zero Call
+		zero.End(t.Context(), CodeOK)
+		zero.EndPanic(t.Context())
 
-	cc := cli.Start("/acme.users.v1.UserService/GetUser")
-	cc.End(t.Context(), GRPCStatusCode(14))
+		cc := cli.Start("/acme.users.v1.UserService/GetUser")
+		time.Sleep(100 * time.Millisecond)
+		cc.End(t.Context(), GRPCStatusCode(14))
 
-	equalLines(t, samples(t, reg, "_count", "active"), []string{
-		`rpc_client_active_requests{peer="users"} 0`,
-		`rpc_client_duration_seconds_count{error_type="unavailable",peer="users",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="unavailable",rpc_system="grpc"} 1`,
-		`rpc_server_active_requests 0`,
-		`rpc_server_duration_seconds_count{error_type="panic",rpc_method="DeleteUser",rpc_service="acme.users.v1.UserService",rpc_status_code="internal",rpc_system="connect_rpc"} 1`,
-		`rpc_server_duration_seconds_count{error_type="not_found",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="not_found",rpc_system="connect_rpc"} 1`,
-		`rpc_server_duration_seconds_count{error_type="",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="ok",rpc_system="connect_rpc"} 1`,
+		equalLines(t, samples(t, reg, "_count", "_sum", "active"), []string{
+			`rpc_client_active_requests{peer="users"} 0`,
+			`rpc_client_duration_seconds_sum{error_type="unavailable",peer="users",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="unavailable",rpc_system="grpc"} 0.1`,
+			`rpc_client_duration_seconds_count{error_type="unavailable",peer="users",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="unavailable",rpc_system="grpc"} 1`,
+			`rpc_server_active_requests 0`,
+			`rpc_server_duration_seconds_sum{error_type="panic",rpc_method="DeleteUser",rpc_service="acme.users.v1.UserService",rpc_status_code="internal",rpc_system="connect_rpc"} 0.1`,
+			`rpc_server_duration_seconds_count{error_type="panic",rpc_method="DeleteUser",rpc_service="acme.users.v1.UserService",rpc_status_code="internal",rpc_system="connect_rpc"} 1`,
+			`rpc_server_duration_seconds_sum{error_type="not_found",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="not_found",rpc_system="connect_rpc"} 0.1`,
+			`rpc_server_duration_seconds_count{error_type="not_found",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="not_found",rpc_system="connect_rpc"} 1`,
+			`rpc_server_duration_seconds_sum{error_type="",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="ok",rpc_system="connect_rpc"} 0.1`,
+			`rpc_server_duration_seconds_count{error_type="",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="ok",rpc_system="connect_rpc"} 1`,
+		})
 	})
 }
 

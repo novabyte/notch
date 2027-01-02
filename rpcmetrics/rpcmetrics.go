@@ -118,7 +118,7 @@ func NormalizeCode(code string) string {
 
 var epoch = time.Now()
 
-var since = func() time.Duration {
+func since() time.Duration {
 	return time.Since(epoch)
 }
 

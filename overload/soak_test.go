@@ -91,7 +91,7 @@ func TestSoak(t *testing.T) {
 		MinLimit:    2,
 		MaxInFlight: 64,
 		Fuse:        overload.FusePolicy{Melts: 2, Window: 4, Reset: 150 * time.Millisecond},
-		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:      slog.New(slog.DiscardHandler),
 		Classify: func(r *http.Request) overload.Request {
 			if r.Header.Get("X-Panic-Classify") == "1" {
 				classifyPanics.Add(1)
