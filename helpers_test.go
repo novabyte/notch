@@ -198,6 +198,7 @@ func samplesOnly(out string) string {
 func fakeClock(r *Registry) *atomic.Int64 {
 	var now atomic.Int64
 	r.now = now.Load
+	r.realWall = false
 	r.wallNow = nil
 	return &now
 }

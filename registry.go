@@ -37,8 +37,11 @@ type Registry struct {
 	// now returns monotonic nanoseconds, so a step of the wall clock
 	// doesn't expire series. Tests replace it.
 	now func() int64
-	// wallNow returns wall-clock Unix nanoseconds for detecting NTP steps
-	// and VM/container suspends. nil when a test replaces now with fakeClock.
+	// startTime is the time.Time captured when the registry was created,
+	// used for single-read wall/monotonic resync when realWall is true.
+	startTime time.Time
+	realWall  bool
+	// wallNow, if non-nil, overrides wall-clock Unix nanoseconds in tests.
 	wallNow func() int64
 	// startUnixNano is the wall clock time when now was 0, in nanoseconds
 	// since the epoch. wallOffset adjusts it if wallNow drifts from
@@ -173,7 +176,8 @@ func NewRegistry(opts ...RegistryOption) *Registry {
 	r := &Registry{
 		seed:          maphash.MakeSeed(),
 		now:           func() int64 { return int64(time.Since(start)) },
-		wallNow:       wallNowUnixNano,
+		startTime:     start,
+		realWall:      true,
 		startUnixNano: start.UnixNano(),
 		families:      make(map[string]*family),
 		reserved:      make(map[string]string),
@@ -186,19 +190,23 @@ func NewRegistry(opts ...RegistryOption) *Registry {
 	return r
 }
 
-func wallNowUnixNano() int64 { return time.Now().UnixNano() }
-
-const wallDriftThreshold = int64(time.Millisecond)
+const wallDriftThreshold = int64(50 * time.Millisecond)
 
 func (r *Registry) wallBase() int64 {
 	return r.startUnixNano + r.wallOffset.Load()
 }
 
 func (r *Registry) resyncWall() {
-	if r.wallNow == nil {
+	var want int64
+	switch {
+	case r.wallNow != nil:
+		want = r.wallNow() - r.now()
+	case r.realWall:
+		t := time.Now()
+		want = t.UnixNano() - int64(t.Sub(r.startTime))
+	default:
 		return
 	}
-	want := r.wallNow() - r.now()
 	if drift := want - r.wallBase(); drift > wallDriftThreshold || drift < -wallDriftThreshold {
 		r.wallOffset.Store(want - r.startUnixNano)
 	}

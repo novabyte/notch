@@ -469,8 +469,17 @@ func TestWallClockStepResync(t *testing.T) {
 	c := Must(r.Scope().Counter("c_total", ""))
 	c.Inc()
 
-	mono.Add(int64(time.Second))
-	wall.Add(int64(11 * time.Second))
+	// Small jitter below wallDriftThreshold must not shift wallBase (which
+	// would move unchanged exemplar timestamps backwards).
+	mono.Add(int64(10 * time.Millisecond))
+	wall.Add(int64(5 * time.Millisecond))
+	r.resyncWall()
+	if got := r.wallBase(); got != base {
+		t.Fatalf("small jitter shifted wallBase to %d, want %d", got, base)
+	}
+
+	mono.Store(int64(time.Second))
+	wall.Store(base + int64(11*time.Second))
 
 	om := scrapeOpenMetrics(r, true)
 	if !strings.Contains(om, "c_created 1700000010.0\n") {
