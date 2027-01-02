@@ -55,8 +55,14 @@ func init() {
 	}
 	link.Clock = func(reg any) (time.Time, time.Duration) {
 		r := reg.(*Registry)
+		r.mustInit()
 		r.resyncWall()
-		return time.Unix(0, r.wallBase()), time.Duration(r.now())
+		return time.Unix(0, r.startUnixNano), time.Duration(r.now())
+	}
+	link.ReportCallbackPanic = func(reg any, family string, recovered any) {
+		if r, ok := reg.(*Registry); ok && r != nil {
+			r.reportCallbackPanic(family, recovered)
+		}
 	}
 	link.ReadStats = func(reg any, st *link.Stats) {
 		reg.(*Registry).readStats(st)

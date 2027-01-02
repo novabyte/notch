@@ -209,10 +209,8 @@ type family struct {
 	expired atomic.Uint64
 
 	// sorted holds the series sorted by labels, with flagListed set.
-	// skipScrape omits the family from the current scrape after a callback
-	// panic. Both are only touched under the registry's scrape slot.
-	sorted     []*series
-	skipScrape bool
+	// It is only touched under the registry's scrape slot.
+	sorted []*series
 
 	// Rendered once at registration.
 	//
@@ -411,7 +409,8 @@ func (f *family) getHidden(h uint64, cv []string) (s *series, isNew bool) {
 }
 
 func (f *family) newSeries(h uint64, cv, vv []string, fn func(context.Context) float64, overflow bool) *series {
-	s := &series{fam: f, hash: h, created: f.reg.now()}
+	now := f.reg.now()
+	s := &series{fam: f, hash: h, created: now + f.reg.wallOffset.Load()}
 	if f.reg.discard {
 		flags := flagDiscard
 		if overflow {
@@ -430,14 +429,14 @@ func (f *family) newSeries(h uint64, cv, vv []string, fn func(context.Context) f
 	case f.idle > 0 || fn != nil:
 		s.extra = new(seriesExtra)
 		if fn != nil {
-			m := &extraMore{}
+			m := &extraMore{evalSlot: make(chan struct{}, 1)}
 			holder := fn
 			m.fn.Store(&holder)
 			s.extra.more = m
 		}
 	}
 	if s.extra != nil {
-		s.extra.lastActive.Store(s.created)
+		s.extra.lastActive.Store(now)
 	}
 	if overflow {
 		s.flags.Store(flagOverflow)

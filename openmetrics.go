@@ -65,10 +65,11 @@ func integral[T string | []byte](num T) bool {
 	return true
 }
 
-// appendCreated appends the wall clock time of created, a time of the
-// registry's clock, in seconds since the epoch, with up to nine decimals.
+// appendCreated appends the wall clock time of created, an offset from the
+// registry's immutable startUnixNano, in seconds since the epoch, with up
+// to nine decimals.
 func (r *Registry) appendCreated(b []byte, created int64) []byte {
-	t := r.wallBase() + created
+	t := r.startUnixNano + created
 	if t < 0 {
 		b = append(b, '-')
 		t = -t

@@ -466,8 +466,10 @@ func TestWallClockStepResync(t *testing.T) {
 	r.now = mono.Load
 	r.wallNow = wall.Load
 
-	c := Must(r.Scope().Counter("c_total", ""))
-	c.Inc()
+	c := Must(r.Scope().Counter("c_total", "", WithExemplars()))
+	c.AddWithExemplar(1, testTrace(0x01, true))
+	h := Must(r.Scope().Histogram("h", "", []float64{1}, WithExemplars()))
+	h.ObserveWithExemplar(0.5, testTrace(0x02, true))
 
 	// Small jitter below wallDriftThreshold must not shift wallBase (which
 	// would move unchanged exemplar timestamps backwards).
@@ -482,11 +484,32 @@ func TestWallClockStepResync(t *testing.T) {
 	wall.Store(base + int64(11*time.Second))
 
 	om := scrapeOpenMetrics(r, true)
-	if !strings.Contains(om, "c_created 1700000010.0\n") {
-		t.Errorf("created timestamp did not track wall-clock step:\n%s", om)
+	// Existing cumulative series keep their frozen creation time so wall-clock
+	// jumps never look like counter resets to OpenMetrics/OTLP receivers.
+	if !strings.Contains(om, "c_created 1700000000.0\n") {
+		t.Errorf("existing created timestamp shifted across wall-clock step:\n%s", om)
+	}
+	// Exemplar timestamps track the resynced wall clock in both OM 1.0 and OM 2.0
+	// without double-adding wallOffset on OM 2.0 histograms.
+	if !strings.Contains(om, " 1700000010.0\n") {
+		t.Errorf("exemplar timestamp did not track wall-clock step:\n%s", om)
+	}
+	om2 := string(r.appendOpenMetrics2(nil, escapeUnderscores))
+	if !strings.Contains(om2, " 0.5 1700000010.0") || strings.Contains(om2, "1700000020.0") {
+		t.Errorf("OpenMetrics 2.0 histogram exemplar timestamp wrong (double wallOffset?):\n%s", om2)
+	}
+	// New series created after the wall-clock step capture the resynced wall clock.
+	c2 := Must(r.Scope().Counter("c2_total", ""))
+	c2.Inc()
+	om = scrapeOpenMetrics(r, true)
+	if !strings.Contains(om, "c2_created 1700000011.0\n") {
+		t.Errorf("new series created timestamp did not track wall-clock step:\n%s", om)
+	}
+	if got := r.wallBase(); got != base+int64(10*time.Second) {
+		t.Errorf("wallBase = %d, want %d", got, base+int64(10*time.Second))
 	}
 	wallStart, elapsed := link.Clock(r)
-	if wallStart.UnixNano() != base+int64(10*time.Second) || elapsed != time.Second {
-		t.Errorf("link.Clock = (%d, %v), want (%d, 1s)", wallStart.UnixNano(), elapsed, base+int64(10*time.Second))
+	if wallStart.UnixNano() != base || elapsed != time.Second {
+		t.Errorf("link.Clock = (%d, %v), want (%d, 1s)", wallStart.UnixNano(), elapsed, base)
 	}
 }

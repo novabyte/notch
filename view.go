@@ -36,6 +36,22 @@ func (v *view) with(vv []string) (*series, error) {
 	if s := f.index.lookup(h, v.cv, vv); s != nil {
 		return s, nil
 	}
+	maxLen := 0
+	if !f.collector {
+		maxLen = f.reg.maxLabelValueLength
+	}
+	overflow := f.overflowValues[len(v.cv):]
+	// The overflow values themselves get the overflow series, which takes
+	// no place under the cap, whether or not the family is full.
+	if h == v.overflowHash && (f.maxSeries > 0 || maxLen > 0) && slices.Equal(vv, overflow) {
+		s, _ := f.get(h, v.cv, overflow, nil, true)
+		return s, nil
+	}
+	// Check raw byte lengths before UTF-8 sanitization so oversized invalid
+	// inputs cannot allocate before routing to the overflow series.
+	if maxLen > 0 && overMaxLength(vv, maxLen) {
+		return f.overflowSeries(v.overflowHash, v.cv), nil
+	}
 	// Stored values are valid UTF-8, so only values without a series may
 	// need replacing.
 	if valid, changed := validValues(vv); changed {
@@ -44,16 +60,9 @@ func (v *view) with(vv []string) (*series, error) {
 		if s := f.index.lookup(h, v.cv, vv); s != nil {
 			return s, nil
 		}
-	}
-	if maxLen := f.reg.maxLabelValueLength; maxLen > 0 && overMaxLength(vv, maxLen) {
-		return f.overflowSeries(v.overflowHash, v.cv), nil
-	}
-	overflow := f.overflowValues[len(v.cv):]
-	// The overflow values themselves get the overflow series, which takes
-	// no place under the cap, whether or not the family is full.
-	if h == v.overflowHash && (f.maxSeries > 0 || f.reg.maxLabelValueLength > 0) && slices.Equal(vv, overflow) {
-		s, _ := f.get(h, v.cv, overflow, nil, true)
-		return s, nil
+		if maxLen > 0 && overMaxLength(vv, maxLen) {
+			return f.overflowSeries(v.overflowHash, v.cv), nil
+		}
 	}
 	// A concurrent creation may have filled the family. Since link adds
 	// a series to the index before counting it, a second lookup finds it.
@@ -91,6 +100,16 @@ func (v *view) delete(vv []string) bool {
 	f := v.fam
 	if len(vv) != len(f.labelNames)-len(v.cv) || v.discard != nil {
 		return false
+	}
+	maxLen := 0
+	if !f.collector {
+		maxLen = f.reg.maxLabelValueLength
+	}
+	if maxLen > 0 && overMaxLength(vv, maxLen) {
+		overflow := f.overflowValues[len(v.cv):]
+		if !slices.Equal(vv, overflow) {
+			return false
+		}
 	}
 	vv, _ = validValues(vv)
 	return f.deleteSeries(hashMore(f.reg.seed, v.hash, vv), v.cv, vv)

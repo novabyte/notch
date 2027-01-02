@@ -149,10 +149,15 @@ var (
 	// Clock returns when reg, a *notch.Registry, was created, as the
 	// registry recorded it on the wall clock (without a monotonic
 	// reading), and the time since then on the monotonic clock. start is
-	// the zero of Series.Created and Exemplar.Time, which scrapes add them
-	// to for their wall clock times, such as OpenMetrics' _created
-	// samples.
+	// the immutable epoch of Series.Created and Exemplar.Time, which
+	// scrapes add them to for their wall clock times. Series.Created is
+	// frozen when the series is created; Exemplar.Time tracks wall-clock
+	// resyncs.
 	Clock func(reg any) (start time.Time, elapsed time.Duration)
+
+	// ReportCallbackPanic increments reg's callback panic counter and
+	// invokes any WithOnCallbackPanic hook, isolating panics in the hook.
+	ReportCallbackPanic func(reg any, family string, recovered any)
 
 	// ReadStats fills st with the counts reg, a *notch.Registry, keeps
 	// about itself, reusing st.Families. The first call makes reg count
@@ -175,7 +180,8 @@ type Stats struct {
 	// WithMaxRequestsInFlight was reached.
 	ScrapesRejected uint64
 	// CallbackPanics counts isolated panics in OnCollect, CounterFunc,
-	// GaugeFunc, CounterVecFunc and GaugeVecFunc callbacks.
+	// GaugeFunc, CounterVecFunc, GaugeVecFunc, WithOnOverflow, and
+	// overload Classify callbacks.
 	CallbackPanics uint64
 	// InvalidSamples counts counter callback samples omitted because they
 	// were negative or NaN.
@@ -247,6 +253,9 @@ type Series struct {
 	Counts []uint64
 	// Sum is a histogram's sum.
 	Sum float64
+	// HasNegative reports whether a histogram series has ever observed a
+	// negative value (used by OTLP to omit sum per specification).
+	HasNegative bool
 	// Count is a histogram's count of observations: the sum of Counts or,
 	// with native buckets, the observations they counted, the zero
 	// bucket's, the other buckets' and those of NaN, which are in no

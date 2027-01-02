@@ -359,9 +359,8 @@ func (s *series) nat() *nativeBuckets {
 }
 
 // hotState returns the index of the hot native state of s: the top bit of
-// the started word of its first stripe, which halving the resolution and
-// resets flip in every stripe under the native mutex. The caller holds the
-// native mutex.
+// the started word of its first stripe, which halving the resolution flips
+// in every stripe under the native mutex. The caller holds the native mutex.
 func (s *series) hotState() int {
 	return int(s.cells[len(s.fam.bounds)+2+nativeStarted].Load() >> 63)
 }
@@ -415,6 +414,9 @@ func (n *nativeBuckets) newChunk(t *atomic.Pointer[chunkTable], idx int32) *chun
 // that started before to be done, so none of them is lost or counted
 // twice.
 func (s *series) observeNative(c []atomic.Uint64, v float64) int {
+	if v < 0 && !s.is(flagHasNegative) {
+		s.set(flagHasNegative, true)
+	}
 	f := s.fam
 	nb := len(f.bounds)
 	w := c[nb+2 : nb+2+nativeWords]
@@ -452,11 +454,13 @@ func (s *series) observeNative(c []atomic.Uint64, v float64) int {
 // pairs, until they're no more than the family's max, or the schema is -4.
 // The caller holds the native mutex.
 //
-// Observations don't wait. reduce gives the cold state the lower schema,
-// then flips the hot index of each stripe, so observations that start
-// after the flip go to the cold state, and waits for those that started
-// before to be done. The old state is then quiet: its buckets are added to
-// the new one at the new schema and dropped.
+// Ordinary observations to populated buckets don't wait. When a new bucket
+// exceeds the family's max, the writer that wins TryLock (or the next
+// scrape) runs reduce: it gives the cold state the lower schema, flips the
+// hot index of each stripe so new observations go to the cold state, and
+// spins with runtime.Gosched until observations that started before the
+// flip finish. The old state is then quiet: its buckets are added to the
+// new one at the new schema and dropped.
 func (s *series) reduce() {
 	f := s.fam
 	n := s.nat()
@@ -540,6 +544,7 @@ func (s *series) readNative(ls *link.Series) {
 		ls.Counts[len(f.bounds)] += count - classicTotal
 	}
 	ls.Sum = s.histSum()
+	ls.HasNegative = s.is(flagHasNegative) || ls.Sum < 0
 }
 
 // appendBuckets appends the buckets of t with observations, and returns

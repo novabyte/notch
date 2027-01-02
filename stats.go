@@ -17,7 +17,7 @@ type paddedCount struct {
 }
 
 // countScrape counts a scrape that started at start. The caller holds
-// the scrape slot.
+// the collect slot.
 func (r *Registry) countScrape(start int64) {
 	r.scrapeNanos.Add(uint64(max(r.now()-start, 0)))
 	r.scrapes.Add(1)

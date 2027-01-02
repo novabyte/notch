@@ -90,9 +90,9 @@ const (
 // scheme esc, or written as they are with escapeNone. Protobuf holds any
 // name, but as in the Prometheus Go client, scrapers that don't ask for
 // UTF-8 names get them escaped.
-func (r *Registry) appendProtoContext(ctx context.Context, stop func() bool, b []byte, lb *lazyBuffer, esc escaping) ([]byte, bool) {
+func (r *Registry) appendProtoContext(ctx context.Context, b []byte, lb *lazyBuffer, esc escaping) ([]byte, bool) {
 	ls := &r.series
-	return r.encodeScrape(ctx, stop, b, lb, FormatProtobuf, func(b []byte, f *family, list []*series) []byte {
+	return r.encodeScrape(ctx, b, lb, FormatProtobuf, func(b []byte, f *family, list []*series) []byte {
 		familyName, labelNames := f.name, f.labelNames
 		if esc != escapeNone {
 			n := f.names(esc)
@@ -111,7 +111,10 @@ func (r *Registry) appendProtoContext(ctx context.Context, stop func() bool, b [
 		b = wire.AppendString(b, pbFamilyHelp, f.validHelp)
 		b = wire.AppendVarint(b, pbFamilyType, f.kind.protoType())
 		long := f.kind == kindHistogram
-		for _, s := range list {
+		for idx, s := range list {
+			if idx&1023 == 1023 && ctx.Err() != nil {
+				return b
+			}
 			var m int
 			if long {
 				b, m = wire.OpenLong(b, pbFamilyMetric)
@@ -190,8 +193,7 @@ func (f *family) appendProtoValue(b []byte, s *series, ls *link.Series) []byte {
 // exemplars go in its classic buckets, a +Inf bucket written for its own
 // or, with native buckets only, for the latest (see appendProtoInfBucket),
 // and, with native buckets, in its exemplars too. Its created timestamp,
-// unless f has noStart, is the one read with its counts, which a reset
-// changes.
+// unless f has noStart, is the one recorded when the series was created.
 func (f *family) appendProtoHistogram(b []byte, ls *link.Series) []byte {
 	b = wire.AppendVarint(b, pbHistCount, ls.Count)
 	b = wire.AppendDouble(b, pbHistSum, ls.Sum)
@@ -249,10 +251,10 @@ func appendSpan(b []byte, num int, offset int32, length uint32) []byte {
 	return wire.CloseMessage(b, p)
 }
 
-// appendProtoTimestamp appends created, a time of the registry's clock, as
-// a google.protobuf.Timestamp, the field num.
+// appendProtoTimestamp appends created, an offset from the registry's
+// immutable startUnixNano, as a google.protobuf.Timestamp, the field num.
 func (r *Registry) appendProtoTimestamp(b []byte, num int, created int64) []byte {
-	t := r.wallBase() + created
+	t := r.startUnixNano + created
 	sec, ns := t/1e9, t%1e9
 	if ns < 0 {
 		sec, ns = sec-1, ns+1e9

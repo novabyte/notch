@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -440,4 +441,273 @@ func TestScalarFuncClosureGCWithoutScrape(t *testing.T) {
 	}
 	unregister()
 	waitFreed(t, freed, "unregistered GaugeFunc closure without an intervening scrape")
+}
+
+func TestVecFuncRepeatedPanicBoundsAndSiblingIsolation(t *testing.T) {
+	r := NewRegistry()
+	var n atomic.Int64
+	if _, err := r.Scope().Tagged(Labels{"inst": "bad"}).GaugeVecFunc("pool_size", "Pool size.", []string{"k"}, func(_ context.Context, v *Values) {
+		id := strconv.FormatInt(n.Add(1), 10)
+		v.Set(1, "ephemeral-"+id)
+		panic("boom")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Scope().Tagged(Labels{"inst": "good"}).GaugeVecFunc("pool_size", "Pool size.", []string{"k"}, func(_ context.Context, v *Values) {
+		v.Set(42, "steady")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for range 20 {
+		out := scrape(r)
+		if !strings.Contains(out, `pool_size{inst="good",k="steady"} 42`) {
+			t.Fatalf("healthy sibling suppressed by panicking vecFunc:\n%s", out)
+		}
+		if strings.Contains(out, `inst="bad"`) {
+			t.Fatalf("panicking vecFunc emitted series:\n%s", out)
+		}
+	}
+	var st link.Stats
+	link.ReadStats(r, &st)
+	for _, fs := range st.Families {
+		if fs.Name == "pool_size" && fs.Series != 1 {
+			t.Fatalf("pool_size live series = %d after 20 panics, want 1", fs.Series)
+		}
+	}
+}
+
+func TestSlowScalarFuncDoesNotBlockCollectNamed(t *testing.T) {
+	r := NewRegistry()
+	c := Must(r.Scope().Counter("fast_total", "Fast."))
+	c.Add(5)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	if _, err := r.Scope().GaugeFunc("slow_db", "Slow.", func(context.Context) float64 {
+		close(entered)
+		<-release
+		return 1
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fullDone := make(chan struct{})
+	go func() {
+		defer close(fullDone)
+		scrape(r)
+	}()
+	<-entered
+	defer func() {
+		close(release)
+		<-fullDone
+	}()
+
+	var got uint64
+	var lf link.Family
+	var ls link.Series
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	link.CollectNamed(ctx, r, func(name string) bool { return name == "fast_total" }, &funcSeriesVisitor{
+		onSeries: func(_ *link.Family, s *link.Series) { got = s.Uint },
+	}, &lf, &ls)
+	if ctx.Err() != nil {
+		t.Fatalf("CollectNamed timed out while slow GaugeFunc was blocked: %v", ctx.Err())
+	}
+	if got != 5 {
+		t.Fatalf("CollectNamed fast_total = %d, want 5", got)
+	}
+}
+
+func TestCollectNamedConcurrentScalarAndVecFuncLifecycle(t *testing.T) {
+	t.Run("ConcurrentCollectNamedWithScalarFunc", func(t *testing.T) {
+		r := NewRegistry()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var active atomic.Int32
+		var overlap atomic.Bool
+		var first atomic.Bool
+		if _, err := r.Scope().GaugeFunc("a_scalar", "Scalar.", func(context.Context) float64 {
+			if active.Add(1) > 1 {
+				overlap.Store(true)
+			}
+			defer active.Add(-1)
+			if !first.Swap(true) {
+				close(entered)
+				<-release
+			}
+			return 7
+		}); err != nil {
+			t.Fatal(err)
+		}
+		b := Must(r.Scope().Counter("b_after_total", "After."))
+		b.Add(9)
+		z := Must(r.Scope().Counter("z_other_total", "Other."))
+		z.Add(11)
+
+		var gotA float64
+		var gotB uint64
+		done1 := make(chan struct{})
+		go func() {
+			defer close(done1)
+			var lf link.Family
+			var ls link.Series
+			link.CollectNamed(t.Context(), r, func(name string) bool {
+				return name == "a_scalar" || name == "b_after_total"
+			}, &funcSeriesVisitor{
+				onSeries: func(f *link.Family, s *link.Series) {
+					if f.Name == "a_scalar" {
+						gotA = s.Float
+					}
+					if f.Name == "b_after_total" {
+						gotB = s.Uint
+					}
+				},
+			}, &lf, &ls)
+		}()
+		<-entered
+		// Run an unrelated CollectNamed while the first is paused in a_scalar,
+		// overwriting r.namedFams. The first CollectNamed must still visit b_after_total.
+		var gotZ uint64
+		var lf2 link.Family
+		var ls2 link.Series
+		link.CollectNamed(t.Context(), r, func(name string) bool { return name == "z_other_total" }, &funcSeriesVisitor{
+			onSeries: func(_ *link.Family, s *link.Series) { gotZ = s.Uint },
+		}, &lf2, &ls2)
+		if gotZ != 11 {
+			t.Fatalf("unrelated CollectNamed z_other_total = %d, want 11", gotZ)
+		}
+		// A second CollectNamed targeting the blocked scalar func must respect ctx cancellation.
+		cctx, ccancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer ccancel()
+		var lf3 link.Family
+		var ls3 link.Series
+		link.CollectNamed(cctx, r, func(name string) bool { return name == "a_scalar" }, &funcSeriesVisitor{
+			onSeries: func(*link.Family, *link.Series) {},
+		}, &lf3, &ls3)
+		close(release)
+		<-done1
+		if overlap.Load() {
+			t.Fatal("scalar GaugeFunc ran concurrently with itself")
+		}
+		if gotA != 7 || gotB != 9 {
+			t.Fatalf("first CollectNamed got a=%v b=%d, want 7 and 9", gotA, gotB)
+		}
+	})
+
+	t.Run("VecFuncUnregisterImmediateReplaceAndCtxCancel", func(t *testing.T) {
+		r := NewRegistry()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var firstCall atomic.Bool
+		unregOld, err := r.Scope().GaugeVecFunc("vf_gauge", "VF.", []string{"k"}, func(_ context.Context, v *Values) {
+			v.Set(1, "same")
+			if firstCall.Swap(true) {
+				close(entered)
+				<-release
+			}
+			v.Set(2, "late")
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Seed initial series "same" so it exists before the blocking scrape.
+		_ = scrape(r)
+
+		scrapeDone := make(chan struct{})
+		go func() {
+			defer close(scrapeDone)
+			scrape(r)
+		}()
+		<-entered
+
+		// A CollectNamed targeting the blocked vecFunc must cancel cleanly on timeout.
+		cctx, ccancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer ccancel()
+		var lf link.Family
+		var ls link.Series
+		link.CollectNamed(cctx, r, func(name string) bool { return name == "vf_gauge" }, &funcSeriesVisitor{
+			onSeries: func(*link.Family, *link.Series) {},
+		}, &lf, &ls)
+		if cctx.Err() == nil {
+			t.Fatal("expected CollectNamed on blocked vecFunc to time out")
+		}
+
+		// Unregister while blocked and immediately re-register for the same label "same".
+		unregOld()
+		replaced := make(chan error, 1)
+		go func() {
+			_, err := r.Scope().GaugeVecFunc("vf_gauge", "VF.", []string{"k"}, func(_ context.Context, v *Values) {
+				v.Set(99, "same")
+			})
+			replaced <- err
+		}()
+		close(release)
+		<-scrapeDone
+		if err := <-replaced; err != nil {
+			t.Fatalf("replace vecFunc: %v", err)
+		}
+		got := scrape(r)
+		if !strings.Contains(got, `vf_gauge{k="same"} 99`) || strings.Contains(got, `k="late"`) {
+			t.Fatalf("unexpected vecFunc output after immediate replacement:\n%s", got)
+		}
+	})
+
+	t.Run("VecFuncStagedCommitHidesMidFlightAndPanickingWrites", func(t *testing.T) {
+		r := NewRegistry()
+		var run atomic.Int32
+		hookBEntered := make(chan struct{})
+		hookBRelease := make(chan struct{})
+		vfMidEntered := make(chan struct{})
+		vfMidRelease := make(chan struct{})
+
+		if _, err := r.Scope().GaugeVecFunc("a_vec", "Vec.", []string{"k"}, func(_ context.Context, v *Values) {
+			n := run.Add(1)
+			if n == 1 {
+				v.Set(10, "stable")
+				return
+			}
+			// Run 2 (from CollectNamed): write partial/new values, pause mid-flight, then panic.
+			v.Set(999, "stable")
+			v.Set(777, "partial_new")
+			close(vfMidEntered)
+			<-vfMidRelease
+			panic("mid-flight-boom")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var hookBFirst atomic.Bool
+		if _, err := r.Scope().GaugeVecFunc("b_vec", "Other.", []string{"k"}, func(_ context.Context, v *Values) {
+			if !hookBFirst.Swap(true) {
+				close(hookBEntered)
+				<-hookBRelease
+			}
+			v.Set(1, "ok")
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Start full scrape: runs a_vec (run 1 -> stable=10), then pauses in OnCollect hook B.
+		fullOut := make(chan string, 1)
+		go func() { fullOut <- scrape(r) }()
+		<-hookBEntered
+
+		// Start CollectNamed on a_vec: runs a_vec (run 2), stages 999 & partial_new, pauses before panicking.
+		namedDone := make(chan struct{})
+		go func() {
+			defer close(namedDone)
+			var lf link.Family
+			var ls link.Series
+			link.CollectNamed(t.Context(), r, func(name string) bool { return name == "a_vec" }, &funcSeriesVisitor{
+				onSeries: func(*link.Family, *link.Series) {},
+			}, &lf, &ls)
+		}()
+		<-vfMidEntered
+
+		// Release full scrape while run 2 is mid-flight: full scrape must see stable=10 and NO partial_new/999.
+		close(hookBRelease)
+		got := <-fullOut
+		close(vfMidRelease)
+		<-namedDone
+		if !strings.Contains(got, `a_vec{k="stable"} 10`) || strings.Contains(got, "999") || strings.Contains(got, "partial_new") {
+			t.Fatalf("full scrape observed uncommitted mid-flight VecFunc writes:\n%s", got)
+		}
+	})
 }

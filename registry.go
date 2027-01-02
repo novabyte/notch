@@ -83,6 +83,9 @@ type Registry struct {
 	scrapeSlot chan struct{}
 	fams       []*family
 	shown      []*series
+	scalarVals []float64
+	namedFams  []*family
+	namedShown []*series
 	// series holds the values of a series for the protobuf format.
 	series link.Series
 	// labelBuf holds the label pairs of a series whose label names a
@@ -161,8 +164,10 @@ func WithOnOverflow(fn func(family string)) RegistryOption {
 }
 
 // WithOnCallbackPanic registers fn to be called when a panic is recovered
-// from an OnCollect, CounterFunc, GaugeFunc, CounterVecFunc or GaugeVecFunc
-// callback during a scrape. For OnCollect callbacks, family is empty.
+// from an OnCollect, CounterFunc, GaugeFunc, CounterVecFunc, GaugeVecFunc,
+// WithOnOverflow, or overload Classify callback. For OnCollect and Classify
+// callbacks, family is empty. fn must not scrape the registry and should
+// return quickly.
 func WithOnCallbackPanic(fn func(family string, recovered any)) RegistryOption {
 	return func(opts *registryOptions) { opts.onCallbackPanic = fn }
 }
@@ -254,9 +259,8 @@ func (r *Registry) onCollect(fn func(context.Context)) (remove func()) {
 type hook struct {
 	collect   func(context.Context)
 	update    func()
-	updateCtx func(context.Context) bool // returns true if the callback panicked
-	fam       *family                    // set for vecFunc hooks
-	// families are the names of the families update fills, so that
+	updateCtx func(context.Context)
+	// families are the names of the families the hook fills, so that
 	// link.CollectNamed runs only the updates of the families it reads.
 	families []string
 }

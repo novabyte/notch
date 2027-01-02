@@ -45,32 +45,43 @@ func (v *Values) Set(value float64, labelValues ...string) bool {
 	// not write cells while another goroutine reads or writes them.
 	vf.setMu.Lock()
 	defer vf.setMu.Unlock()
-	if !vf.running {
+	if !vf.running || vf.closed.Load() {
 		return false
 	}
 	vv, _ := validValues(labelValues)
 	h := hashMore(f.reg.seed, vf.v.hash, vv)
-	s := f.index.lookup(h, vf.v.cv, vv)
-	if s != nil {
+	if s := f.index.lookup(h, vf.v.cv, vv); s != nil {
 		if _, ok := vf.cells[s]; !ok {
 			return false
 		}
-	} else {
-		var isNew bool
-		if s, isNew = f.get(h, vf.v.cv, vv, nil, false); !isNew {
-			if _, ok := vf.cells[s]; !ok {
-				return false
-			}
-		} else {
-			vf.cells[s] = vf.gen
-			if len(vf.cells) > vf.cellsPeak {
-				vf.cellsPeak = len(vf.cells)
-			}
+		vf.stagedExisting[s] = value
+		return true
+	}
+	// Stage brand-new series until fn completes cleanly so concurrent scrapes
+	// never observe partial or panicking runs.
+	if vf.stagedNewByHash == nil {
+		vf.stagedNewByHash = make(map[uint64][]int)
+	}
+	for _, idx := range vf.stagedNewByHash[h] {
+		if slices.Equal(vf.stagedNew[idx].vv, vv) {
+			vf.stagedNew[idx].value = value
+			return true
 		}
 	}
-	s.bits.Store(math.Float64bits(value))
-	vf.cells[s] = vf.gen
+	idx := len(vf.stagedNew)
+	vf.stagedNew = append(vf.stagedNew, stagedVecEntry{
+		hash:  h,
+		vv:    slices.Clone(vv),
+		value: value,
+	})
+	vf.stagedNewByHash[h] = append(vf.stagedNewByHash[h], idx)
 	return true
+}
+
+type stagedVecEntry struct {
+	hash  uint64
+	vv    []string
+	value float64
 }
 
 // vecFunc is a CounterVecFunc or GaugeVecFunc registered through a scope.
@@ -78,60 +89,128 @@ type vecFunc struct {
 	v      view
 	fn     func(context.Context, *Values)
 	values Values
-	// closed is set once the func is unregistered. Then whoever holds mu
-	// next deletes its series: the unregistration, or the scrape that was
-	// running fn, so the unregistration doesn't wait for fn.
+	// closed is set once the func is unregistered.
 	closed atomic.Bool
 
-	// mu is held while fn runs. cells holds the generation that last set
-	// each series; values live in series.bits.
-	mu        sync.Mutex
+	// slot is a 1-buffered semaphore held while fn runs so callers can honor
+	// ctx cancellation while waiting. cells holds the generation that last
+	// committed each series; values live in series.bits.
+	slot      chan struct{}
 	cells     map[*series]uint64
 	cellsPeak int
 	gen       uint64
-	// running is set while fn runs. Set changes cells only while it's set,
-	// both under setMu.
-	setMu   sync.Mutex
-	running bool
+	// running is set while fn runs. Set stages into stagedExisting and
+	// stagedNew under setMu; collect commits them atomically under scrapeSlot.
+	setMu           sync.Mutex
+	running         bool
+	stagedExisting  map[*series]float64
+	stagedNew       []stagedVecEntry
+	stagedNewByHash map[uint64][]int
 }
 
-// collect runs the func, then deletes the series it didn't set. If fn
-// panics, it recovers, reports the panic, and returns true so the family
-// is omitted from this scrape.
-func (vf *vecFunc) collect(ctx context.Context) (panicked bool) {
-	vf.mu.Lock()
+// collect runs the func, staging all Values.Set calls until fn returns
+// cleanly, then commits the complete generation atomically under scrapeSlot
+// and deletes series not set in this run. If fn panics, it recovers,
+// reports the panic, discards staged updates, and deletes this func's
+// series so partial updates are never visible.
+func (vf *vecFunc) collect(ctx context.Context) {
+	if !acquireSlot(ctx, vf.slot) {
+		return
+	}
 	defer func() {
-		// Check closed after unlocking so we can't miss an unregister
-		// that found mu held, even if fn panics.
-		vf.mu.Unlock()
-		if vf.closed.Load() {
-			vf.tryDeleteAll()
-		}
+		<-vf.slot
 	}()
 	if vf.closed.Load() {
 		vf.deleteAll()
-		return false
+		return
 	}
+	vf.setMu.Lock()
+	vf.clearStagedLocked()
 	vf.gen++
-	if panicked = vf.call(ctx); panicked {
-		return true
+	gen := vf.gen
+	vf.setMu.Unlock()
+	if vf.call(ctx) || vf.closed.Load() {
+		vf.clearStaged()
+		vf.deleteAll()
+		return
 	}
-	for s, gen := range vf.cells {
-		if gen != vf.gen {
+	if ctx.Err() != nil {
+		vf.clearStaged()
+		return
+	}
+	f := vf.v.fam
+	r := f.reg
+	if !acquireSlot(ctx, r.scrapeSlot) {
+		vf.clearStaged()
+		return
+	}
+	defer func() {
+		<-r.scrapeSlot
+	}()
+	vf.setMu.Lock()
+	defer vf.setMu.Unlock()
+	if vf.closed.Load() {
+		vf.clearStagedLocked()
+		vf.deleteAllLocked()
+		return
+	}
+	for s, val := range vf.stagedExisting {
+		s.bits.Store(math.Float64bits(val))
+		vf.cells[s] = gen
+	}
+	for i := range vf.stagedNew {
+		ent := &vf.stagedNew[i]
+		s, isNew := f.get(ent.hash, vf.v.cv, ent.vv, nil, false)
+		if !isNew {
+			if _, ok := vf.cells[s]; !ok {
+				continue
+			}
+		}
+		s.bits.Store(math.Float64bits(ent.value))
+		vf.cells[s] = gen
+		if len(vf.cells) > vf.cellsPeak {
+			vf.cellsPeak = len(vf.cells)
+		}
+	}
+	for s, g := range vf.cells {
+		if g != gen {
 			delete(vf.cells, s)
 			s.fam.deleteOwn(s)
 		}
 	}
+	vf.clearStagedLocked()
 	if vf.cellsPeak >= largeSeriesList && len(vf.cells) <= vf.cellsPeak/8 {
 		m := make(map[*series]uint64, len(vf.cells))
 		maps.Copy(m, vf.cells)
 		vf.cells = m
+		vf.stagedExisting = make(map[*series]float64, len(m))
 		vf.cellsPeak = len(m)
 	}
-	return false
 }
 
-// call calls fn with running set and recovers panics. The caller holds vf.mu.
+func (vf *vecFunc) clearStaged() {
+	vf.setMu.Lock()
+	vf.clearStagedLocked()
+	vf.setMu.Unlock()
+}
+
+func (vf *vecFunc) clearStagedLocked() {
+	clear(vf.stagedExisting)
+	clear(vf.stagedNew)
+	vf.stagedNew = vf.stagedNew[:0]
+	if cap(vf.stagedNew) > largeSeriesList {
+		vf.stagedNew = nil
+	}
+	if len(vf.stagedNewByHash) > 0 {
+		if len(vf.stagedNewByHash) > largeSeriesList {
+			vf.stagedNewByHash = nil
+		} else {
+			clear(vf.stagedNewByHash)
+		}
+	}
+}
+
+// call calls fn with running set and recovers panics. The caller holds vf.slot.
 func (vf *vecFunc) call(ctx context.Context) (panicked bool) {
 	vf.setRunning(true)
 	defer func() {
@@ -151,24 +230,29 @@ func (vf *vecFunc) setRunning(on bool) {
 	vf.setMu.Unlock()
 }
 
-// deleteAll deletes the series of the func. The caller holds vf.mu.
+// deleteAll detaches and deletes every series currently owned by vf.
+// Safe to call concurrently with an in-flight fn because setMu is never
+// held across user code.
 func (vf *vecFunc) deleteAll() {
+	vf.setMu.Lock()
+	defer vf.setMu.Unlock()
+	vf.deleteAllLocked()
+}
+
+func (vf *vecFunc) deleteAllLocked() {
 	for s := range vf.cells {
 		delete(vf.cells, s)
 		s.fam.deleteOwn(s)
 	}
+	if vf.cellsPeak >= largeSeriesList {
+		vf.cells = make(map[*series]uint64)
+		vf.stagedExisting = make(map[*series]float64)
+	}
 	vf.cellsPeak = 0
 }
 
-func (vf *vecFunc) tryDeleteAll() {
-	if vf.mu.TryLock() {
-		vf.deleteAll()
-		vf.mu.Unlock()
-	}
-}
-
-// unregister removes the func from the registry, then deletes its series,
-// or leaves them to the scrape running fn, if one is.
+// unregister removes the func from the registry and synchronously deletes
+// its series without blocking on an in-flight fn.
 func (vf *vecFunc) unregister(remove func()) {
 	if vf.closed.Swap(true) {
 		return
@@ -176,15 +260,15 @@ func (vf *vecFunc) unregister(remove func()) {
 	if remove != nil {
 		remove()
 	}
-	vf.tryDeleteAll()
+	vf.deleteAll()
 	r := vf.v.fam.reg
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	f := vf.v.fam
+	r.mu.Lock()
 	r.vecFuncs[f] = slices.DeleteFunc(r.vecFuncs[f], func(o *vecFunc) bool { return o == vf })
 	if len(r.vecFuncs[f]) == 0 {
 		delete(r.vecFuncs, f)
 	}
+	r.mu.Unlock()
 }
 
 // vecFunction registers a CounterVecFunc or GaugeVecFunc.
@@ -226,8 +310,10 @@ func (s *Scope) vecFunction(name, help string, k kind, labelNames []string, fn f
 	}
 	vf.fn = fn
 	vf.values.vf = vf
+	vf.slot = make(chan struct{}, 1)
 	vf.cells = make(map[*series]uint64)
-	h := &hook{updateCtx: vf.collect, fam: f, families: []string{f.name}}
+	vf.stagedExisting = make(map[*series]float64)
+	h := &hook{updateCtx: vf.collect, families: []string{f.name}}
 	r.hooks = append(r.hooks, h)
 	return func() { vf.unregister(func() { r.removeHook(h) }) }, nil
 }

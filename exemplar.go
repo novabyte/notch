@@ -132,12 +132,13 @@ func readExemplar(w []atomic.Uint64, e *exemplarValue) bool {
 func (f *family) appendExemplars(xs []link.Exemplar, s *series) []link.Exemplar {
 	ex := s.cells[len(s.cells):cap(s.cells)]
 	nativeOnly := f.hasNative && len(f.bounds) == 0
+	wallOff := f.reg.wallOffset.Load()
 	for i := 0; i < len(ex); i += exemplarWords {
 		var e exemplarValue
 		if !readExemplar(ex[i:], &e) {
 			continue
 		}
-		x := link.Exemplar{TraceID: e.traceID, SpanID: e.spanID, Time: time.Duration(e.time)}
+		x := link.Exemplar{TraceID: e.traceID, SpanID: e.spanID, Time: time.Duration(e.time + wallOff)}
 		if f.kind == kindCounter {
 			x.Uint = e.bits
 		} else {
@@ -181,11 +182,12 @@ func (f *family) appendOpenMetricsExemplar(b []byte, s *series, i int, om1 bool)
 	} else if !readExemplar(ex[i*exemplarWords:], &e) || !finite(&e) {
 		return b
 	}
+	e.time += f.reg.wallOffset.Load()
 	return f.appendOpenMetricsExemplarValue(b, &e)
 }
 
 // appendOpenMetricsExemplarValue appends e, an exemplar of a series of f,
-// as appendOpenMetricsExemplar does.
+// with e.time already adjusted by the registry's wall offset.
 func (f *family) appendOpenMetricsExemplarValue(b []byte, e *exemplarValue) []byte {
 	b = append(b, ` # {trace_id="`...)
 	b = hex.AppendEncode(b, e.traceID[:])

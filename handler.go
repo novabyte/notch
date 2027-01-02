@@ -229,16 +229,15 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	ctx := req.Context()
-	stop := func() bool { return ctx.Err() != nil }
 	// The buffer is taken once the scrape starts, so the requests waiting
 	// for theirs don't hold one.
 	lb := lazyBuffer{r: h.r, fm: f}
 	var b []byte
 	var scraped bool
 	if f == FormatProtobuf {
-		b, scraped = h.r.appendProtoContext(ctx, stop, nil, &lb, esc)
+		b, scraped = h.r.appendProtoContext(ctx, nil, &lb, esc)
 	} else {
-		b, scraped = h.r.appendExposition(ctx, stop, nil, &lb, f, esc, h.opts.created && f == FormatOpenMetrics)
+		b, scraped = h.r.appendExposition(ctx, nil, &lb, f, esc, h.opts.created && f == FormatOpenMetrics)
 	}
 	p := lb.p
 	if !scraped || ctx.Err() != nil {

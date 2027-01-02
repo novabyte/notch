@@ -985,6 +985,25 @@ func TestCooperativeMidScrapeCancelDoesNotCountScrape(t *testing.T) {
 	if st.Scrapes != 0 {
 		t.Errorf("aborted scrape incremented Scrapes to %d, want 0", st.Scrapes)
 	}
+
+	// Single/final family canceling ctx must also not count as a completed scrape.
+	rSingle := NewRegistry()
+	rSingle.timeScrapes.Store(true)
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	defer cancel2()
+	Must(rSingle.Scope().GaugeFunc("only_family", "", func(context.Context) float64 {
+		cancel2()
+		return 1
+	}))
+	rec2 := httptest.NewRecorder()
+	rSingle.Handler().ServeHTTP(rec2, httptest.NewRequestWithContext(ctx2, http.MethodGet, "/metrics", nil))
+	if rec2.Code != http.StatusServiceUnavailable {
+		t.Fatalf("single-family cancel status = %d, want 503", rec2.Code)
+	}
+	rSingle.readStats(&st)
+	if st.Scrapes != 0 {
+		t.Errorf("single-family aborted scrape incremented Scrapes to %d, want 0", st.Scrapes)
+	}
 }
 
 func TestBigBufferHysteresisAndStaleFormatAging(t *testing.T) {

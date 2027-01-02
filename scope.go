@@ -199,9 +199,12 @@ type collector struct {
 	// families are the names of the families it registered.
 	families []string
 
-	// mu serializes updates against removal; closed prevents a concurrent
-	// update from resurrecting series after removeCollector resets views.
-	mu     sync.Mutex
+	// ownedMu guards owned so removeCollector can unlink scalar series
+	// synchronously without waiting on an in-flight update.
+	ownedMu sync.Mutex
+	// slot is a 1-buffered semaphore serializing updates while honoring ctx
+	// cancellation; closed prevents a concurrent update from running after removal.
+	slot   chan struct{}
 	closed atomic.Bool
 }
 
@@ -221,7 +224,7 @@ func (s *Scope) addCollector(name string, owner any, build func(link.Registrar) 
 		}
 		return func() { r.removeCollector(key, c) }, nil
 	}
-	c := &collector{owner: owner}
+	c := &collector{owner: owner, slot: make(chan struct{}, 1)}
 	// If build or update fails or panics, the collector isn't added, so
 	// it doesn't keep the series it created, which a retry wouldn't own.
 	added := false
@@ -246,8 +249,8 @@ func (s *Scope) addCollector(name string, owner any, build func(link.Registrar) 
 	r.collectors[key] = c
 	if update != nil {
 		c.hook = &hook{
-			update: func() {
-				c.runUpdate(update)
+			updateCtx: func(ctx context.Context) {
+				c.runUpdate(ctx, update)
 			},
 			families: c.families,
 		}
@@ -258,36 +261,24 @@ func (s *Scope) addCollector(name string, owner any, build func(link.Registrar) 
 	return func() { r.removeCollector(key, c) }, nil
 }
 
-func (c *collector) runUpdate(update func()) {
-	c.mu.Lock()
-	defer func() {
-		c.mu.Unlock()
-		if c.closed.Load() {
-			c.tryDeleteAll()
-		}
-	}()
-	if c.closed.Load() {
-		c.deleteAll()
+func (c *collector) runUpdate(ctx context.Context, update func()) {
+	if !acquireSlot(ctx, c.slot) {
+		return
+	}
+	defer func() { <-c.slot }()
+	if c.closed.Load() || ctx.Err() != nil {
 		return
 	}
 	update()
 }
 
-func (c *collector) deleteAll() {
-	for _, ser := range c.owned {
-		ser.fam.deleteOwn(ser)
-	}
-	for i := range c.views {
-		c.views[i].reset()
-	}
+func (c *collector) unlinkOwned() {
+	c.ownedMu.Lock()
+	owned := c.owned
 	c.owned = nil
-	c.views = nil
-}
-
-func (c *collector) tryDeleteAll() {
-	if c.mu.TryLock() {
-		c.deleteAll()
-		c.mu.Unlock()
+	c.ownedMu.Unlock()
+	for _, ser := range owned {
+		ser.fam.deleteOwn(ser)
 	}
 }
 
@@ -295,7 +286,11 @@ func (c *collector) tryDeleteAll() {
 // still hidden, and the series of its views. The caller holds the
 // registry's addMu.
 func (c *collector) drop() {
-	c.deleteAll()
+	c.unlinkOwned()
+	for i := range c.views {
+		c.views[i].reset()
+	}
+	c.views = nil
 	c.owner = nil
 	c.hook = nil
 	c.families = nil
@@ -319,7 +314,13 @@ func (r *Registry) removeCollector(key string, c *collector) {
 	if hook != nil {
 		r.removeHook(hook)
 	}
-	c.tryDeleteAll()
+	// Detach owned scalar series synchronously so an immediate replacement
+	// always creates fresh series and never aliases dying ones.
+	c.unlinkOwned()
+	for i := range c.views {
+		c.views[i].reset()
+	}
+	c.views = nil
 }
 
 func linkKind(lk link.Kind, allowIntGauge bool) (kind, bool) {
@@ -410,10 +411,10 @@ func (s *Scope) register(ms []link.Metric, c *collector) ([]any, error) {
 			c.owned = append(c.owned, ser)
 			// Scrapes leave the series out until it's shown, so nothing
 			// reads created yet. The start is a wall clock time, converted
-			// with wallBase alone, so scrapes write it exactly rather
-			// than off by the time between two readings of the clocks.
+			// relative to startUnixNano so scrapes write it exactly and
+			// future wall-clock steps do not shift it.
 			if start := ms[i].Start; !start.IsZero() && !ms[i].NoStart {
-				ser.created = min(ser.created, start.UnixNano()-s.reg.wallBase())
+				ser.created = min(ser.created, start.UnixNano()-s.reg.startUnixNano)
 			}
 		}
 		out[i] = handleOf(ser)
@@ -615,8 +616,8 @@ func (s *Scope) GaugeVec(name, help string, labelNames []string, opts ...Option)
 	return &GaugeVec{v: v}, nil
 }
 
-// IntGauge returns the int gauge name. WithStripes with any count but 1 is
-// an ErrInvalid.
+// IntGauge returns the int gauge name. WithStripes and WithAutoStripes are
+// ErrInvalid.
 func (s *Scope) IntGauge(name, help string, opts ...Option) (*IntGauge, error) {
 	ser, err := s.fixed(name, help, kindIntGauge, nil, opts)
 	if err != nil {
@@ -626,7 +627,7 @@ func (s *Scope) IntGauge(name, help string, opts ...Option) (*IntGauge, error) {
 }
 
 // IntGaugeVec returns the int gauge family name with the variable labels
-// labelNames. WithStripes with any count but 1 is an ErrInvalid.
+// labelNames. WithStripes and WithAutoStripes are ErrInvalid.
 func (s *Scope) IntGaugeVec(name, help string, labelNames []string, opts ...Option) (*IntGaugeVec, error) {
 	v, err := s.labeled(name, help, kindIntGauge, labelNames, nil, opts)
 	if err != nil {

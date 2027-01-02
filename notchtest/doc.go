@@ -23,9 +23,9 @@
 //	}
 //
 // Give each test a registry of its own, from notch.NewRegistry, and pass
-// the code a scope of it. A scope from notch.NewDiscard won't do: the Vecs
-// of its families add every series up in one, and its registry's scrapes
-// are empty, so notchtest finds no samples in it.
+// the code a scope of it. A scope from notch.NewDiscard won't do: its
+// updates are no-ops and its registry's scrapes are empty, so notchtest
+// finds no samples in it.
 //
 // For Samples and Value, sample names match the registered family names
 // exactly (without underscore escaping collisions in registries created with

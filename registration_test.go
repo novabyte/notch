@@ -788,11 +788,17 @@ func TestMaxLabelValueLengthAndOnOverflow(t *testing.T) {
 	cv.With("12345678").Inc()
 	cv.With("123456789").Inc()
 	cv.With("another-very-long-label").Add(2)
+	// Oversized invalid UTF-8 must route to overflow before sanitization.
+	bigInvalid := strings.Repeat("\xffa", 500)
+	cv.With(bigInvalid).Inc()
+	if cv.Delete(bigInvalid) {
+		t.Error("Delete of oversized invalid label unexpectedly returned true")
+	}
 
 	out := scrape(r)
 	if !strings.Contains(out, `req_total{path="short"} 1`) ||
 		!strings.Contains(out, `req_total{path="12345678"} 1`) ||
-		!strings.Contains(out, `req_total{path="__overflow__"} 3`) {
+		!strings.Contains(out, `req_total{path="__overflow__"} 4`) {
 		t.Errorf("unexpected scrape output:\n%s", out)
 	}
 	if len(notified) != 1 || notified[0] != "req_total" {

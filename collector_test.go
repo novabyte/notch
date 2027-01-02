@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -708,4 +709,51 @@ func TestCollectorRemoveRaceWithScrape(t *testing.T) {
 			t.Fatalf("collector series resurrected after remove: %q", got)
 		}
 	}
+}
+
+func TestCollectorRemoveAndImmediateReplaceDuringScrape(t *testing.T) {
+	t.Run("scalar", func(t *testing.T) {
+		r := NewRegistry()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var firstCall atomic.Bool
+		removeOld, err := link.AddCollector(r.Scope(), "db", "old", func(reg link.Registrar) (func(), error) {
+			hs, err := reg([]link.Metric{{Kind: link.Gauge, Name: "db_open"}})
+			if err != nil {
+				return nil, err
+			}
+			g := hs[0].(*Gauge)
+			return func() {
+				if firstCall.Swap(true) {
+					close(entered)
+					<-release
+				}
+				g.Set(1)
+			}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		scrapeDone := make(chan struct{})
+		go func() {
+			defer close(scrapeDone)
+			scrape(r)
+		}()
+		<-entered
+		// Remove while the old update holds c.mu, then immediately register replacement.
+		removeOld()
+		var val atomic.Int64
+		val.Store(2)
+		if _, err := link.AddCollector(r.Scope(), "db", "new", gaugeCollector("db_open", func() float64 {
+			return float64(val.Load())
+		})); err != nil {
+			t.Fatalf("replace collector: %v", err)
+		}
+		close(release)
+		<-scrapeDone
+		val.Store(3)
+		if got := scrape(r); !strings.Contains(got, "db_open 3\n") {
+			t.Fatalf("replacement collector series lost after old update finished:\n%s", got)
+		}
+	})
 }

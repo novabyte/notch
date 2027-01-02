@@ -24,7 +24,7 @@ import (
 // _created samples if created is set and the names that aren't classic
 // in the escaping scheme esc.
 func (r *Registry) appendOpenMetricsEscaped(b []byte, created bool, esc escaping) []byte {
-	b, _ = r.appendExposition(context.Background(), nil, b, nil, FormatOpenMetrics, esc, created)
+	b, _ = r.appendExposition(context.Background(), b, nil, FormatOpenMetrics, esc, created)
 	return b
 }
 
@@ -37,13 +37,13 @@ func (r *Registry) appendOpenMetrics(b []byte, created bool) []byte {
 // appendOpenMetrics2 is appendExposition in OpenMetrics 2.0, with the
 // names that aren't classic in the escaping scheme esc.
 func (r *Registry) appendOpenMetrics2(b []byte, esc escaping) []byte {
-	b, _ = r.appendExposition(context.Background(), nil, b, nil, FormatOpenMetrics2, esc, false)
+	b, _ = r.appendExposition(context.Background(), b, nil, FormatOpenMetrics2, esc, false)
 	return b
 }
 
 // appendProtoEscaped is appendProtoContext without a deadline.
 func (r *Registry) appendProtoEscaped(b []byte, esc escaping) []byte {
-	b, _ = r.appendProtoContext(context.Background(), nil, b, nil, esc)
+	b, _ = r.appendProtoContext(context.Background(), b, nil, esc)
 	return b
 }
 

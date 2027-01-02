@@ -49,8 +49,10 @@ type series struct {
 	values []string // constant then variable label values, valid UTF-8
 	labels string   // rendered label pairs: a="x",b="y"
 
-	// created is when the series was created, as returned by the
-	// registry's now: the start of its cumulative values in OTLP.
+	// created is when the series was created, as an offset from the
+	// registry's immutable startUnixNano (capturing wallOffset at creation
+	// so subsequent wall-clock steps do not shift existing cumulative
+	// start times).
 	created int64
 }
 
@@ -68,7 +70,8 @@ type seriesExtra struct {
 // extraMore holds the fields of the series of funcs and of histograms with
 // native buckets.
 type extraMore struct {
-	fn atomic.Pointer[func(context.Context) float64] // CounterFunc or GaugeFunc
+	fn       atomic.Pointer[func(context.Context) float64] // CounterFunc or GaugeFunc
+	evalSlot chan struct{}                                 // serializes fn without blocking unrelated scrapes
 	// nat is the nativeBuckets the series' seriesExtra and extraMore are
 	// part of, in a histogram series with native buckets.
 	nat *nativeBuckets
@@ -92,6 +95,8 @@ const (
 	// flagDiscard marks a series of NewDiscard whose updates are no-ops.
 	// It never changes.
 	flagDiscard
+	// flagHasNegative is set once a histogram series observes a value < 0.
+	flagHasNegative
 )
 
 // counter, floatCounter, gauge, intGauge and histogram return the handle

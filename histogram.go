@@ -50,6 +50,9 @@ func (h *Histogram) Observe(v float64) {
 		s.observeNative(c, v)
 		return
 	}
+	if v < 0 && !s.is(flagHasNegative) {
+		s.set(flagHasNegative, true)
+	}
 	c[bucket(f.bounds, v)].Add(1)
 	addFloat(&c[len(f.bounds)+1], v)
 	s.touch()
@@ -75,6 +78,9 @@ func (h *Histogram) ObserveWithExemplar(v float64, tc TraceContext) {
 			i = nativeExemplarSlot(v)
 		}
 	} else {
+		if v < 0 && !s.is(flagHasNegative) {
+			s.set(flagHasNegative, true)
+		}
 		i = bucket(f.bounds, v)
 		c[i].Add(1)
 		addFloat(&c[len(f.bounds)+1], v)
@@ -140,6 +146,9 @@ func (h *Histogram) load(counts []uint64, sum float64) {
 	}
 	for i, n := range counts[:len(s.fam.bounds)+1] {
 		s.cells[i].Store(n)
+	}
+	if sum < 0 && !s.is(flagHasNegative) {
+		s.set(flagHasNegative, true)
 	}
 	s.cells[len(s.fam.bounds)+1].Store(math.Float64bits(sum))
 }

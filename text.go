@@ -153,7 +153,7 @@ func (r *Registry) AppendText(b []byte) []byte {
 // appendTextEscaped is AppendText with the names that aren't classic
 // written in the escaping scheme esc.
 func (r *Registry) appendTextEscaped(b []byte, esc escaping) []byte {
-	b, _ = r.appendExposition(context.Background(), nil, b, nil, FormatText, esc, false)
+	b, _ = r.appendExposition(context.Background(), b, nil, FormatText, esc, false)
 	return b
 }
 
@@ -162,7 +162,7 @@ func (r *Registry) appendTextEscaped(b []byte, esc escaping) []byte {
 // its next large scrape.
 func (r *Registry) WriteTo(w io.Writer) (int64, error) {
 	lb := lazyBuffer{r: r, fm: FormatText}
-	b, _ := r.appendExposition(context.Background(), nil, nil, &lb, FormatText, escapeUnderscores, false)
+	b, _ := r.appendExposition(context.Background(), nil, &lb, FormatText, escapeUnderscores, false)
 	n, err := w.Write(b)
 	if err == nil && n < len(b) {
 		err = io.ErrShortWrite
@@ -203,10 +203,10 @@ func (r *Registry) grow(b []byte, fm Format) []byte {
 // encodeScrape runs scrapeFamilies for format fm, managing lazy buffer
 // acquisition, pre-growth, size tracking, big-buffer release, and clearing
 // r.series.LabelValues on every exit path.
-func (r *Registry) encodeScrape(ctx context.Context, stop func() bool, b []byte, lb *lazyBuffer, fm Format, encode func(b []byte, f *family, list []*series) []byte) ([]byte, bool) {
+func (r *Registry) encodeScrape(ctx context.Context, b []byte, lb *lazyBuffer, fm Format, encode func(b []byte, f *family, list []*series) []byte) ([]byte, bool) {
 	start := -1
 	ls := &r.series
-	ok := r.scrapeFamilies(ctx, stop, nil, func(f *family, list []*series) {
+	ok := r.scrapeFamilies(ctx, nil, nil, func(f *family, list []*series) {
 		if start < 0 {
 			b = r.grow(lb.take(b), fm)
 			start = len(b)
@@ -225,26 +225,22 @@ func (r *Registry) encodeScrape(ctx context.Context, stop func() bool, b []byte,
 	return b, true
 }
 
-// appendExposition runs the OnCollect functions, then appends every metric
-// family with at least one series to b in the format fm: the text format,
-// OpenMetrics 1.0 with # EOF, and with _created samples if created is set,
-// or OpenMetrics 2.0 with # EOF. Names that aren't classic, in a registry
-// with UTF-8 names, are written in the escaping scheme esc. It's AppendText
-// in any of these formats: families are sorted by name, series by labels,
-// and with a buffer large enough it doesn't allocate, with the same
-// exceptions. It reports whether it scraped: if ctx is done before the
-// scrape starts or stop reports true during it, it returns b and false.
-// With lb, it appends to the buffer lb takes instead, once the scrape starts.
-func (r *Registry) appendFamily(b []byte, f *family, list []*series, fm Format, esc escaping, created bool) []byte {
+func (r *Registry) appendFamily(ctx context.Context, b []byte, f *family, list []*series, fm Format, esc escaping, created bool) []byte {
 	n := f.names(esc)
 	w := newSeriesWriter(f, n, fm, created)
 	b = append(b, n.header(fm)...)
 	if n.labelNames == nil {
-		for _, s := range list {
+		for i, s := range list {
+			if i&1023 == 1023 && ctx.Err() != nil {
+				return b
+			}
 			b = w.appendSeries(b, s, s.labels)
 		}
 	} else {
-		for _, s := range list {
+		for i, s := range list {
+			if i&1023 == 1023 && ctx.Err() != nil {
+				return b
+			}
 			r.labelBuf = appendRenamedLabels(r.labelBuf[:0], s.labels, f.keys(), n.labelNames)
 			r.maxLabelBuf = max(r.maxLabelBuf, len(r.labelBuf))
 			// labelBuf doesn't change while the string is in use.
@@ -255,9 +251,19 @@ func (r *Registry) appendFamily(b []byte, f *family, list []*series, fm Format, 
 	return b
 }
 
-func (r *Registry) appendExposition(ctx context.Context, stop func() bool, b []byte, lb *lazyBuffer, fm Format, esc escaping, created bool) ([]byte, bool) {
-	b, ok := r.encodeScrape(ctx, stop, b, lb, fm, func(b []byte, f *family, list []*series) []byte {
-		return r.appendFamily(b, f, list, fm, esc, created)
+// appendExposition runs the OnCollect functions, then appends every metric
+// family with at least one series to b in the format fm: the text format,
+// OpenMetrics 1.0 with # EOF, and with _created samples if created is set,
+// or OpenMetrics 2.0 with # EOF. Names that aren't classic, in a registry
+// with UTF-8 names, are written in the escaping scheme esc. It's AppendText
+// in any of these formats: families are sorted by name, series by labels,
+// and with a buffer large enough it doesn't allocate, with the same
+// exceptions. It reports whether it scraped: if ctx is done before or
+// during the scrape, it returns b and false. With lb, it appends to the
+// buffer lb takes instead, once the scrape starts.
+func (r *Registry) appendExposition(ctx context.Context, b []byte, lb *lazyBuffer, fm Format, esc escaping, created bool) ([]byte, bool) {
+	b, ok := r.encodeScrape(ctx, b, lb, fm, func(b []byte, f *family, list []*series) []byte {
+		return r.appendFamily(ctx, b, f, list, fm, esc, created)
 	})
 	if !ok {
 		return b, false
@@ -279,7 +285,7 @@ func (r *Registry) appendTextFamilies(dst []byte, found map[string]bool) []byte 
 			}
 			found[f.name] = true
 		}
-		dst = r.appendFamily(dst, f, list, FormatText, escapeUnderscores, false)
+		dst = r.appendFamily(context.Background(), dst, f, list, FormatText, escapeUnderscores, false)
 	})
 	return dst
 }
