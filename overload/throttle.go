@@ -200,25 +200,29 @@ type ThrottleConfig struct {
 // time requests waited for it, and inflight, the gauge of the requests
 // waiting for it or holding it.
 //
-//   - wait_p99: WaitHeuristic(wait, target / 4) in group "pool";
+//   - wait_p99: WaitHeuristic("wait_p99", wait, target / 4) in group "pool";
 //   - pool_inflight: InFlight(inflight, wait + "_count", 20) above
 //     target / 4 in group "pool";
 //   - sched_p99: Go scheduler wait p99 above target / 2, Binary, in group
 //     "cpu" (requires collectors.RegisterGoRuntimeMetrics).
 func SaturationHeuristics(target time.Duration, wait, inflight string) []Heuristic {
 	return []Heuristic{
-		WaitHeuristic(wait, target/4),
+		WaitHeuristic("wait_p99", wait, target/4),
 		{Name: "pool_inflight", Signal: InFlight(inflight, wait+"_count", 20), Threshold: target.Seconds() / 4, Group: "pool"},
 		{Name: "sched_p99", Signal: Quantile("go_sched_latencies_seconds", 0.99).MinSamples(100), Threshold: target.Seconds() / 2, Binary: true, Group: "cpu"},
 	}
 }
 
-// WaitHeuristic returns wait_p99: the 99th percentile of the time requests
+// WaitHeuristic returns a Binary heuristic named name (defaulting to
+// "wait_p99" when empty) for the 99th percentile of the time requests
 // waited for a resource the server limits, such as a worker or a database
-// connection, from at least 15 waits recorded in the histogram, above
-// target, marked Binary in group "pool".
-func WaitHeuristic(histogram string, target time.Duration) Heuristic {
-	return Heuristic{Name: "wait_p99", Signal: Quantile(histogram, 0.99).MinSamples(15), Threshold: target.Seconds(), Binary: true, Group: "pool"}
+// connection, from at least 15 waits recorded in histogram, above target,
+// in group "pool".
+func WaitHeuristic(name, histogram string, target time.Duration) Heuristic {
+	if name == "" {
+		name = "wait_p99"
+	}
+	return Heuristic{Name: name, Signal: Quantile(histogram, 0.99).MinSamples(15), Threshold: target.Seconds(), Binary: true, Group: "pool"}
 }
 
 // HTTPThroughput is the rate of successful requests an httpmetrics server
