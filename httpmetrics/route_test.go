@@ -120,8 +120,8 @@ func TestServerRouteFallback(t *testing.T) {
 	}
 }
 
-// TestServerCallbackPanic checks that a panicking Route or
-// Exemplars function leaves no request in flight.
+// TestServerCallbackPanic checks that a panicking Route or Exemplars
+// function propagates untouched and leaves no request in flight.
 func TestServerCallbackPanic(t *testing.T) {
 	errBoom := errors.New("boom")
 	for _, tc := range []struct {
@@ -132,16 +132,17 @@ func TestServerCallbackPanic(t *testing.T) {
 		{"Exemplars", ServerConfig{Exemplars: func(*http.Request) notch.TraceContext { panic(errBoom) }}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := notch.Must(NewServer(notch.NewRegistry().Scope(), tc.cfg))
+			reg := notch.NewRegistry()
+			s := notch.Must(NewServer(reg.Scope(), tc.cfg))
 			h := s.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+			var got any
 			func() {
-				defer func() {
-					if v := recover(); v != errBoom {
-						t.Errorf("recovered %v, want the function's panic", v)
-					}
-				}()
+				defer func() { got = recover() }()
 				h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
 			}()
+			if got != errBoom {
+				t.Errorf("panic = %v, want %v", got, errBoom)
+			}
 			if n := s.active.Value(); n != 0 {
 				t.Errorf("%d requests in flight, want 0", n)
 			}

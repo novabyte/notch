@@ -91,27 +91,28 @@ func (b *closeTrackingBody) Close() error {
 	return nil
 }
 
-// TestClientExemplarPanicClosesBody checks that a panicking Exemplars callback
-// closes resp.Body before the panic propagates and leaves active at 0.
-func TestClientExemplarPanicClosesBody(t *testing.T) {
+// TestClientExemplarsPanicClosesBodyAndPropagates checks that if a caller's
+// Exemplars callback panics, Client.Wrap cleans up resp.Body and active
+// requests without swallowing the caller's panic.
+func TestClientExemplarsPanicClosesBodyAndPropagates(t *testing.T) {
 	reg := notch.NewRegistry()
 	c := notch.Must(NewClient(reg.Scope(), ClientConfig{
-		Exemplars: func(*http.Request) notch.TraceContext { panic("boom") },
+		Exemplars: func(*http.Request) notch.TraceContext { panic("client-ex-boom") },
 	}))
 	body := &closeTrackingBody{Reader: strings.NewReader("payload")}
 	rt := c.Wrap(staticTransport{&http.Response{StatusCode: http.StatusOK, Body: body}})
+	var gotPanic any
 	func() {
-		defer func() {
-			if v := recover(); v != "boom" {
-				t.Errorf("recovered %v, want boom", v)
-			}
-		}()
+		defer func() { gotPanic = recover() }()
 		_, _ = rt.RoundTrip(httptest.NewRequest("GET", "/", nil))
 	}()
+	if gotPanic != "client-ex-boom" {
+		t.Fatalf("panic = %v, want client-ex-boom", gotPanic)
+	}
 	if !body.closed {
-		t.Error("resp.Body was not closed after Exemplars panic")
+		t.Error("resp.Body was not closed when Exemplars panicked")
 	}
 	if n := c.active.Value(); n != 0 {
-		t.Errorf("active = %d, want 0", n)
+		t.Errorf("client active = %d, want 0", n)
 	}
 }

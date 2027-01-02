@@ -27,7 +27,8 @@ type ClientConfig struct {
 	// HistogramOptions passes extra options to the latency histogram, such as
 	// notch.WithNativeBuckets, notch.WithMaxSeries, notch.WithStripes or
 	// notch.WithIdleTimeout. httpmetrics always owns the "seconds" unit and
-	// exemplar flag.
+	// appends notch.WithExemplars() when Exemplars is non-nil (do not pass
+	// notch.WithExemplars() in HistogramOptions when Exemplars is nil).
 	HistogramOptions []notch.Option
 
 	// Exemplars records an exemplar with each request's latency using the
@@ -84,14 +85,13 @@ func NewClient(scope *notch.Scope, cfg ClientConfig) (*Client, error) {
 //
 // A request is recorded when rt returns, with the duration until then,
 // which is when the response headers arrived: reading the body isn't
-// included, and the body is passed on untouched. If the Exemplars callback
-// panics after rt returned a response, Wrap closes resp.Body before the panic
-// propagates. A request that got a response is recorded with its status code
-// and an empty error type, unless the status code is an error for a client in
-// the OpenTelemetry semantic conventions (400 and above, or below 100): then
-// the error type is the status code too, as in error_type="503". One that
-// failed is recorded with an empty status code and the error type "timeout"
-// for an expired deadline (such as http.Client.Timeout's), "canceled" for a
+// included, and the body is passed on untouched. A request that got a
+// response is recorded with its status code and an empty error type,
+// unless the status code is an error for a client in the OpenTelemetry
+// semantic conventions (400 and above, or below 100): then the error type
+// is the status code too, as in error_type="503". One that failed is
+// recorded with an empty status code and the error type "timeout" for an
+// expired deadline (such as http.Client.Timeout's), "canceled" for a
 // canceled context, or "_OTHER".
 //
 // http.Client.CloseIdleConnections reaches rt through the round tripper,

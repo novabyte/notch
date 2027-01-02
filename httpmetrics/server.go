@@ -29,7 +29,8 @@ type ServerConfig struct {
 	// HistogramOptions passes extra options to the latency histogram, such as
 	// notch.WithNativeBuckets, notch.WithMaxSeries, notch.WithStripes or
 	// notch.WithIdleTimeout. httpmetrics always owns the "seconds" unit and
-	// exemplar flag.
+	// appends notch.WithExemplars() when Exemplars is non-nil (do not pass
+	// notch.WithExemplars() in HistogramOptions when Exemplars is nil).
 	HistogramOptions []notch.Option
 
 	// Exemplars records an exemplar with each request's latency using the

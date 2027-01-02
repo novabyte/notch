@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"slices"
 
 	"github.com/novabyte/notch"
 )
@@ -15,27 +14,13 @@ import (
 // levels holds the label values of slog's standard levels, in order.
 var levels = [...]string{"debug", "info", "warn", "error"}
 
-// An Option configures NewHandler.
-type Option func(*config)
-
-type config struct {
-	counterOpts []notch.Option
-}
-
-// WithCounterOptions passes extra notch.Option values to log_messages_total
-// (for example notch.WithoutStripes or notch.WithStripes). By default,
-// log_messages_total uses notch.WithMaxSeries(0) and notch.WithAutoStripes().
-func WithCounterOptions(opts ...notch.Option) Option {
-	list := slices.Clone(opts)
-	return func(c *config) {
-		c.counterOpts = append(c.counterOpts, list...)
-	}
-}
-
 // NewHandler registers log_messages_total in scope and returns a handler
 // that counts each record it handles by level, then passes it to next and
 // returns next's error. Its other methods call those of next, and the
 // handlers WithAttrs and WithGroup return count into the same series.
+// Extra notch.Option values (such as notch.WithoutStripes or
+// notch.WithStripes) are applied to log_messages_total after the package
+// defaults (notch.WithMaxSeries(0) and notch.WithAutoStripes()).
 // Errors wrap notch.ErrInvalid, for a nil scope or next, or
 // notch.ErrConflict.
 //
@@ -45,19 +30,13 @@ func WithCounterOptions(opts ...notch.Option) Option {
 // slog.SetDefault's recursion guard, deadlocking on log.Logger's mutex.
 // Always wrap an explicit handler such as slog.NewJSONHandler or
 // slog.NewTextHandler instead.
-func NewHandler(scope *notch.Scope, next slog.Handler, opts ...Option) (slog.Handler, error) {
+func NewHandler(scope *notch.Scope, next slog.Handler, opts ...notch.Option) (slog.Handler, error) {
 	if next == nil {
 		return nil, fmt.Errorf("%w: nil handler", notch.ErrInvalid)
 	}
-	var cfg config
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
-	copts := make([]notch.Option, 0, 2+len(cfg.counterOpts))
+	copts := make([]notch.Option, 0, 2+len(opts))
 	copts = append(copts, notch.WithMaxSeries(0), notch.WithAutoStripes())
-	copts = append(copts, cfg.counterOpts...)
+	copts = append(copts, opts...)
 	vec, err := scope.CounterVec("log_messages_total", "Number of log records, by level.", []string{"level"}, copts...)
 	if err != nil {
 		return nil, err
