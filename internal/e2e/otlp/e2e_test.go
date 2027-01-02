@@ -337,6 +337,7 @@ type (
 		AsDouble          *f64       `json:"asDouble"`
 		Count             u64        `json:"count"`
 		Sum               f64        `json:"sum"`
+		HasSum            bool       `json:"-"`
 		BucketCounts      []u64      `json:"bucketCounts"`
 		ExplicitBounds    []f64      `json:"explicitBounds"`
 		Min               *f64       `json:"min"`

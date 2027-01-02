@@ -182,6 +182,18 @@ func collectorFamily(name string) bool {
 	return strings.HasPrefix(name, "go_") || strings.HasPrefix(name, "notch_") || strings.HasPrefix(name, "process_")
 }
 
+// noStartCollectorFamily reports whether the name is of a self-collector
+// counter registered without a start timestamp.
+func noStartCollectorFamily(name string) bool {
+	switch name {
+	case "notch_overflow_lookups_total", "notch_series_expired_total",
+		"notch_scrapes_rejected_total", "notch_callback_panics_total",
+		"notch_invalid_samples_total":
+		return true
+	}
+	return false
+}
+
 // check checks the cumulative requests of an exporter, which exported
 // after the ticks, field by field.
 func (a *app) check(t *testing.T, reqs []request, ticks []int) {
@@ -236,9 +248,9 @@ func (a *app) check(t *testing.T, reqs []request, ticks []int) {
 					if p.StartTimeUnixNano != 0 {
 						t.Errorf("%s: gauge with a start time", key)
 					}
-				case f != nil && f.kind == counterFuncKind:
+				case f != nil && f.kind == counterFuncKind, noStartCollectorFamily(m.Name):
 					if p.StartTimeUnixNano != 0 {
-						t.Errorf("%s: counter func with the start %d", key, p.StartTimeUnixNano)
+						t.Errorf("%s: no-start counter with the start %d", key, p.StartTimeUnixNano)
 					}
 				case p.StartTimeUnixNano == 0 || p.StartTimeUnixNano > p.TimeUnixNano:
 					t.Errorf("%s: start %d, time %d", key, p.StartTimeUnixNano, p.TimeUnixNano)

@@ -22,7 +22,7 @@ func FuzzLabelValue(f *testing.F) {
 		f.Add(v)
 	}
 	f.Fuzz(func(t *testing.T, v string) {
-		r := NewRegistry()
+		r := NewRegistry(WithMaxLabelValueLength(0))
 		cv := Must(r.Scope().CounterVec("c_total", "", []string{"k"}))
 		c := cv.With(v)
 		c.Inc()
@@ -61,10 +61,11 @@ func FuzzLabelValue(f *testing.F) {
 }
 
 func FuzzHelp(f *testing.F) {
-	for _, h := range []string{"", "Requests handled.", `a\b` + "\nc", `"quoted"`, "x\xff", `\n`} {
+	for _, h := range []string{"", "\r", "Requests handled.", `a\b` + "\nc", `"quoted"`, "x\xff", `\n`} {
 		f.Add(h)
 	}
 	f.Fuzz(func(t *testing.T, help string) {
+		wantHelp := strings.TrimRight(strings.ToValidUTF8(help, "\uFFFD"), "\r")
 		// A counter's help in OpenMetrics 2.0 is written on scrape with its
 		// name, from its OpenMetrics 1.0 metadata.
 		r2 := NewRegistry()
@@ -75,8 +76,8 @@ func FuzzHelp(f *testing.F) {
 			t.Fatalf("OpenMetrics 2.0: %v in %q", err, om2)
 		}
 		meta := "# TYPE c_seconds_total counter\n# UNIT c_seconds_total seconds\n"
-		if help != "" {
-			meta += "# HELP c_seconds_total " + string(appendLabelValue(nil, strings.ToValidUTF8(help, "\uFFFD"))) + "\n"
+		if wantHelp != "" {
+			meta += "# HELP c_seconds_total " + string(appendLabelValue(nil, wantHelp)) + "\n"
 		}
 		if want := meta + "c_seconds_total 1 st@" + string(r2.appendCreated(nil, 0)) + "\n# EOF\n"; om2 != want {
 			t.Fatalf("OpenMetrics 2.0: %q, want %q", om2, want)
@@ -91,12 +92,12 @@ func FuzzHelp(f *testing.F) {
 		if err := checkOpenMetrics(om); err != nil {
 			t.Fatalf("OpenMetrics: %v in %q", err, om)
 		}
-		if help != "" {
+		if wantHelp != "" {
 			escaped, rest, ok := strings.Cut(strings.TrimPrefix(om, "# TYPE g gauge\n# HELP g "), "\n")
 			if !ok || rest != "g 1.0\n# EOF\n" {
 				t.Fatalf("OpenMetrics: %q", om)
 			}
-			if got, ok := unescape(escaped, true); !ok || got != strings.ToValidUTF8(help, "\uFFFD") {
+			if got, ok := unescape(escaped, true); !ok || got != wantHelp {
 				t.Fatalf("OpenMetrics help %q unescapes to %q (escaped right: %v)", escaped, got, ok)
 			}
 		}
@@ -104,7 +105,7 @@ func FuzzHelp(f *testing.F) {
 		if !utf8.ValidString(out) {
 			t.Fatalf("output isn't valid UTF-8: %q", out)
 		}
-		if help == "" {
+		if wantHelp == "" {
 			if out != "# TYPE g gauge\ng 1\n" {
 				t.Fatalf("output without help: %q", out)
 			}
@@ -114,7 +115,7 @@ func FuzzHelp(f *testing.F) {
 		if !ok || !strings.HasPrefix(out, "# HELP g ") || rest != "# TYPE g gauge\ng 1\n" {
 			t.Fatalf("output: %q", out)
 		}
-		if got, ok := unescape(escaped, false); !ok || got != strings.ToValidUTF8(help, "\uFFFD") {
+		if got, ok := unescape(escaped, false); !ok || got != wantHelp {
 			t.Fatalf("help %q unescapes to %q (escaped right: %v)", escaped, got, ok)
 		}
 	})
@@ -354,8 +355,8 @@ func FuzzAccept(f *testing.F) {
 		if f == FormatOpenMetrics || f2 == FormatOpenMetrics2 && f != f2 || f != FormatOpenMetrics2 && got != FormatOpenMetrics && f != got {
 			t.Fatalf("negotiateFormat(%q) with OpenMetrics 2.0 only = %v, with both %v, with 1.0 %v", accept, f, f2, got)
 		}
-		// The text format, named with the highest quality, wins ties.
-		if got := negotiate([]string{"text/plain;version=0.0.4", accept}); got != FormatText {
+		// The text format, named with the highest quality and specificity, wins ties.
+		if got := negotiate([]string{"text/plain;version=0.0.4;escaping=underscores", accept}); got != FormatText {
 			t.Fatalf("negotiate(%q) after text/plain = %v", accept, got)
 		}
 		// Read as Accept-Encoding, it allows gzip only by name or "*".

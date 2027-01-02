@@ -28,13 +28,13 @@ func (f *family) appendOpenMetricsHeader(b []byte, n *nameSet, name string, om2 
 		b = append(b, f.unit...)
 		b = append(b, '\n')
 	}
-	if f.help != "" {
+	if help := strings.TrimRight(f.validHelp, "\r"); help != "" {
 		b = append(b, "# HELP "...)
 		b = n.appendName(b, name)
 		b = append(b, ' ')
 		// Unlike the text format, OpenMetrics escapes quotes in help, as
 		// in label values.
-		b = appendLabelValue(b, strings.TrimRight(f.validHelp, "\r"))
+		b = appendLabelValue(b, help)
 		b = append(b, '\n')
 	}
 	return b

@@ -63,7 +63,7 @@ func FuzzEncodeStrings(f *testing.F) {
 	f.Add("\xe2\x82", "a\xff\xfeb")
 	f.Add("ok", "ü ✓")
 	f.Fuzz(func(t *testing.T, value, help string) {
-		r := notch.NewRegistry()
+		r := notch.NewRegistry(notch.WithMaxLabelValueLength(0))
 		notch.Must(r.Scope().GaugeVec("g", help, []string{"v"})).With(value).Set(1)
 		e := newEncoder(nil, modulePath, "", time.Unix(0, 1))
 		b, _ := e.encode(context.Background(), nil, r, time.Unix(0, 2), false)

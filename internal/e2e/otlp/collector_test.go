@@ -169,7 +169,7 @@ func TestHeaders(t *testing.T) {
 			}
 			reqs := s.auth.wait(t, runID(t), 1)
 			a.check(t, reqs, []int{1})
-			checkHeaders(t, reqs, map[string]string{"user_agent": "novabyte-notch-otlp", "content_type": "application/x-protobuf", "x_e2e": tc.x})
+			checkHeaders(t, reqs, map[string]string{"user_agent": "novabyte-notch-otlp", "content_type": "application/x-protobuf", "content_encoding": "gzip", "x_e2e": tc.x})
 		})
 	}
 }

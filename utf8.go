@@ -290,11 +290,11 @@ func (f *family) setNameSet(n *nameSet, name string, quoted bool, labelNames []s
 	family := omFamily(name, f.kind)
 	*n = nameSet{name: name, omName: family, quoted: quoted, labelNames: labelNames}
 	var h []byte
-	if f.help != "" {
+	if help := strings.TrimRight(f.validHelp, "\r"); help != "" {
 		h = append(h, "# HELP "...)
 		h = n.appendName(h, name)
 		h = append(h, ' ')
-		h = appendHelp(h, f.validHelp)
+		h = appendHelp(h, help)
 		h = append(h, '\n')
 	}
 	h = append(h, "# TYPE "...)

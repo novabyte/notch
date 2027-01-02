@@ -303,6 +303,7 @@ func sentMetrics(t *testing.T, exp *otlp.Exporter) []metric {
 				if m < 0 {
 					t.Fatalf("protowire field: %v", protowire.ParseError(m))
 				}
+				fn(num, typ, 0, nil)
 				b = b[m:]
 			}
 		}
@@ -343,7 +344,20 @@ func sentMetrics(t *testing.T, exp *otlp.Exporter) []metric {
 						})
 						m.Sum = md
 					case 9:
-						m.Histogram = &data{}
+						md := &data{}
+						walkPB(d, func(num protowire.Number, _ protowire.Type, _ uint64, dp []byte) {
+							if num != 1 { // data_points
+								return
+							}
+							var p point
+							walkPB(dp, func(num protowire.Number, _ protowire.Type, _ uint64, _ []byte) {
+								if num == 5 { // sum
+									p.HasSum = true
+								}
+							})
+							md.DataPoints = append(md.DataPoints, p)
+						})
+						m.Histogram = md
 					case 10:
 						m.ExponentialHistogram = &data{}
 					}
@@ -390,7 +404,13 @@ func checkPromNames(t *testing.T, s *servers, run string, sent []metric) {
 		d, kind := m.data()
 		name := promName(m.Name, kind, d.IsMonotonic, m.Unit)
 		if kind == "histogram" {
-			want[name+"_bucket"], want[name+"_count"], want[name+"_sum"] = true, true, true
+			want[name+"_bucket"], want[name+"_count"] = true, true
+			for _, p := range d.DataPoints {
+				if p.HasSum {
+					want[name+"_sum"] = true
+					break
+				}
+			}
 		} else {
 			want[name] = true
 		}
@@ -494,7 +514,7 @@ func checkPromStarts(t *testing.T, s *servers, run string, a *app, sent []metric
 	n := 0
 	for _, m := range sent {
 		d, kind := m.data()
-		if f := a.family(m.Name); kind == "gauge" || f != nil && f.kind == counterFuncKind {
+		if f := a.family(m.Name); kind == "gauge" || (f != nil && f.kind == counterFuncKind) || noStartCollectorFamily(m.Name) {
 			continue
 		}
 		name := promName(m.Name, kind, d.IsMonotonic, m.Unit)
