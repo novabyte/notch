@@ -95,46 +95,50 @@ func TestObserveConsistency(t *testing.T) {
 // the steps it picks.
 func checkObserve(t *testing.T, data []byte) {
 	t.Helper()
-	in := &fuzzInput{data}
-	w := newWorld(t, in)
-	var hs []Heuristic
-	for i := range 1 + in.intn(8) {
-		hs = append(hs, Heuristic{Name: fmt.Sprintf("h%d", i), Signal: w.signal(in), Threshold: 0.5})
-	}
-	o, err := newObserver(w.reg, hs...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ref, err := newTextObserver(w.reg, hs...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := time.Unix(1_700_000_000, 0)
-	prevDT := time.Second
-	for step := range 1 + in.intn(8) {
-		if prevDT > 0 {
-			clear(w.deletedThisStep)
+	synctest.Test(t, func(t *testing.T) {
+		in := &fuzzInput{data}
+		w := newWorld(t, in)
+		var hs []Heuristic
+		for i := range 1 + in.intn(8) {
+			hs = append(hs, Heuristic{Name: fmt.Sprintf("h%d", i), Signal: w.signal(in), Threshold: 0.5})
 		}
-		for range in.intn(32) {
-			w.update(in)
+		o, err := newObserver(w.reg, hs...)
+		if err != nil {
+			t.Fatal(err)
 		}
-		dt := []time.Duration{time.Second, 0, 250 * time.Millisecond}[in.intn(3)]
-		now = now.Add(dt)
-		prevDT = dt
-		got := o.Observe(now)
-		want := ref.Observe(now)
-		for i := range want {
-			g, r := got[i], want[i]
-			if g.Valid && r.Valid && math.Abs(g.Value-r.Value) <= 1e-12*max(1, math.Abs(r.Value)) {
-				continue
+		ref, err := newTextObserver(w.reg, hs...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prevDT := time.Second
+		for step := range 1 + in.intn(8) {
+			if prevDT > 0 {
+				clear(w.deletedThisStep)
 			}
-			same := g.Value == r.Value || math.IsNaN(g.Value) && math.IsNaN(r.Value)
-			if g.Valid != r.Valid || g.Valid && (!same || g.Hot != r.Hot) {
-				text := w.reg.AppendText(nil)
-				t.Fatalf("input %q, step %d: %s = %+v, want %+v from\n%s", data, step, hs[i].Signal, g, r, text)
+			for range in.intn(32) {
+				w.update(in)
+			}
+			dt := []time.Duration{time.Second, 0, 250 * time.Millisecond}[in.intn(3)]
+			if dt > 0 {
+				time.Sleep(dt)
+			}
+			now := time.Now()
+			prevDT = dt
+			got := o.Observe(now)
+			want := ref.Observe(now)
+			for i := range want {
+				g, r := got[i], want[i]
+				if g.Valid && r.Valid && math.Abs(g.Value-r.Value) <= 1e-12*max(1, math.Abs(r.Value)) {
+					continue
+				}
+				same := g.Value == r.Value || math.IsNaN(g.Value) && math.IsNaN(r.Value)
+				if g.Valid != r.Valid || g.Valid && (!same || g.Hot != r.Hot) {
+					text := w.reg.AppendText(nil)
+					t.Fatalf("input %q, step %d: %s = %+v, want %+v from\n%s", data, step, hs[i].Signal, g, r, text)
+				}
 			}
 		}
-	}
+	})
 }
 
 // fuzzInput decodes the choices of a test from bytes, 0 once they run out.
