@@ -1020,6 +1020,7 @@ func (th *Throttle) stepLocked(parent context.Context) (r Report, panicVal any, 
 	th.hint(now)
 
 	easing := cut && th.easing && severity < easingRatio*th.severity
+	draining := cut && !math.IsInf(old, 1) && effectiveCompleted > 0 && r.Admitted < effectiveCompleted && r.Admitted < old*th.cfg.Backoff
 
 	limit := old
 	switch {
@@ -1039,7 +1040,7 @@ func (th *Throttle) stepLocked(parent context.Context) (r Report, panicVal any, 
 		th.ramp = true
 		th.healthySteps = 0
 		th.capacity = max(th.capacity, th.peak)
-	case easing || queueingStale && !r.Hot:
+	case easing || draining || queueingStale && !r.Hot:
 		th.healthySteps = 0
 	case cut:
 		th.healthySteps = 0

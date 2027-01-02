@@ -1442,3 +1442,62 @@ func TestRPCThroughput(t *testing.T) {
 		t.Errorf("RPCThroughput = %+v, want 2 (excluding INTERNAL error_type)", rs[0])
 	}
 }
+
+func TestDrainingQueueDoesNotOvercut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hot := true
+		tput := 1000.0
+		th := notch.Must(NewThrottle(notch.NewRegistry().Scope(), ThrottleConfig{
+			Heuristics: []Heuristic{{
+				Name:      "wait",
+				Signal:    Func(func() (float64, bool) { return boolVal(hot, 2.0, 0.0), true }),
+				Threshold: 1.0,
+			}},
+			Throughput: Func(func() (float64, bool) { return tput, true }),
+			Interval:   250 * time.Millisecond,
+		}))
+		defer th.Close()
+
+		// Step 0: baseline; Step 1: initial overload cut at 1000 RPS -> limit 700.
+		th.Step()
+		time.Sleep(250 * time.Millisecond)
+		for range 250 {
+			th.Admit(Request{})
+		}
+		rep := th.Step()
+		if !near(rep.Limit, 700) {
+			t.Fatalf("initial cut limit = %v, want ~700", rep.Limit)
+		}
+
+		// Step 2: draining queue — low admission (100 RPS < 700*0.7) while
+		// leftover completions drain at 200 RPS (tput > adm). Must hold limit
+		// instead of slashing to 0.7 * 200 = 140.
+		tput = 200
+		for range 25 {
+			time.Sleep(10 * time.Millisecond)
+			th.Admit(Request{})
+		}
+		rep = th.Step()
+		if !near(rep.Limit, 700) {
+			t.Fatalf("draining step cut limit to %v, want ~700 held", rep.Limit)
+		}
+
+		// Step 3: genuine capacity collapse — steady admission (400 RPS)
+		// exceeds completions (200 RPS), so queue is growing. Must cut to 140.
+		for range 100 {
+			time.Sleep(2500 * time.Microsecond)
+			th.Admit(Request{})
+		}
+		rep = th.Step()
+		if !near(rep.Limit, 140) {
+			t.Fatalf("capacity collapse limit = %v, want ~140", rep.Limit)
+		}
+	})
+}
+
+func boolVal(cond bool, hi, lo float64) float64 {
+	if cond {
+		return hi
+	}
+	return lo
+}
