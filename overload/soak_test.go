@@ -377,11 +377,12 @@ func TestSoak(t *testing.T) {
 	}
 
 	// Mandatory post-soak calm recovery verification: force ModeEnforce, clear
-	// chaos faults, and assert the throttle fully reopens (+Inf, not blown,
-	// state="open") and admits 100% of Normal and Low traffic across all keys
-	// and wire protocols.
+	// chaos faults, flush any unread chaos-phase observations via Step(), and
+	// assert the throttle fully reopens (+Inf, not blown, state="open") and
+	// admits 100% of Normal and Low traffic across all keys and wire protocols.
 	chaos.Store(false)
 	th.SetMode(overload.ModeEnforce)
+	th.Step()
 
 	deadline := time.Now().Add(10 * time.Second)
 	recovered := false

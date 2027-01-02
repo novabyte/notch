@@ -15,8 +15,9 @@ const (
 	// avoid single-word CAS contention across CPU cores. Must be a power of 2.
 	bucketShards = 8
 	// bucketShardMinRate is the minimum rate (requests/sec) at which sharding
-	// activates. Below this rate, a single shard gives exact pacing.
-	bucketShardMinRate = 2000
+	// activates. Below this rate, a single shard gives exact pacing without
+	// sub-bucket jitter.
+	bucketShardMinRate = 5000
 )
 
 type bucketShard struct {
