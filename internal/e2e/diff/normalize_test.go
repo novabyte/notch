@@ -174,9 +174,9 @@ func textView(fams []*dto.MetricFamily) []*dto.MetricFamily {
 	out := make([]*dto.MetricFamily, len(fams))
 	for i, mf := range fams {
 		mf = proto.Clone(mf).(*dto.MetricFamily)
-		// Exception textHelpBlanks.
-		if h := mf.GetHelp(); h != strings.TrimLeft(h, " \t") {
-			mf.Help = proto.String(strings.TrimLeft(h, " \t"))
+		// Exceptions textHelpBlanks and textHelpTrailingCR.
+		if h := mf.GetHelp(); h != strings.TrimRight(strings.TrimLeft(h, " \t"), "\r") {
+			mf.Help = proto.String(strings.TrimRight(strings.TrimLeft(h, " \t"), "\r"))
 		}
 		for _, m := range mf.GetMetric() {
 			if h := m.Histogram; h != nil {
@@ -185,6 +185,20 @@ func textView(fams []*dto.MetricFamily) []*dto.MetricFamily {
 				h.NegativeSpan, h.NegativeDelta, h.NegativeCount = nil, nil, nil
 				h.PositiveSpan, h.PositiveDelta, h.PositiveCount = nil, nil, nil
 			}
+		}
+		out[i] = mf
+	}
+	return out
+}
+
+// om2View returns copies of fams adjusted for OpenMetrics 2.0 help trimming.
+func om2View(fams []*dto.MetricFamily) []*dto.MetricFamily {
+	out := make([]*dto.MetricFamily, len(fams))
+	for i, mf := range fams {
+		mf = proto.Clone(mf).(*dto.MetricFamily)
+		// Exception textHelpTrailingCR.
+		if h := mf.GetHelp(); h != strings.TrimRight(h, "\r") {
+			mf.Help = proto.String(strings.TrimRight(h, "\r"))
 		}
 		out[i] = mf
 	}

@@ -21,6 +21,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/novabyte/notch/internal/link"
 	"github.com/novabyte/notch/internal/race"
 )
 
@@ -105,13 +106,20 @@ func TestMaxRequestsInFlight(t *testing.T) {
 	if code := get(); code != http.StatusOK || h.(*handler).inFlight.Load() != 0 {
 		t.Errorf("GET after: %d with %d in flight, want 200 and 0", code, h.(*handler).inFlight.Load())
 	}
-	// Without a limit, and with n <= 0, requests aren't counted.
-	for _, unlimited := range []http.Handler{r.Handler(), r.Handler(WithMaxRequestsInFlight(-1))} {
-		serve(unlimited, http.MethodGet, "", "")
-		if n := unlimited.(*handler).inFlight.Load(); n != 0 {
-			t.Errorf("%d requests counted without a limit", n)
-		}
+	// With 0, the limit is disabled; a negative limit panics.
+	unlimited := r.Handler(WithMaxRequestsInFlight(0))
+	serve(unlimited, http.MethodGet, "", "")
+	if n := unlimited.(*handler).inFlight.Load(); n != 0 {
+		t.Errorf("%d requests counted without a limit", n)
 	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("WithMaxRequestsInFlight(-1) did not panic")
+			}
+		}()
+		_ = WithMaxRequestsInFlight(-1)
+	}()
 }
 
 // serve sends h a request with the method and the Accept and
@@ -254,9 +262,10 @@ func TestHandler(t *testing.T) {
 	})
 
 	t.Run("without OpenMetrics", func(t *testing.T) {
+		noOM := WithFormats(FormatText, FormatProtobuf)
 		// Prometheus gets the text format, or protobuf if it asks for it,
 		// and created samples change nothing.
-		for _, hw := range []http.Handler{r.Handler(WithoutOpenMetrics()), r.Handler(WithCreatedSamples(), WithoutOpenMetrics())} {
+		for _, hw := range []http.Handler{r.Handler(noOM), r.Handler(WithCreatedSamples(), noOM)} {
 			for _, accept := range []string{"", "*/*", acceptPrometheus2, acceptPrometheus255, acceptPrometheus30, acceptPrometheus3, "application/openmetrics-text"} {
 				rec := serve(hw, http.MethodGet, accept, "")
 				if ct, got := rec.Header().Get("Content-Type"), rec.Body.String(); ct != TextContentType || got != want {
@@ -273,7 +282,7 @@ func TestHandler(t *testing.T) {
 		}
 		// With UTF-8 names, Prometheus 3 gets them quoted in the text
 		// format 1.0.0 instead.
-		rec := serve(ru.Handler(WithoutOpenMetrics()), http.MethodGet, acceptPrometheus3, "")
+		rec := serve(ru.Handler(noOM), http.MethodGet, acceptPrometheus3, "")
 		if ct, wantCT := rec.Header().Get("Content-Type"), "text/plain; version=1.0.0; charset=utf-8; escaping=allow-utf-8"; ct != wantCT {
 			t.Errorf("UTF-8 names: Content-Type %q, want %q", ct, wantCT)
 		}
@@ -283,11 +292,13 @@ func TestHandler(t *testing.T) {
 	})
 
 	t.Run("OpenMetrics 2.0", func(t *testing.T) {
+		allFormats := WithFormats(FormatText, FormatOpenMetrics, FormatProtobuf, FormatOpenMetrics2)
+		noOM1With2 := WithFormats(FormatText, FormatProtobuf, FormatOpenMetrics2)
 		// Scrapers that ask for it by version get it, with the version
 		// they asked for, without _created samples, and the others what
-		// they got before. With WithoutOpenMetrics too, they still get it.
+		// they got before. Without FormatOpenMetrics too, they still get it.
 		wantOM2 := "# TYPE c_total counter\n# HELP c_total Count.\nc_total 2 st@1700000000.25\n# EOF\n"
-		for i, h2 := range []http.Handler{r.Handler(WithOpenMetrics2()), r.Handler(WithOpenMetrics2(), WithCreatedSamples(), WithoutOpenMetrics())} {
+		for i, h2 := range []http.Handler{r.Handler(allFormats), r.Handler(noOM1With2, WithCreatedSamples())} {
 			for _, tc := range []struct {
 				accept, contentType, body string
 			}{
@@ -333,7 +344,7 @@ func TestHandler(t *testing.T) {
 			{"application/openmetrics-text;version=2.0.0-rc;escaping=dots", rc + "dots",
 				"# TYPE a_dot_b__total counter\n# HELP a_dot_b__total Count.\na_dot_b__total 2 st@1700000000.0\n# EOF\n"},
 		} {
-			rec := serve(ru.Handler(WithOpenMetrics2()), http.MethodGet, tc.accept, "")
+			rec := serve(ru.Handler(allFormats), http.MethodGet, tc.accept, "")
 			if ct, got := rec.Header().Get("Content-Type"), rec.Body.String(); ct != tc.contentType || got != tc.body {
 				t.Errorf("UTF-8 names, Accept %q: %s %q, want %s %q", tc.accept, ct, got, tc.contentType, tc.body)
 			}
@@ -341,103 +352,100 @@ func TestHandler(t *testing.T) {
 	})
 }
 
-// TestNegotiate checks the format a handler negotiates by default, with
-// WithoutOpenMetrics, with WithOpenMetrics2 and with both, and the
-// parameters of the entry it took the format from. Entries without a
-// version and wildcards never pick OpenMetrics 2.0, so scrapers that don't
-// ask for it get the same format with WithOpenMetrics2 as without.
+// TestNegotiate checks the format a handler negotiates for four format sets:
+// default, without OpenMetrics 1.0, with OpenMetrics 2.0, and without 1.0
+// with 2.0. Entries without a version and wildcards never pick OpenMetrics
+// 2.0, so scrapers that don't ask for it get the same format with it as
+// without.
 func TestNegotiate(t *testing.T) {
-	text, om, proto, om2 := formatText, formatOpenMetrics, formatProto, formatOpenMetrics2
-	type paramsOf = map[format]string
+	text, om, proto, om2 := FormatText, FormatOpenMetrics, FormatProtobuf, FormatOpenMetrics2
+	masks := [4]uint8{
+		defaultAllowedFormats,
+		(1 << text) | (1 << proto),
+		defaultAllowedFormats | (1 << om2),
+		(1 << text) | (1 << proto) | (1 << om2),
+	}
 	for _, tc := range []struct {
 		accept []string
-		// want is the format by default, with WithoutOpenMetrics, with
-		// WithOpenMetrics2 and with both.
-		want [4]format
-		// params are the parameters negotiated with the formats the case
-		// checks them for.
-		params paramsOf
+		// want is the format for each mask above.
+		want [4]Format
 	}{
 		// Scrapers.
-		{nil, [4]format{text, text, text, text}, paramsOf{text: ""}},
-		{[]string{acceptPrometheus2Proto}, [4]format{proto, proto, proto, proto}, paramsOf{proto: "proto=io.prometheus.client.MetricFamily;encoding=delimited"}},
-		{[]string{acceptPrometheus3}, [4]format{om, text, om, text}, paramsOf{text: "version=1.0.0;escaping=allow-utf-8;", om: "version=1.0.0;escaping=allow-utf-8;"}},
+		{nil, [4]Format{text, text, text, text}},
+		{[]string{acceptPrometheus2Proto}, [4]Format{proto, proto, proto, proto}},
+		{[]string{acceptPrometheus3}, [4]Format{om, text, om, text}},
 		// Prometheus 3 with scrape_protocols set to text formats first, or
 		// to one format.
-		{[]string{"text/plain;version=1.0.0;escaping=allow-utf-8;q=0.6,application/openmetrics-text;version=1.0.0;escaping=allow-utf-8;q=0.5,*/*;q=0.4"}, [4]format{text, text, text, text}, nil},
-		// OpenMetrics 2.0 is served only with WithOpenMetrics2.
-		{[]string{"application/openmetrics-text;version=2.0.0;escaping=allow-utf-8;q=0.5,*/*;q=0.4"}, [4]format{text, text, om2, om2}, nil},
+		{[]string{"text/plain;version=1.0.0;escaping=allow-utf-8;q=0.6,application/openmetrics-text;version=1.0.0;escaping=allow-utf-8;q=0.5,*/*;q=0.4"}, [4]Format{text, text, text, text}},
+		// OpenMetrics 2.0 is served only when FormatOpenMetrics2 is enabled.
+		{[]string{"application/openmetrics-text;version=2.0.0;escaping=allow-utf-8;q=0.5,*/*;q=0.4"}, [4]Format{text, text, om2, om2}},
 		// Protobuf, only by its media type with its proto and encoding,
 		// as Prometheus 3 asks with scrape_native_histograms on.
-		{[]string{"application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited;q=0.5,application/openmetrics-text;version=1.0.0;escaping=allow-utf-8;q=0.4,*/*;q=0.1"}, [4]format{proto, proto, proto, proto}, nil},
-		{[]string{"application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited;q=0.5,application/openmetrics-text;version=1.0.0;q=0.6"}, [4]format{om, proto, om, proto}, paramsOf{proto: "proto=io.prometheus.client.MetricFamily;encoding=delimited;"}},
-		{[]string{"application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=text"}, [4]format{text, text, text, text}, nil},
-		{[]string{"application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited;q=0.5, application/*;q=0.5"}, [4]format{proto, proto, proto, proto}, nil},
+		{[]string{"application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited;q=0.5,application/openmetrics-text;version=1.0.0;escaping=allow-utf-8;q=0.4,*/*;q=0.1"}, [4]Format{proto, proto, proto, proto}},
+		{[]string{"application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited;q=0.5,application/openmetrics-text;version=1.0.0;q=0.6"}, [4]Format{om, proto, om, proto}},
+		{[]string{"application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=text"}, [4]Format{text, text, text, text}},
+		{[]string{"application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited;q=0.5, application/*;q=0.5"}, [4]Format{proto, proto, proto, proto}},
 		// Browsers, curl and other clients.
-		{[]string{"text/*;q=0.3, application/*;q=0.5"}, [4]format{om, text, om, text}, nil},
-		{[]string{`application/openmetrics-text; version="1.0.0"; charset=utf-8`}, [4]format{om, text, om, text}, nil},
-		{[]string{"APPLICATION/OpenMetrics-Text;Version=1.0.0;Q=0.9, TEXT/PLAIN;q=0.8"}, [4]format{om, text, om, text}, nil},
-		{[]string{"text/plain;q=0.5", "application/openmetrics-text"}, [4]format{om, text, om, text}, nil},
+		{[]string{"text/*;q=0.3, application/*;q=0.5"}, [4]Format{om, text, om, text}},
+		{[]string{`application/openmetrics-text; version="1.0.0"; charset=utf-8`}, [4]Format{om, text, om, text}},
+		{[]string{"APPLICATION/OpenMetrics-Text;Version=1.0.0;Q=0.9, TEXT/PLAIN;q=0.8"}, [4]Format{om, text, om, text}},
+		{[]string{"text/plain;q=0.5", "application/openmetrics-text"}, [4]Format{om, text, om, text}},
 		// Quality.
-		{[]string{"text/plain;q=0.9,application/openmetrics-text;q=1.0"}, [4]format{om, text, om, text}, nil},
-		{[]string{"application/openmetrics-text;q=0.000, */*"}, [4]format{text, text, text, text}, nil},
-		{[]string{"*/*;q=0.5, application/openmetrics-text;q=0.5"}, [4]format{om, text, om, text}, nil},
-		{[]string{"application/openmetrics-text;q=0.5, text/plain;q=0.5"}, [4]format{text, text, text, text}, nil},
-		{[]string{"application/openmetrics-text;version=1.0.0;q=0.2, application/openmetrics-text;version=0.0.1;q=0.6, text/plain;q=0.5"}, [4]format{om, text, om, text}, nil},
-		{[]string{"application/openmetrics-text;version=1.0.0;q=0, application/openmetrics-text;q=1, text/plain;q=0.5"}, [4]format{text, text, text, text}, nil},
-		{[]string{"text/plain;q=0, application/openmetrics-text;q=0"}, [4]format{text, text, text, text}, nil},
-		{[]string{"application/openmetrics-text;version=1.0.0;q=0.5;ext=1, text/plain;q=0.4"}, [4]format{om, text, om, text}, nil},
+		{[]string{"text/plain;q=0.9,application/openmetrics-text;q=1.0"}, [4]Format{om, text, om, text}},
+		{[]string{"application/openmetrics-text;q=0.000, */*"}, [4]Format{text, text, text, text}},
+		{[]string{"*/*;q=0.5, application/openmetrics-text;q=0.5"}, [4]Format{om, text, om, text}},
+		{[]string{"application/openmetrics-text;q=0.5, text/plain;q=0.5"}, [4]Format{text, text, text, text}},
+		{[]string{"application/openmetrics-text;version=1.0.0;q=0.2, application/openmetrics-text;version=0.0.1;q=0.6, text/plain;q=0.5"}, [4]Format{om, text, om, text}},
+		{[]string{"application/openmetrics-text;version=1.0.0;q=0, application/openmetrics-text;q=1, text/plain;q=0.5"}, [4]Format{text, text, text, text}},
+		{[]string{"text/plain;q=0, application/openmetrics-text;q=0"}, [4]Format{text, text, text, text}},
+		{[]string{"application/openmetrics-text;version=1.0.0;q=0.5;ext=1, text/plain;q=0.4"}, [4]Format{om, text, om, text}},
 		// Malformed entries are ignored.
-		{[]string{"application/openmetrics-text;q=abc, text/plain;q=0.1"}, [4]format{text, text, text, text}, nil},
-		{[]string{"application/openmetrics-text;q=0.5000"}, [4]format{text, text, text, text}, nil},
-		{[]string{"application/openmetrics-text;q=0.5x"}, [4]format{text, text, text, text}, nil},
-		{[]string{"application/openmetrics-text;q=1.5"}, [4]format{text, text, text, text}, nil},
-		{[]string{"application/openmetrics-text;q="}, [4]format{text, text, text, text}, nil},
-		{[]string{"application/openmetrics-text;version"}, [4]format{text, text, text, text}, nil},
-		{[]string{"application/openmetrics-text;version=1.0.0;"}, [4]format{om, text, om, text}, nil}, // a trailing semicolon is tolerated
-		{[]string{"application/openmetrics-text;version=1 0"}, [4]format{text, text, text, text}, nil},
-		{[]string{"*/openmetrics-text"}, [4]format{text, text, text, text}, nil},
-		{[]string{`"application/openmetrics-text"`}, [4]format{text, text, text, text}, nil},
-		{[]string{`application/openmetrics-text;version="1.0.0`}, [4]format{text, text, text, text}, nil},
-		{[]string{`application/openmetrics-text;version="1.0.0"x`}, [4]format{text, text, text, text}, nil},
+		{[]string{"application/openmetrics-text;q=abc, text/plain;q=0.1"}, [4]Format{text, text, text, text}},
+		{[]string{"application/openmetrics-text;q=0.5000"}, [4]Format{text, text, text, text}},
+		{[]string{"application/openmetrics-text;q=0.5x"}, [4]Format{text, text, text, text}},
+		{[]string{"application/openmetrics-text;q=1.5"}, [4]Format{text, text, text, text}},
+		{[]string{"application/openmetrics-text;q="}, [4]Format{text, text, text, text}},
+		{[]string{"application/openmetrics-text;version"}, [4]Format{text, text, text, text}},
+		{[]string{"application/openmetrics-text;version=1.0.0;"}, [4]Format{om, text, om, text}},
+		{[]string{"application/openmetrics-text;version=1 0"}, [4]Format{text, text, text, text}},
+		{[]string{"*/openmetrics-text"}, [4]Format{text, text, text, text}},
+		{[]string{`"application/openmetrics-text"`}, [4]Format{text, text, text, text}},
+		{[]string{`application/openmetrics-text;version="1.0.0`}, [4]Format{text, text, text, text}},
+		{[]string{`application/openmetrics-text;version="1.0.0"x`}, [4]Format{text, text, text, text}},
 		// Commas in quoted strings don't separate entries.
-		{[]string{`text/plain;x="a,application/openmetrics-text";q=0.1, */*;q=0.05`}, [4]format{text, text, text, text}, nil},
-		{[]string{`text/plain;x="a\",b";q=0.1, application/openmetrics-text;q=0.2`}, [4]format{om, text, om, text}, nil},
-		// The parameters are those of the entry that gave the format its
-		// quality, up to its q parameter, so a registry with UTF-8 names
-		// reads its escaping scheme from the text format's entry.
-		{[]string{"*/*"}, [4]format{text, text, text, text}, paramsOf{text: ""}},
-		{[]string{acceptPrometheus2}, [4]format{om, text, om, text}, paramsOf{text: "version=0.0.4;", om: "version=1.0.0"}},
-		{[]string{acceptPrometheus255}, [4]format{om, text, om, text}, paramsOf{text: "version=0.0.4;"}},
-		{[]string{acceptPrometheus30}, [4]format{om, text, om, text}, paramsOf{text: "version=1.0.0;escaping=allow-utf-8;escaping=allow-utf-8;"}},
-		// Prometheus 3 names no escaping scheme for protobuf.
-		{[]string{acceptPrometheus3Proto}, [4]format{proto, proto, proto, proto}, paramsOf{proto: "proto=io.prometheus.client.MetricFamily;encoding=delimited;"}},
-		{[]string{"application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited;q=0.5,application/openmetrics-text;version=1.0.0;q=0.6,text/plain;q=0.4"}, [4]format{om, proto, om, proto}, paramsOf{proto: "proto=io.prometheus.client.MetricFamily;encoding=delimited;"}},
-		// With WithoutOpenMetrics and no other acceptable format, the text
-		// format.
-		{[]string{"application/openmetrics-text"}, [4]format{om, text, om, text}, paramsOf{text: "", om: ""}},
-		{[]string{"application/*"}, [4]format{om, text, om, text}, paramsOf{text: "", om: ""}},
-		{[]string{"application/openmetrics-text, */*;q=0.1"}, [4]format{om, text, om, text}, paramsOf{text: ""}},
+		{[]string{`text/plain;x="a,application/openmetrics-text";q=0.1, */*;q=0.05`}, [4]Format{text, text, text, text}},
+		{[]string{`text/plain;x="a\",b";q=0.1, application/openmetrics-text;q=0.2`}, [4]Format{om, text, om, text}},
+		// Scrapers & fallbacks.
+		{[]string{"*/*"}, [4]Format{text, text, text, text}},
+		{[]string{acceptPrometheus2}, [4]Format{om, text, om, text}},
+		{[]string{acceptPrometheus255}, [4]Format{om, text, om, text}},
+		{[]string{acceptPrometheus30}, [4]Format{om, text, om, text}},
+		{[]string{acceptPrometheus3Proto}, [4]Format{proto, proto, proto, proto}},
+		{[]string{"application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited;q=0.5,application/openmetrics-text;version=1.0.0;q=0.6,text/plain;q=0.4"}, [4]Format{om, proto, om, proto}},
+		// Without OpenMetrics 1.0 and no other acceptable format, fallback to text.
+		{[]string{"application/openmetrics-text"}, [4]Format{om, text, om, text}},
+		{[]string{"application/*"}, [4]Format{om, text, om, text}},
+		{[]string{"application/openmetrics-text, */*;q=0.1"}, [4]Format{om, text, om, text}},
 		// OpenMetrics 2.0.
-		{[]string{acceptPrometheusOM2}, [4]format{om, text, om2, om2}, paramsOf{om2: "version=2.0.0;escaping=allow-utf-8;"}},
-		{[]string{acceptPrometheusOM2Underscores}, [4]format{om, text, om2, om2}, paramsOf{om2: "version=2.0.0;escaping=underscores;"}},
-		{[]string{acceptPrometheusOM2Only}, [4]format{text, text, om2, om2}, paramsOf{om2: "version=2.0.0;escaping=allow-utf-8;"}},
-		{[]string{acceptPrometheusOM2RC}, [4]format{text, text, om2, om2}, paramsOf{om2: "version=2.0.0-rc;escaping=allow-utf-8;"}},
-		{[]string{"application/openmetrics-text;version=2.0.0"}, [4]format{text, text, om2, om2}, paramsOf{om2: "version=2.0.0"}},
-		{[]string{`APPLICATION/OpenMetrics-Text; Version="2.0.0"`}, [4]format{text, text, om2, om2}, paramsOf{om2: ` Version="2.0.0"`}},
-		{[]string{"text/plain;q=0.5,application/openmetrics-text;version=2.0.0-rc;q=0.6"}, [4]format{text, text, om2, om2}, paramsOf{om2: "version=2.0.0-rc;"}},
+		{[]string{acceptPrometheusOM2}, [4]Format{om, text, om2, om2}},
+		{[]string{acceptPrometheusOM2Underscores}, [4]Format{om, text, om2, om2}},
+		{[]string{acceptPrometheusOM2Only}, [4]Format{text, text, om2, om2}},
+		{[]string{acceptPrometheusOM2RC}, [4]Format{text, text, om2, om2}},
+		{[]string{"application/openmetrics-text;version=2.0.0"}, [4]Format{text, text, om2, om2}},
+		{[]string{`APPLICATION/OpenMetrics-Text; Version="2.0.0"`}, [4]Format{text, text, om2, om2}},
+		{[]string{"text/plain;q=0.5,application/openmetrics-text;version=2.0.0-rc;q=0.6"}, [4]Format{text, text, om2, om2}},
 		// OpenMetrics 1.0 wins a tie, and loses its place to 2.0 when it
 		// isn't served.
-		{[]string{"application/openmetrics-text;version=2.0.0,application/openmetrics-text;version=1.0.0"}, [4]format{om, text, om, om2}, paramsOf{om: "version=1.0.0"}},
-		{[]string{"application/openmetrics-text;version=1.0.0;q=0.9,application/openmetrics-text;version=2.0.0;q=0.5"}, [4]format{om, text, om, om2}, paramsOf{om: "version=1.0.0;"}},
+		{[]string{"application/openmetrics-text;version=2.0.0,application/openmetrics-text;version=1.0.0"}, [4]Format{om, text, om, om2}},
+		{[]string{"application/openmetrics-text;version=1.0.0;q=0.9,application/openmetrics-text;version=2.0.0;q=0.5"}, [4]Format{om, text, om, om2}},
 		// Nor does another version of 2.0, or 2.0 with a quality of 0.
-		{[]string{"application/openmetrics-text;version=2.0.1"}, [4]format{text, text, text, text}, paramsOf{text: ""}},
-		{[]string{"application/openmetrics-text;version=2.0.0;q=0, application/openmetrics-text;version=1.0.0;q=0.5"}, [4]format{om, text, om, text}, paramsOf{om: "version=1.0.0;"}},
+		{[]string{"application/openmetrics-text;version=2.0.1"}, [4]Format{text, text, text, text}},
+		{[]string{"application/openmetrics-text;version=2.0.0;q=0, application/openmetrics-text;version=1.0.0;q=0.5"}, [4]Format{om, text, om, text}},
 	} {
-		for i, o := range [4][2]bool{{false, false}, {true, false}, {false, true}, {true, true}} {
-			f, params := negotiateParams(tc.accept, o[0], o[1])
-			if want, ok := tc.params[f]; f != tc.want[i] || ok && params != want {
-				t.Errorf("negotiateParams(%q, %t, %t) = %v, %q, want %v, %q", tc.accept, o[0], o[1], f, params, tc.want[i], tc.params[tc.want[i]])
+		for i, mask := range masks {
+			f, _, _ := negotiateFormat(tc.accept, mask, text)
+			if f != tc.want[i] {
+				t.Errorf("negotiateFormat(%q, mask %d) = %v, want %v", tc.accept, i, f, tc.want[i])
 			}
 		}
 	}
@@ -447,21 +455,22 @@ func TestNegotiateAllocations(t *testing.T) {
 	if race.Enabled {
 		t.Skip("the race detector changes allocations")
 	}
+	masks := []uint8{
+		defaultAllowedFormats,
+		(1 << FormatText) | (1 << FormatProtobuf),
+		defaultAllowedFormats | (1 << FormatOpenMetrics2),
+		(1 << FormatText) | (1 << FormatProtobuf) | (1 << FormatOpenMetrics2),
+	}
 	for _, accept := range []string{acceptPrometheus2, acceptPrometheus2Proto, acceptPrometheus255, acceptPrometheus255Proto, acceptPrometheus30, acceptPrometheus3, acceptPrometheus3Proto,
 		acceptPrometheusOM2, acceptPrometheusOM2Underscores, acceptPrometheusOM2Only, acceptPrometheusOM2RC, "*/*", ""} {
 		values := []string{accept}
 		if n := testing.AllocsPerRun(100, func() { negotiate(values) }); n != 0 {
 			t.Errorf("negotiate(%q): %v allocations, want 0", accept, n)
 		}
-		// With UTF-8 names, the handler reads the escaping scheme too, and
-		// for OpenMetrics 2.0 the version.
-		for _, opts := range [][2]bool{{false, false}, {true, false}, {false, true}, {true, true}} {
-			if n := testing.AllocsPerRun(100, func() { negotiateNames(negotiateParams(values, opts[0], opts[1])) }); n != 0 {
-				t.Errorf("negotiateNames(negotiateParams(%q, %v, %v)): %v allocations, want 0", accept, opts[0], opts[1], n)
+		for _, mask := range masks {
+			if n := testing.AllocsPerRun(100, func() { negotiateFormat(values, mask, FormatText) }); n != 0 {
+				t.Errorf("negotiateFormat(%q, %#x): %v allocations, want 0", accept, mask, n)
 			}
-		}
-		if n := testing.AllocsPerRun(100, func() { _, params := negotiateParams(values, false, true); openMetrics2RC(params) }); n != 0 {
-			t.Errorf("openMetrics2RC(negotiateParams(%q, false, true)): %v allocations, want 0", accept, n)
 		}
 	}
 	// strconv.ParseFloat allocated an error for invalid q values.
@@ -611,7 +620,8 @@ func TestHandlerContext(t *testing.T) {
 		}
 	})
 
-	// A client that goes during the scrape gets it all the same.
+	// A client that goes during the scrape aborts cooperatively and gets 503
+	// without Content-Encoding or a partial payload.
 	rg := NewRegistry()
 	Must(rg.Scope().Counter("c_total", "")).Inc()
 	var cancelScrape context.CancelFunc
@@ -630,14 +640,13 @@ func TestHandlerContext(t *testing.T) {
 			if ctx.Err() == nil {
 				t.Fatal("the scrape didn't cancel the request")
 			}
-			body := rec.Body.String()
-			if encoding != "" {
-				body = gunzip(t, rec)
+			if rec.Code != http.StatusServiceUnavailable || !strings.HasPrefix(rec.Body.String(), "notch: ") {
+				t.Errorf("a request canceled during its scrape, Accept-Encoding %q: %d %q, want 503", encoding, rec.Code, rec.Body.String())
 			}
-			if rec.Code != http.StatusOK || body != want {
-				t.Errorf("a request canceled during its scrape, Accept-Encoding %q: %d %q, want 200 %q", encoding, rec.Code, body, want)
-			}
-			checkHeaders(t, "a request canceled during its scrape", rec, map[string]string{"Content-Encoding": encoding, "Content-Type": TextContentType})
+			checkHeaders(t, "a request canceled during its scrape", rec, map[string]string{
+				"Content-Encoding": "",
+				"Content-Type":     "text/plain; charset=utf-8",
+			})
 		})
 	}
 }
@@ -678,7 +687,7 @@ func TestHandlerLazyBuffer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := NewRegistry()
 		Must(r.Scope().Gauge("g", "")).Set(1)
-		r.sizes[formatText].Store(maxPooledBuffer)
+		r.sizes[FormatText].Store(maxPooledBuffer)
 		buf := make([]byte, 0, 16)
 		r.big.Store(&buf)
 		r.scrapeSlot <- struct{}{}
@@ -701,11 +710,11 @@ func TestHandlerLazyBuffer(t *testing.T) {
 func TestHandlerEmptyScrapeReleasesBigBuffer(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		fm     format
+		fm     Format
 		accept string
 	}{
-		{"text", formatText, "text/plain"},
-		{"proto", formatProto, "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited"},
+		{"text", FormatText, "text/plain"},
+		{"proto", FormatProtobuf, "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := NewRegistry()
@@ -727,7 +736,7 @@ func TestHandlerEmptyScrapeReleasesBigBuffer(t *testing.T) {
 	t.Run("small AppendText after large scrape", func(t *testing.T) {
 		r := NewRegistry()
 		Must(r.Scope().Gauge("g", "")).Set(1)
-		r.sizes[formatText].Store(maxPooledBuffer)
+		r.sizes[FormatText].Store(maxPooledBuffer)
 		buf := make([]byte, 0, maxPooledBuffer+1)
 		r.big.Store(&buf)
 		_ = r.AppendText(nil)
@@ -784,4 +793,238 @@ func TestParseMediaRange(t *testing.T) {
 			t.Errorf("cutAt(%q) = %q, %q, want %q, %q", c.in, before, after, c.before, c.after)
 		}
 	}
+}
+
+func TestWithFormatsAndPanics(t *testing.T) {
+	if got := FormatText.String(); got != "text" {
+		t.Errorf("FormatText.String() = %q", got)
+	}
+	if got := FormatOpenMetrics.String(); got != "openmetrics" {
+		t.Errorf("FormatOpenMetrics.String() = %q", got)
+	}
+	if got := FormatProtobuf.String(); got != "protobuf" {
+		t.Errorf("FormatProtobuf.String() = %q", got)
+	}
+	if got := FormatOpenMetrics2.String(); got != "openmetrics2" {
+		t.Errorf("FormatOpenMetrics2.String() = %q", got)
+	}
+	if got := Format(99).String(); got != "Format(99)" {
+		t.Errorf("Format(99).String() = %q", got)
+	}
+
+	for _, tc := range []struct {
+		name string
+		fn   func()
+	}{
+		{"empty", func() { _ = WithFormats() }},
+		{"unknown", func() { _ = WithFormats(Format(99)) }},
+		{"negative in-flight", func() { _ = WithMaxRequestsInFlight(-1) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s did not panic", tc.name)
+				}
+			}()
+			tc.fn()
+		})
+	}
+
+	r := NewRegistry()
+	Must(r.Scope().Counter("c_total", "Count.")).Inc()
+	h := r.Handler(WithFormats(FormatOpenMetrics, FormatProtobuf))
+	rec := serve(h, http.MethodGet, "", "")
+	if ct := rec.Header().Get("Content-Type"); ct != openMetricsContentType {
+		t.Errorf("fallback Content-Type = %q, want %q", ct, openMetricsContentType)
+	}
+	if !strings.HasSuffix(rec.Body.String(), "# EOF\n") {
+		t.Errorf("expected OpenMetrics body, got %q", rec.Body.String())
+	}
+
+	h2 := r.Handler(WithFormats(FormatProtobuf, FormatText))
+	rec2 := serve(h2, http.MethodGet, "", "")
+	if ct := rec2.Header().Get("Content-Type"); ct != TextContentType {
+		t.Errorf("fallback Content-Type = %q, want %q", ct, TextContentType)
+	}
+}
+
+func TestDefaultMaxRequestsInFlightAndRejectedStat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := NewRegistry()
+		Must(r.Scope().Counter("c_total", "")).Inc()
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		r.Scope().OnCollect(func(context.Context) {
+			select {
+			case entered <- struct{}{}:
+				<-release
+			default:
+			}
+		})
+		h := r.Handler()
+		codes := make(chan int, defaultMaxRequestsInFlight)
+		for range defaultMaxRequestsInFlight {
+			go func() {
+				codes <- serve(h, http.MethodGet, "", "").Code
+			}()
+		}
+		<-entered
+		synctest.Wait()
+
+		rec := serve(h, http.MethodGet, "", "")
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "1" {
+			t.Fatalf("5th in-flight GET: %d Retry-After=%q, want 503 Retry-After=1", rec.Code, rec.Header().Get("Retry-After"))
+		}
+		var st link.Stats
+		r.readStats(&st)
+		if st.ScrapesRejected != 1 {
+			t.Errorf("ScrapesRejected = %d, want 1", st.ScrapesRejected)
+		}
+
+		unblock()
+		for range defaultMaxRequestsInFlight {
+			if code := <-codes; code != http.StatusOK {
+				t.Errorf("blocked GET returned %d, want 200", code)
+			}
+		}
+	})
+}
+
+func TestNegotiateRFC9110EdgeCases(t *testing.T) {
+	for _, tc := range []struct {
+		values []string
+		want   bool
+	}{
+		{[]string{"x-gzip"}, true},
+		{[]string{"X-GZIP;q=0.5"}, true},
+		{[]string{"gzip;q=0, x-gzip;q=0.5"}, true},
+		{[]string{"gzip;q=0, *;q=1"}, false},
+		{[]string{"x-gzip;q=0, *;q=1"}, false},
+		{[]string{"gzip;q=0, gzip;q=0.2"}, true},
+		{[]string{"gzip;q=bad, *;q=1"}, false},
+	} {
+		if got := acceptsGzip(tc.values); got != tc.want {
+			t.Errorf("acceptsGzip(%q) = %v, want %v", tc.values, got, tc.want)
+		}
+	}
+
+	r := NewRegistry(WithUTF8Names())
+	Must(r.Scope().Counter("a.b_total", "Count.")).Inc()
+	h := r.Handler()
+	for _, tc := range []struct {
+		accept string
+		wantCT string
+	}{
+		{
+			"application/openmetrics-text;version=1.0.0;escaping=allow-utf-8;q=0, application/openmetrics-text;version=1.0.0;q=1",
+			openMetricsContentType + "; escaping=underscores",
+		},
+		{
+			"text/plain;version=1.0.0;q=0, text/plain;q=1",
+			"text/plain; version=0.0.4; charset=utf-8; escaping=underscores",
+		},
+		{
+			`application/openmetrics-text;version="1.0.0";escaping="allow-utf-8"`,
+			openMetricsContentType + "; escaping=allow-utf-8",
+		},
+		{
+			`application/openmetrics-text;version="1\.0\.0";escaping="dots"`,
+			openMetricsContentType + "; escaping=dots",
+		},
+	} {
+		rec := serve(h, http.MethodGet, tc.accept, "")
+		if ct := rec.Header().Get("Content-Type"); ct != tc.wantCT {
+			t.Errorf("Accept %q: Content-Type = %q, want %q", tc.accept, ct, tc.wantCT)
+		}
+	}
+
+	for _, bad := range []string{
+		`text/plain;version="bad\"`,
+		"text/plain;version=\"bad\x00\"",
+		"text/plain;version=\"bad\x7f\"",
+		`text/plain;version="bad"extra`,
+		"text/plain;version=\"a\\\x00\"",
+	} {
+		if _, ok := parseMediaRange(bad); ok {
+			t.Errorf("parseMediaRange(%q) succeeded, want false", bad)
+		}
+	}
+}
+
+func TestCooperativeMidScrapeCancelDoesNotCountScrape(t *testing.T) {
+	r := NewRegistry()
+	r.timeScrapes.Store(true)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	calledSecond := false
+	Must(r.Scope().GaugeFunc("a_first", "", func(context.Context) float64 {
+		cancel()
+		return 1
+	}))
+	Must(r.Scope().GaugeFunc("z_second", "", func(context.Context) float64 {
+		calledSecond = true
+		return 2
+	}))
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/metrics", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	r.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rec.Code)
+	}
+	if ce := rec.Header().Get("Content-Encoding"); ce != "" {
+		t.Errorf("Content-Encoding = %q, want empty on 503", ce)
+	}
+	if calledSecond {
+		t.Error("second family callback ran after context cancellation")
+	}
+	var st link.Stats
+	r.readStats(&st)
+	if st.Scrapes != 0 {
+		t.Errorf("aborted scrape incremented Scrapes to %d, want 0", st.Scrapes)
+	}
+}
+
+func TestBigBufferHysteresisAndStaleFormatAging(t *testing.T) {
+	t.Run("hysteretic shrink", func(t *testing.T) {
+		r := NewRegistry()
+		const sz = maxPooledBuffer
+		r.sizes[FormatText].Store(sz)
+		big := make([]byte, 0, sz*maxBigOversizeRatio+1)
+		p := &big
+		for i := range bigShrinkScrapes - 1 {
+			r.putScrapeBuffer(FormatText, p, big[:sz])
+			if r.big.Load() == nil {
+				t.Fatalf("big buffer dropped early on scrape %d", i+1)
+			}
+			p = r.big.Swap(nil)
+		}
+		r.putScrapeBuffer(FormatText, p, big[:sz])
+		if r.big.Load() != nil {
+			t.Error("big buffer was not dropped after consecutive oversized scrapes")
+		}
+	})
+
+	t.Run("stale format aging", func(t *testing.T) {
+		r := NewRegistry()
+		Must(r.Scope().Gauge("g", "")).Set(1)
+		r.recordScrapeSize(FormatProtobuf, maxPooledBuffer)
+		big := make([]byte, 0, maxPooledBuffer+1)
+		r.big.Store(&big)
+		for range staleFormatScrapes - 1 {
+			r.recordScrapeSize(FormatText, 64)
+		}
+		if r.big.Load() == nil {
+			t.Fatal("big buffer released before stale format aged out")
+		}
+		r.recordScrapeSize(FormatText, 64)
+		if r.big.Load() != nil {
+			t.Error("big buffer was not released after stale format aged out")
+		}
+		if got := r.sizes[FormatProtobuf].Load(); got != 0 {
+			t.Errorf("stale format size = %d, want 0", got)
+		}
+	})
 }

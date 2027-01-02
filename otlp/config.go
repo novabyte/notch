@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/novabyte/notch"
 )
@@ -47,9 +48,9 @@ func resolve(cfg Config) (settings, error) {
 		}
 	}
 	switch cfg.Compression {
-	case CompressionNone:
 	case CompressionGzip:
 		s.gzip = true
+	case CompressionNone:
 	default:
 		return s, fmt.Errorf("%w: OTLP compression %v", notch.ErrInvalid, cfg.Compression)
 	}
@@ -66,8 +67,13 @@ func resolve(cfg Config) (settings, error) {
 		}
 		for _, v := range cfg.Header[name] {
 			if !validHeaderValue(v) {
-				return s, fmt.Errorf("%w: OTLP header %q with a control character in its value", notch.ErrInvalid, name)
+				return s, fmt.Errorf("%w: OTLP header %q has an invalid value", notch.ErrInvalid, name)
 			}
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(cfg.Resource)) {
+		if k == "" || !utf8.ValidString(k) {
+			return s, fmt.Errorf("%w: OTLP resource key %q", notch.ErrInvalid, k)
 		}
 	}
 	if cfg.Timeout < 0 {
@@ -110,9 +116,18 @@ func unknownService(args []string) string {
 var errURL = errors.New("want an http or https URL")
 
 func parseEndpoint(s string) (string, error) {
-	u, err := url.Parse(s)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if s != strings.TrimSpace(s) {
 		return "", errURL
+	}
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" || u.Fragment != "" || u.Host == "" || u.Hostname() == "" {
+		return "", errURL
+	}
+	if port := u.Port(); port != "" {
+		p, perr := strconv.ParseUint(port, 10, 16)
+		if perr != nil || p == 0 {
+			return "", errURL
+		}
 	}
 	p := u.EscapedPath()
 	if p == "" {
@@ -130,7 +145,7 @@ func quoteURL(v string) string {
 }
 
 // redactURL returns v, a URL that may be invalid, trimmed and without its
-// password and query values, which may hold credentials such as an API key.
+// userinfo and query values, which may hold credentials such as an API key.
 func redactURL(v string) string {
 	v = strings.TrimSpace(v)
 	at := strings.LastIndexByte(v, '@')
@@ -140,7 +155,9 @@ func redactURL(v string) string {
 	if u, err := url.Parse(v); err == nil && u.User != nil {
 		rest := v[strings.Index(v, "//")+2:]
 		if end := strings.IndexAny(rest, "/?#"); end < 0 || strings.LastIndexByte(rest, '@') < end {
-			return redactQuery(u.Redacted())
+			u2 := *u
+			u2.User = url.User("xxxxx")
+			return redactQuery(u2.String())
 		}
 	}
 	scheme := ""
@@ -211,7 +228,7 @@ func validHeaderName(s string) bool {
 
 func validHeaderValue(s string) bool {
 	for i := range len(s) {
-		if c := s[i]; (c < 0x20 && c != '\t') || c == 0x7f {
+		if c := s[i]; (c < 0x20 && c != '\t') || c >= 0x7f {
 			return false
 		}
 	}

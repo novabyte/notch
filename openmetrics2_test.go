@@ -254,7 +254,7 @@ func TestCheckOpenMetrics2(t *testing.T) {
 		{"# TYPE c_total counter\nc_total 1 st@1.5\n# EOF\n", true},
 		{"# TYPE c_total counter\nc_total 1.0\n# EOF\n", true},
 		{"# TYPE c_seconds_total counter\n# UNIT c_seconds_total seconds\nc_seconds_total 1\n# EOF\n", true},
-		{"# TYPE c_total counter\n# UNIT c_total seconds\nc_total 1\n# EOF\n", false},
+		{"# TYPE c_total counter\n# UNIT c_total seconds\nc_total 1\n# EOF\n", true},
 		{"# TYPE c counter\nc_total 1\n# EOF\n", false},
 		{"# TYPE c_total counter\nc_total 1\nc_created 1.5\n# EOF\n", false},
 		{"# TYPE c_total counter\nc_total NaN\n# EOF\n", false},

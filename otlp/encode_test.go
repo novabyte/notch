@@ -47,6 +47,7 @@ type (
 		value       string // a NumberDataPoint's value, with its type
 		count       uint64
 		sum         float64
+		hasSum      bool
 		buckets     []uint64
 		bounds      []float64
 		// An exponential histogram's fields. Its buckets are rendered as
@@ -112,9 +113,8 @@ func fieldHeader(f field, long bool) []byte {
 // than the encoder's constants, so a wrong number in the encoder fails the
 // tests.
 
-// The values of AggregationTemporality.
+// The cumulative value of AggregationTemporality.
 const (
-	protoDelta      = 1 // AGGREGATION_TEMPORALITY_DELTA
 	protoCumulative = 2 // AGGREGATION_TEMPORALITY_CUMULATIVE
 )
 
@@ -221,20 +221,12 @@ func decodeMetric(t *testing.T, b []byte) metric {
 					t.Fatalf("%s: unexpected field %d of type %d", m.data, g.num, g.typ)
 				}
 			})
-			// Sums and histograms are cumulative or delta, and sums are
-			// monotonic. A delta point starts, at the latest, when it ends,
-			// or has no start (0), as the first of a series without a known
-			// start.
+			// Sums and histograms are cumulative, and sums are monotonic.
 			switch {
-			case m.data != "gauge" && m.temporality != protoCumulative && m.temporality != protoDelta:
+			case m.data != "gauge" && m.temporality != protoCumulative:
 				t.Fatalf("%s: %s with temporality %d", m.name, m.data, m.temporality)
 			case m.data == "sum" && !m.monotonic:
 				t.Fatalf("%s: sum isn't monotonic", m.name)
-			}
-			for _, p := range m.points {
-				if m.temporality == protoDelta && p.start > p.time {
-					t.Fatalf("%s: delta point from %d to %d", m.name, p.start, p.time)
-				}
 			}
 		default:
 			t.Fatalf("Metric: unexpected field %d", f.num)
@@ -280,6 +272,7 @@ func decodePoint(t *testing.T, b []byte, histogram bool) point {
 		case histogram && f.num == 5:
 			wantField(t, f, f.num, wire.Fixed64, "HistogramDataPoint")
 			p.sum = math.Float64frombits(f.v)
+			p.hasSum = true
 		case histogram && f.num == 6:
 			wantField(t, f, f.num, wire.Bytes, "HistogramDataPoint")
 			for i := 0; i+8 <= len(f.data); i += 8 {
@@ -301,7 +294,7 @@ func decodePoint(t *testing.T, b []byte, histogram bool) point {
 }
 
 // decodeExponential decodes an ExponentialHistogramDataPoint, and checks
-// that its buckets add up to its count (at most, if its sum is NaN).
+// that its buckets add up to its count.
 func decodeExponential(t *testing.T, b []byte) point {
 	t.Helper()
 	var p point
@@ -322,9 +315,13 @@ func decodeExponential(t *testing.T, b []byte) point {
 		case 2, 3, 4, 7:
 			wantField(t, f, f.num, wire.Fixed64, "exponential point")
 			*map[int]*uint64{2: &p.start, 3: &p.time, 4: &p.count, 7: &p.zeroCount}[f.num] = f.v
-		case 5, 14:
+		case 5:
 			wantField(t, f, f.num, wire.Fixed64, "exponential point")
-			*map[int]*float64{5: &p.sum, 14: &p.zeroThreshold}[f.num] = math.Float64frombits(f.v)
+			p.sum = math.Float64frombits(f.v)
+			p.hasSum = true
+		case 14:
+			wantField(t, f, f.num, wire.Fixed64, "exponential point")
+			p.zeroThreshold = math.Float64frombits(f.v)
 		case 6:
 			wantField(t, f, f.num, wire.Varint, "exponential point")
 			p.scale = int32(int64(f.v>>1) ^ -int64(f.v&1))
@@ -367,13 +364,13 @@ func decodeExponential(t *testing.T, b []byte) point {
 			t.Fatalf("exponential point: unexpected field %d", f.num)
 		}
 	})
-	for _, num := range []int{2, 3, 4, 5, 6, 7, 14} {
+	for _, num := range []int{2, 3, 4, 6, 7, 14} {
 		if !seen[num] {
 			t.Fatalf("exponential point without field %d", num)
 		}
 	}
-	if total += p.zeroCount; total != p.count && !(math.IsNaN(p.sum) && total < p.count) {
-		t.Fatalf("exponential buckets add up to %d, but the count is %d (sum %v)", total, p.count, p.sum)
+	if total += p.zeroCount; total != p.count {
+		t.Fatalf("exponential buckets add up to %d, but the count is %d", total, p.count)
 	}
 	return p
 }
@@ -477,7 +474,11 @@ func (r request) render() string {
 			fmt.Fprintf(&b, "  {%s} start=%d time=%d", strings.Join(p.attrs, ","), p.start, p.time)
 			switch m.data {
 			case "histogram":
-				fmt.Fprintf(&b, " count=%d sum=%v buckets=%v bounds=%v\n", p.count, p.sum, p.buckets, p.bounds)
+				if p.hasSum {
+					fmt.Fprintf(&b, " count=%d sum=%v buckets=%v bounds=%v\n", p.count, p.sum, p.buckets, p.bounds)
+				} else {
+					fmt.Fprintf(&b, " count=%d buckets=%v bounds=%v\n", p.count, p.buckets, p.bounds)
+				}
 			case "exponential":
 				fmt.Fprintf(&b, " %s\n", p.renderExponential())
 			default:
@@ -492,7 +493,12 @@ func (r request) render() string {
 }
 
 func (p point) renderExponential() string {
-	s := fmt.Sprintf("count=%d sum=%v scale=%d zero=%d zt=%v", p.count, p.sum, p.scale, p.zeroCount, p.zeroThreshold)
+	var s string
+	if p.hasSum {
+		s = fmt.Sprintf("count=%d sum=%v scale=%d zero=%d zt=%v", p.count, p.sum, p.scale, p.zeroCount, p.zeroThreshold)
+	} else {
+		s = fmt.Sprintf("count=%d scale=%d zero=%d zt=%v", p.count, p.scale, p.zeroCount, p.zeroThreshold)
+	}
 	if p.neg != "" {
 		s += " neg=" + p.neg
 	}

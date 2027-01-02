@@ -6,7 +6,9 @@ package notch
 import (
 	"context"
 	"encoding"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"reflect"
 	"slices"
@@ -206,5 +208,23 @@ func TestScrapeCache(t *testing.T) {
 	want = strings.Replace(want, "1\n", "4\n", 1)
 	if got := scrape(r); got != want {
 		t.Fatalf("after an update: got %q, want %q", got, want)
+	}
+}
+
+type shortWriter struct{ limit int }
+
+func (w shortWriter) Write(p []byte) (int, error) {
+	if len(p) > w.limit {
+		return w.limit, nil
+	}
+	return len(p), nil
+}
+
+func TestWriteToShortWrite(t *testing.T) {
+	r := NewRegistry()
+	Must(r.Scope().Counter("c_total", "Count.")).Inc()
+	n, err := r.WriteTo(shortWriter{limit: 3})
+	if !errors.Is(err, io.ErrShortWrite) || n != 3 {
+		t.Errorf("WriteTo(shortWriter{3}) = %d, %v; want 3, io.ErrShortWrite", n, err)
 	}
 }

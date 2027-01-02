@@ -170,7 +170,7 @@
 // least one series in the text format 0.0.4, families sorted by name and
 // series by labels. Registry.Handler serves the format the scraper's Accept
 // header prefers: the text format, OpenMetrics 1.0.0, the protobuf format,
-// or OpenMetrics 2.0.0 with the experimental WithOpenMetrics2,
+// or OpenMetrics 2.0.0 when enabled with WithFormats,
 // gzip-compressed when the scraper accepts it. In OpenMetrics 1.0, a
 // counter foo_total is the family foo, and WithCreatedSamples adds the time
 // each counter and histogram series was created. OpenMetrics 2.0 writes

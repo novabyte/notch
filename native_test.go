@@ -363,3 +363,21 @@ func TestNativeZeroThreshold(t *testing.T) {
 		t.Errorf("zero count %d, %d positive and %d negative buckets, want 2, 1 and 0", ls.ZeroCount, len(ls.Positive), len(ls.Negative))
 	}
 }
+
+func TestNativeReadAlignsCounts(t *testing.T) {
+	r := NewRegistry()
+	h := Must(r.Scope().Histogram("dual_seconds", "", []float64{1, 10}, WithNativeBuckets()))
+	h.Observe(0.5)
+	h.Observe(5)
+	h.Observe(20)
+	h.Observe(math.NaN())
+
+	ls := nativeOf(h)
+	var sum uint64
+	for _, c := range ls.Counts {
+		sum += c
+	}
+	if sum != ls.Count {
+		t.Errorf("sum(ls.Counts) = %d, ls.Count = %d, want equal", sum, ls.Count)
+	}
+}

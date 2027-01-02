@@ -6,13 +6,14 @@ package otlp
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"math/rand/v2"
 	"mime"
-	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -20,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/novabyte/notch/internal/wire"
 )
@@ -28,6 +30,21 @@ import (
 // the OTLP specification recommends.
 const maxResponse = 4 << 20
 
+// maxErrorMessage caps server error and warning strings copied from HTTP
+// responses (whether protobuf or plain text).
+const maxErrorMessage = 512
+
+// Buffer shrinking hysteresis: buffers above maxRetainedBuffer whose used
+// length stays at most 1/bufferShrinkRatio of capacity for
+// bufferShrinkExports consecutive exports are released.
+const (
+	maxRetainedBuffer   = 1 << 20
+	bufferShrinkRatio   = 4
+	bufferShrinkExports = 4
+)
+
+var errWaitRetryAfter = errors.New("wait retry-after")
+
 // The delays between retries start at about firstBackoff and double up to
 // about maxBackoff.
 const (
@@ -35,21 +52,33 @@ const (
 	maxBackoff   = 30 * time.Second
 )
 
-// export is Export, or the last export of Shutdown if final is set. warn
-// is the warning of an endpoint that accepted every data point.
-func (e *Exporter) export(ctx context.Context, final bool) (warn, err error) {
+// export is Export, or the last export of Shutdown if final is set.
+func (e *Exporter) export(ctx context.Context, final, respectNotBefore bool) error {
+	warn, err := e.exportLocked(ctx, final, respectNotBefore)
+	if err == nil && warn != "" && e.onWarning != nil {
+		e.onWarning(warn)
+	}
+	return err
+}
+
+func (e *Exporter) exportLocked(ctx context.Context, final, respectNotBefore bool) (warn string, err error) {
 	if !final && e.shut.Load() {
-		return nil, ErrShutdown
+		return "", ErrShutdown
 	}
 	if cerr := ctx.Err(); cerr != nil {
-		return nil, fmt.Errorf("notch: otlp: %w", cerr)
+		return "", fmt.Errorf("notch: otlp: %w", cerr)
 	}
 	if !e.sem.LockContext(ctx) {
-		return nil, fmt.Errorf("notch: otlp: waiting for another export: %w", ctx.Err())
+		return "", fmt.Errorf("notch: otlp: waiting for another export: %w", ctx.Err())
 	}
 	defer e.sem.Unlock()
 	if !final && e.shut.Load() {
-		return nil, ErrShutdown
+		return "", ErrShutdown
+	}
+	if respectNotBefore {
+		if nb := time.Unix(0, e.notBefore.Load()); nb.After(time.Now()) {
+			return "", errWaitRetryAfter
+		}
 	}
 	var cancel context.CancelFunc
 	ctx, cancel = context.WithTimeout(ctx, e.timeout)
@@ -60,10 +89,11 @@ func (e *Exporter) export(ctx context.Context, final bool) (warn, err error) {
 	// ones.
 	if e.open.Load() > 0 {
 		e.buf, e.zbuf, e.open = nil, bytes.Buffer{}, new(atomic.Int32)
+		e.bufShrinkStreak, e.zbufShrinkStreak = 0, 0
 	}
 	points, err := e.encodeRequest(ctx)
 	if err != nil || points == 0 {
-		return nil, err
+		return "", err
 	}
 	body := e.buf
 	if e.gzip {
@@ -73,17 +103,15 @@ func (e *Exporter) export(ctx context.Context, final bool) (warn, err error) {
 		_ = e.zw.Close()
 		body = e.zbuf.Bytes()
 	}
+	defer e.maybeShrinkBuffers()
 	deadline, _ := ctx.Deadline()
 	var last error
 	for attempt := 1; ; attempt++ {
 		var retry bool
 		var delay time.Duration
-		retry, delay, err = e.send(ctx, body)
-		if ps, ok := errors.AsType[*PartialSuccessError](err); ok && ps.Rejected == 0 {
-			return err, nil
-		}
+		retry, delay, warn, err = e.send(ctx, body)
 		if err == nil {
-			return nil, nil
+			return warn, nil
 		}
 		if last != nil && ctx.Err() != nil {
 			err = last
@@ -97,9 +125,33 @@ func (e *Exporter) export(ctx context.Context, final bool) (warn, err error) {
 		}
 		if !retry {
 			if attempt > 1 {
-				return nil, &RetryError{Attempts: attempt, Err: err}
+				return "", &RetryError{Attempts: attempt, Err: err}
 			}
-			return nil, err
+			return "", err
+		}
+	}
+}
+
+func (e *Exporter) maybeShrinkBuffers() {
+	if e.open.Load() > 0 {
+		return
+	}
+	if cap(e.buf) > maxRetainedBuffer && len(e.buf) <= cap(e.buf)/bufferShrinkRatio {
+		if e.bufShrinkStreak++; e.bufShrinkStreak >= bufferShrinkExports {
+			e.buf = nil
+			e.bufShrinkStreak = 0
+		}
+	} else {
+		e.bufShrinkStreak = 0
+	}
+	if e.gzip {
+		if e.zbuf.Cap() > maxRetainedBuffer && e.zbuf.Len() <= e.zbuf.Cap()/bufferShrinkRatio {
+			if e.zbufShrinkStreak++; e.zbufShrinkStreak >= bufferShrinkExports {
+				e.zbuf = bytes.Buffer{}
+				e.zbufShrinkStreak = 0
+			}
+		} else {
+			e.zbufShrinkStreak = 0
 		}
 	}
 }
@@ -114,7 +166,7 @@ func (e *Exporter) encodeRequest(ctx context.Context) (points int, err error) {
 	defer e.mu.Unlock()
 	e.enc.limit = e.maxSize
 	defer func() { e.enc.limit = 0 }()
-	e.buf, points = e.enc.encode(ctx, e.buf[:0], e.reg, time.Now(), true)
+	e.buf, points = e.enc.encode(ctx, e.buf[:0], e.reg, time.Time{}, true)
 	if err := ctx.Err(); err != nil {
 		return 0, fmt.Errorf("notch: otlp: encoding request: %w", err)
 	}
@@ -125,15 +177,15 @@ func (e *Exporter) encodeRequest(ctx context.Context) (points int, err error) {
 }
 
 // send posts body once. It reports whether the request can be retried,
-// and after how long if the endpoint said so.
-func (e *Exporter) send(ctx context.Context, body []byte) (retry bool, delay time.Duration, err error) {
+// after how long if the endpoint said so, and any non-rejection warning.
+func (e *Exporter) send(ctx context.Context, body []byte) (retry bool, delay time.Duration, warn string, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.endpoint, nil)
 	if err != nil {
-		return false, 0, fmt.Errorf("notch: otlp: %w", redactError(err))
+		return false, 0, "", fmt.Errorf("notch: otlp: %w", redactError(err))
 	}
 	req.Header = e.header.Clone()
 	if cerr := ctx.Err(); cerr != nil {
-		return false, 0, fmt.Errorf("notch: otlp: sending request: %w", cerr)
+		return false, 0, "", fmt.Errorf("notch: otlp: sending request: %w", cerr)
 	}
 	// The transport may read and close a body after the response, and
 	// gets another one for each attempt it makes itself.
@@ -143,15 +195,20 @@ func (e *Exporter) send(ctx context.Context, body []byte) (retry bool, delay tim
 	req.ContentLength = int64(len(body))
 	res, err := e.client.Do(req)
 	if err != nil {
-		return ctx.Err() == nil && transient(err), 0, fmt.Errorf("notch: otlp: %w", redactError(err))
+		return ctx.Err() == nil && transient(err), 0, "", fmt.Errorf("notch: otlp: %w", redactError(err))
 	}
 	defer res.Body.Close()
-	// The status says whether the endpoint accepted the request, so a
-	// response cut short is read as far as it goes.
-	resBody, _ := io.ReadAll(io.LimitReader(res.Body, maxResponse))
+	// Reject 1xx responses (especially 101 Switching Protocols) before
+	// reading res.Body, since net/http detaches an upgraded connection
+	// from request context cancellation.
+	if res.StatusCode < 200 {
+		return false, 0, "", &StatusError{StatusCode: res.StatusCode}
+	}
 
-	mt, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
-	if res.StatusCode < 200 || res.StatusCode > 299 {
+	ct := res.Header.Get("Content-Type")
+	mt, _, _ := mime.ParseMediaType(ct)
+	if res.StatusCode > 299 {
+		resBody, _ := io.ReadAll(io.LimitReader(res.Body, maxResponse))
 		now := time.Now()
 		se := &StatusError{StatusCode: res.StatusCode, RetryAfter: retryAfter(res.Header.Get("Retry-After"), now)}
 		if se.RetryAfter > 0 && retryable(res.StatusCode) {
@@ -159,23 +216,60 @@ func (e *Exporter) send(ctx context.Context, body []byte) (retry bool, delay tim
 		}
 		ok := false
 		if mt == protobufContentType {
-			se.Message, ok = parseStatus(resBody)
+			var msg string
+			if msg, ok = parseStatus(resBody); ok {
+				se.Message = sanitizeMessage(msg)
+			}
 		}
 		if !ok {
-			se.Message = strings.ToValidUTF8(string(bytes.TrimSpace(resBody[:min(len(resBody), 512)])), "\uFFFD")
+			se.Message = sanitizeMessage(string(bytes.TrimSpace(resBody[:min(len(resBody), maxErrorMessage)])))
 		}
-		return retryable(res.StatusCode), se.RetryAfter, se
+		return retryable(res.StatusCode), se.RetryAfter, "", se
 	}
-	e.notBefore.Store(0)
+
+	resBody, readErr := io.ReadAll(io.LimitReader(res.Body, maxResponse))
+	if readErr != nil {
+		return false, 0, "", fmt.Errorf("notch: otlp: reading %d response: %w", res.StatusCode, readErr)
+	}
 	var rejected int64
 	var msg string
-	if mt == protobufContentType {
-		rejected, msg, _ = parseResponse(resBody)
+	if len(resBody) > 0 {
+		if mt != protobufContentType {
+			return false, 0, "", fmt.Errorf("notch: otlp: unexpected response content type %q", sanitizeMessage(ct))
+		}
+		var ok bool
+		rejected, msg, ok = parseResponse(resBody)
+		if !ok || rejected < 0 {
+			return false, 0, "", errors.New("notch: otlp: invalid protobuf response")
+		}
+		msg = sanitizeMessage(msg)
 	}
-	if rejected != 0 || msg != "" {
-		return false, 0, &PartialSuccessError{Rejected: rejected, Message: msg}
+	e.notBefore.Store(0)
+	if rejected > 0 {
+		return false, 0, "", &PartialSuccessError{Rejected: rejected, Message: msg}
 	}
-	return false, 0, nil
+	return false, 0, msg, nil
+}
+
+// sanitizeMessage caps s to at most maxErrorMessage bytes on a UTF-8 rune
+// boundary and replaces invalid UTF-8 sequences with U+FFFD.
+func sanitizeMessage(s string) string {
+	if len(s) > maxErrorMessage {
+		cut := maxErrorMessage
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut]
+	}
+	s = strings.ToValidUTF8(s, "\uFFFD")
+	if len(s) > maxErrorMessage {
+		cut := maxErrorMessage
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut]
+	}
+	return s
 }
 
 // requestBody is the body of a request, which reads the buffer of an
@@ -241,14 +335,47 @@ func (e *Exporter) maxRunDelay() time.Duration {
 	return max(e.interval, maxBackoff)
 }
 
-// transient reports whether err, from an HTTP client, is a failure to
-// connect, a lost connection or a timeout, which may not happen again.
+// transient reports whether err, from an HTTP client, may succeed on retry.
+// Transport errors (including HTTP/2 GOAWAY, RST_STREAM and idle-close
+// errors) are treated as transient unless they are cancellations, TLS/x509
+// certificate or handshake errors, redirect errors or unsupported schemes.
 func transient(err error) bool {
-	if _, ok := errors.AsType[*net.OpError](err); ok {
-		return true
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, http.ErrUseLastResponse) {
+		return false
 	}
-	ne, ok := errors.AsType[net.Error](err)
-	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || (ok && ne.Timeout())
+	if ue, ok := errors.AsType[*url.Error](err); ok {
+		if ue.Err == nil {
+			return false
+		}
+		if msg := ue.Err.Error(); strings.Contains(msg, "unsupported protocol scheme") || strings.Contains(msg, "stopped after ") {
+			return false
+		}
+	}
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](err); ok {
+		return false
+	}
+	if _, ok := errors.AsType[tls.RecordHeaderError](err); ok {
+		return false
+	}
+	if _, ok := errors.AsType[tls.AlertError](err); ok {
+		return false
+	}
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
+		return false
+	}
+	if _, ok := errors.AsType[x509.HostnameError](err); ok {
+		return false
+	}
+	if _, ok := errors.AsType[x509.CertificateInvalidError](err); ok {
+		return false
+	}
+	if _, ok := errors.AsType[x509.SystemRootsError](err); ok {
+		return false
+	}
+	if _, ok := errors.AsType[x509.InsecureAlgorithmError](err); ok {
+		return false
+	}
+	return true
 }
 
 // redactError returns err, from an HTTP client, with the URL of its

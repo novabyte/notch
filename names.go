@@ -133,8 +133,10 @@ func appendLabelPairs(b []byte, names, values []string) []byte {
 
 // appendHelp appends help, which must be valid UTF-8 (see
 // family.validHelp), escaped for a HELP line in the text format: backslash
-// and line feed are escaped.
+// and line feed are escaped. A trailing carriage return is omitted so CRLF
+// line splitting cannot silently truncate it across formats.
 func appendHelp(b []byte, help string) []byte {
+	help = strings.TrimRight(help, "\r")
 	for i := range len(help) {
 		switch c := help[i]; c {
 		case '\\':

@@ -36,10 +36,18 @@ func putBuffer(p *[]byte, b []byte) {
 	bufferPool.Put(p)
 }
 
+// maxBigOversizeRatio is the cap/size threshold above which a retained large
+// buffer starts counting consecutive oversized scrapes before shrinking.
+const (
+	maxBigOversizeRatio = 4
+	bigShrinkScrapes    = 4
+	staleFormatScrapes  = 8
+)
+
 // scrapeBuffer returns a buffer for a scrape of r in the format fm: the
 // registry's large buffer if the last output was too large for a pooled
 // buffer (see grow) and no other scrape holds it, or a pooled one.
-func (r *Registry) scrapeBuffer(fm format) *[]byte {
+func (r *Registry) scrapeBuffer(fm Format) *[]byte {
 	if pastPool(r.sizes[fm].Load()) {
 		if p := r.big.Swap(nil); p != nil {
 			return p
@@ -50,14 +58,24 @@ func (r *Registry) scrapeBuffer(fm format) *[]byte {
 
 // putScrapeBuffer puts back p, a buffer scrapeBuffer returned for the
 // format fm, which now holds b: as the registry's large buffer if b is too
-// large for the pool and the last output still needs it, so the next large
-// scrape doesn't allocate one, and in the pool otherwise.
-func (r *Registry) putScrapeBuffer(fm format, p *[]byte, b []byte) {
+// large for the pool and the last output still needs it (and isn't vastly
+// oversized for several consecutive scrapes), so the next large scrape
+// doesn't allocate one, and in the pool otherwise.
+func (r *Registry) putScrapeBuffer(fm Format, p *[]byte, b []byte) {
 	switch {
 	case p == nil:
 		// A scrape that wrote nothing took no buffer.
 		return
 	case cap(b) > maxPooledBuffer && pastPool(r.sizes[fm].Load()):
+		size := r.sizes[fm].Load()
+		if size > 0 && int64(cap(b)) > size*maxBigOversizeRatio {
+			if r.bigShrinkStreak.Add(1) >= bigShrinkScrapes {
+				r.bigShrinkStreak.Store(0)
+				return
+			}
+		} else {
+			r.bigShrinkStreak.Store(0)
+		}
 		*p = b[:0]
 		r.big.Store(p)
 		return
@@ -71,18 +89,39 @@ func pastPool(n int64) bool {
 	return n+n/8 > maxPooledBuffer
 }
 
-// releaseBig drops the registry's retained large buffer once no format's
-// last output exceeds what the shared pool keeps.
-func (r *Registry) releaseBig() {
-	if r.big.Load() == nil {
-		return
+// recordScrapeSize updates the last output size for fm, ages out formats
+// that haven't been scraped recently, and drops the retained large buffer
+// once no active format exceeds what the shared pool keeps.
+func (r *Registry) recordScrapeSize(fm Format, size int64) {
+	seq := r.scrapeSeq.Add(1)
+	r.sizes[fm].Store(size)
+	r.sizeScrapes[fm].Store(seq)
+	if !pastPool(size) {
+		r.releaseBig(seq)
 	}
+}
+
+// releaseBig drops the registry's retained large buffer once no recently
+// scraped format's last output exceeds what the shared pool keeps.
+func (r *Registry) releaseBig(seq uint64) {
+	keep := false
 	for f := range numFormats {
-		if pastPool(r.sizes[f].Load()) {
-			return
+		sz := r.sizes[f].Load()
+		if sz == 0 {
+			continue
+		}
+		if last := r.sizeScrapes[f].Load(); last > 0 && seq-last >= staleFormatScrapes {
+			r.sizes[f].Store(0)
+			continue
+		}
+		if pastPool(sz) {
+			keep = true
 		}
 	}
-	r.big.Store(nil)
+	if !keep && r.big.Load() != nil {
+		r.bigShrinkStreak.Store(0)
+		r.big.Store(nil)
+	}
 }
 
 // AppendText runs the OnCollect functions, then appends every metric
@@ -114,7 +153,7 @@ func (r *Registry) AppendText(b []byte) []byte {
 // appendTextEscaped is AppendText with the names that aren't classic
 // written in the escaping scheme esc.
 func (r *Registry) appendTextEscaped(b []byte, esc escaping) []byte {
-	b, _ = r.appendExposition(context.Background(), b, nil, formatText, esc, false)
+	b, _ = r.appendExposition(context.Background(), nil, b, nil, FormatText, esc, false)
 	return b
 }
 
@@ -122,10 +161,13 @@ func (r *Registry) appendTextEscaped(b []byte, esc escaping) []byte {
 // for an output too large for the pool, a buffer the registry keeps for
 // its next large scrape.
 func (r *Registry) WriteTo(w io.Writer) (int64, error) {
-	lb := lazyBuffer{r: r, fm: formatText}
-	b, _ := r.appendExposition(context.Background(), nil, &lb, formatText, escapeUnderscores, false)
+	lb := lazyBuffer{r: r, fm: FormatText}
+	b, _ := r.appendExposition(context.Background(), nil, nil, &lb, FormatText, escapeUnderscores, false)
 	n, err := w.Write(b)
-	r.putScrapeBuffer(formatText, lb.p, b)
+	if err == nil && n < len(b) {
+		err = io.ErrShortWrite
+	}
+	r.putScrapeBuffer(FormatText, lb.p, b)
 	return int64(n), err
 }
 
@@ -134,7 +176,7 @@ func (r *Registry) WriteTo(w io.Writer) (int64, error) {
 // turn don't hold buffers.
 type lazyBuffer struct {
 	r  *Registry
-	fm format
+	fm Format
 	p  *[]byte
 }
 
@@ -151,11 +193,36 @@ func (lb *lazyBuffer) take(b []byte) []byte {
 // grow returns b with room for a little more than the last output of r in
 // the format fm, if it has less, so a large scrape grows its buffer once
 // rather than many times.
-func (r *Registry) grow(b []byte, fm format) []byte {
+func (r *Registry) grow(b []byte, fm Format) []byte {
 	if last := int(r.sizes[fm].Load()); cap(b)-len(b) < last {
 		b = slices.Grow(b, last+last/8)
 	}
 	return b
+}
+
+// encodeScrape runs scrapeFamilies for format fm, managing lazy buffer
+// acquisition, pre-growth, size tracking, big-buffer release, and clearing
+// r.series.LabelValues on every exit path.
+func (r *Registry) encodeScrape(ctx context.Context, stop func() bool, b []byte, lb *lazyBuffer, fm Format, encode func(b []byte, f *family, list []*series) []byte) ([]byte, bool) {
+	start := -1
+	ls := &r.series
+	ok := r.scrapeFamilies(ctx, stop, nil, func(f *family, list []*series) {
+		if start < 0 {
+			b = r.grow(lb.take(b), fm)
+			start = len(b)
+		}
+		b = encode(b, f, list)
+		ls.LabelValues = nil
+	})
+	if !ok {
+		return b, false
+	}
+	var size int64
+	if start >= 0 {
+		size = int64(len(b) - start)
+	}
+	r.recordScrapeSize(fm, size)
+	return b, true
 }
 
 // appendExposition runs the OnCollect functions, then appends every metric
@@ -166,16 +233,10 @@ func (r *Registry) grow(b []byte, fm format) []byte {
 // in any of these formats: families are sorted by name, series by labels,
 // and with a buffer large enough it doesn't allocate, with the same
 // exceptions. It reports whether it scraped: if ctx is done before the
-// scrape starts, it returns b as it is and false. With lb, it appends to
-// the buffer lb takes instead, once the scrape starts.
-func (r *Registry) appendExposition(ctx context.Context, b []byte, lb *lazyBuffer, fm format, esc escaping, created bool) ([]byte, bool) {
-	start := -1
-	ls := &r.series
-	ok := r.scrapeContext(ctx, func(f *family, list []*series) {
-		if start < 0 {
-			b = r.grow(lb.take(b), fm)
-			start = len(b)
-		}
+// scrape starts or stop reports true during it, it returns b and false.
+// With lb, it appends to the buffer lb takes instead, once the scrape starts.
+func (r *Registry) appendExposition(ctx context.Context, stop func() bool, b []byte, lb *lazyBuffer, fm Format, esc escaping, created bool) ([]byte, bool) {
+	b, ok := r.encodeScrape(ctx, stop, b, lb, fm, func(b []byte, f *family, list []*series) []byte {
 		n := f.names(esc)
 		w := newSeriesWriter(f, n, fm, created)
 		b = append(b, n.header(fm)...)
@@ -191,22 +252,12 @@ func (r *Registry) appendExposition(ctx context.Context, b []byte, lb *lazyBuffe
 				b = w.appendSeries(b, s, labels)
 			}
 		}
-		// ls is the registry's, so it's only touched under the scrape's
-		// slot, and it keeps no series of this scrape alive.
-		ls.LabelValues = nil
+		return b
 	})
 	if !ok {
 		return b, false
 	}
-	var size int64
-	if start >= 0 {
-		size = int64(len(b) - start)
-	}
-	r.sizes[fm].Store(size)
-	if !pastPool(size) {
-		r.releaseBig()
-	}
-	if fm != formatText {
+	if fm != FormatText {
 		b = append(lb.take(b), "# EOF\n"...)
 	}
 	return b, true
@@ -218,7 +269,7 @@ func (r *Registry) appendExposition(ctx context.Context, b []byte, lb *lazyBuffe
 type seriesWriter struct {
 	f  *family
 	n  *nameSet
-	fm format
+	fm Format
 	// suffix is set if the family's samples, but for histograms', have
 	// more after their value in OpenMetrics: a start time or an exemplar.
 	suffix bool
@@ -231,15 +282,15 @@ type seriesWriter struct {
 // newSeriesWriter returns the seriesWriter of f, with the names n, in the
 // format fm, with _created samples in OpenMetrics 1.0 if created is set:
 // for the series with a start time (see family.hasStart).
-func newSeriesWriter(f *family, n *nameSet, fm format, created bool) seriesWriter {
+func newSeriesWriter(f *family, n *nameSet, fm Format, created bool) seriesWriter {
 	start := f.hasStart()
-	om2Start := fm == formatOpenMetrics2 && start && f.kind != kindHistogram
+	om2Start := fm == FormatOpenMetrics2 && start && f.kind != kindHistogram
 	return seriesWriter{
 		f:       f,
 		n:       n,
 		fm:      fm,
-		suffix:  fm != formatText && f.kind != kindHistogram && (f.exemplars || om2Start),
-		created: created && fm == formatOpenMetrics && start,
+		suffix:  fm != FormatText && f.kind != kindHistogram && (f.exemplars || om2Start),
+		created: created && fm == FormatOpenMetrics && start,
 		start:   om2Start,
 	}
 }
@@ -247,7 +298,7 @@ func newSeriesWriter(f *family, n *nameSet, fm format, created bool) seriesWrite
 // appendSeries appends s with the rendered label pairs labels.
 func (w *seriesWriter) appendSeries(b []byte, s *series, labels string) []byte {
 	f, n := w.f, w.n
-	if f.kind == kindHistogram && w.fm != formatOpenMetrics2 {
+	if f.kind == kindHistogram && w.fm != FormatOpenMetrics2 {
 		return w.appendHistogram(b, s, labels)
 	}
 	// Here and for buckets, appendSample is inlined, where
@@ -265,7 +316,7 @@ func (w *seriesWriter) appendSeries(b []byte, s *series, labels string) []byte {
 	case kindHistogram:
 		b = f.appendOpenMetrics2Histogram(b, s)
 	default:
-		b = appendNumber(b, f.floatValue(s), w.fm != formatText)
+		b = appendNumber(b, f.floatValue(s), w.fm != FormatText)
 	}
 	if !w.suffix && !w.created {
 		return append(b, '\n')
@@ -275,7 +326,7 @@ func (w *seriesWriter) appendSeries(b []byte, s *series, labels string) []byte {
 	}
 	b = append(b, '\n')
 	if w.created {
-		b = n.appendSample(b, omFamily(n.name, f.kind), "_created", labels, "")
+		b = n.appendSample(b, n.omName, "_created", labels, "")
 		b = f.reg.appendCreated(b, s.created)
 		b = append(b, '\n')
 	}
@@ -290,7 +341,7 @@ func (w *seriesWriter) appendSuffix(b []byte, s *series) []byte {
 		b = f.appendStart(b, s.created)
 	}
 	if f.exemplars {
-		b = f.appendOpenMetricsExemplar(b, s, 0)
+		b = f.appendOpenMetricsExemplar(b, s, 0, w.fm == FormatOpenMetrics)
 	}
 	return b
 }
@@ -302,7 +353,7 @@ func (w *seriesWriter) appendSuffix(b []byte, s *series) []byte {
 // two always agree even while observations are recorded concurrently.
 func (w *seriesWriter) appendHistogram(b []byte, s *series, labels string) []byte {
 	f, n := w.f, w.n
-	om := w.fm == formatOpenMetrics
+	om := w.fm == FormatOpenMetrics
 	les := f.textLes()
 	if om {
 		les = f.omLes()
@@ -329,7 +380,7 @@ func (w *seriesWriter) appendHistogram(b []byte, s *series, labels string) []byt
 		}
 		b = strconv.AppendUint(b, count, 10)
 		if om && f.exemplars {
-			b = f.appendOpenMetricsExemplar(b, s, i)
+			b = f.appendOpenMetricsExemplar(b, s, i, true)
 		}
 		b = append(b, '\n')
 	}

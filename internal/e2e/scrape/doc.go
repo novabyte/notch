@@ -9,7 +9,7 @@
 // servers stored through their HTTP APIs against what it recorded. The
 // Prometheus 3 servers have their openmetrics2 feature flag, and the jobs
 // om2, om2-*, ct-om2 and st-om2 ask for OpenMetrics 2.0, which handlers with
-// WithOpenMetrics2 serve; om2-off's handler doesn't, so it gets OpenMetrics
+// WithFormats(..., FormatOpenMetrics2) serve; om2-off's handler doesn't, so it gets OpenMetrics
 // 1.0.
 //
 // TestScrape skips unless NOTCH_E2E=1. From the repository root:

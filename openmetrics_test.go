@@ -9,6 +9,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -393,5 +394,90 @@ func TestCheckOpenMetrics(t *testing.T) {
 		if err := checkOpenMetrics(tc.out); (err == nil) != tc.ok {
 			t.Errorf("checkOpenMetrics(%q) = %v, want ok %v", tc.out, err, tc.ok)
 		}
+	}
+}
+
+func TestTrailingCRInHelpAndCounterDoubleTotal(t *testing.T) {
+	r := NewRegistry()
+	Must(r.Scope().Counter("jobs_total_total", "Jobs run.\r\r")).Add(2)
+
+	text := string(r.AppendText(nil))
+	if strings.Contains(text, "\r") {
+		t.Errorf("text output contains CR:\n%q", text)
+	}
+	if !strings.Contains(text, "# HELP jobs_total_total Jobs run.\n") {
+		t.Errorf("text help mismatch:\n%s", text)
+	}
+
+	om1 := string(r.appendOpenMetrics(nil, true))
+	if strings.Contains(om1, "\r") {
+		t.Errorf("OM1 output contains CR:\n%q", om1)
+	}
+	if !strings.Contains(om1, "# TYPE jobs_total counter\n") || !strings.Contains(om1, "jobs_total_created ") {
+		t.Errorf("OM1 double _total_total was over-stripped:\n%s", om1)
+	}
+	if err := checkOpenMetrics(om1); err != nil {
+		t.Errorf("OM1 checker failed: %v\n%s", err, om1)
+	}
+
+	om2 := string(r.appendOpenMetrics2(nil, escapeUnderscores))
+	if strings.Contains(om2, "\r") {
+		t.Errorf("OM2 output contains CR:\n%q", om2)
+	}
+	if err := checkOpenMetrics2(om2); err != nil {
+		t.Errorf("OM2 checker failed: %v\n%s", err, om2)
+	}
+}
+
+func TestOpenMetrics1OmitsNonFiniteExemplars(t *testing.T) {
+	r := NewRegistry()
+	h := Must(r.Scope().Histogram("h", "Hist.", []float64{1}, WithExemplars()))
+	nh := Must(r.Scope().Histogram("nh", "Native.", nil, WithNativeBuckets(), WithExemplars()))
+	tc := TraceContext{TraceID: [16]byte{1}, SpanID: [8]byte{2}}
+	h.ObserveWithExemplar(math.NaN(), tc)
+	h.ObserveWithExemplar(math.Inf(1), tc)
+	nh.ObserveWithExemplar(math.NaN(), tc)
+	nh.ObserveWithExemplar(math.Inf(-1), tc)
+
+	om1 := string(r.appendOpenMetrics(nil, false))
+	if strings.Contains(om1, "trace_id") {
+		t.Errorf("OM1 emitted non-finite exemplar:\n%s", om1)
+	}
+	if err := checkOpenMetrics(om1); err != nil {
+		t.Errorf("OM1 checker failed: %v\n%s", err, om1)
+	}
+
+	om2 := string(r.appendOpenMetrics2(nil, escapeUnderscores))
+	if !strings.Contains(om2, "trace_id") {
+		t.Errorf("OM2 should retain non-finite exemplars:\n%s", om2)
+	}
+	if err := checkOpenMetrics2(om2); err != nil {
+		t.Errorf("OM2 checker failed: %v\n%s", err, om2)
+	}
+}
+
+func TestWallClockStepResync(t *testing.T) {
+	r := NewRegistry()
+	var mono atomic.Int64
+	var wall atomic.Int64
+	base := int64(1_700_000_000_000_000_000)
+	wall.Store(base)
+	r.startUnixNano = base
+	r.now = mono.Load
+	r.wallNow = wall.Load
+
+	c := Must(r.Scope().Counter("c_total", ""))
+	c.Inc()
+
+	mono.Add(int64(time.Second))
+	wall.Add(int64(11 * time.Second))
+
+	om := scrapeOpenMetrics(r, true)
+	if !strings.Contains(om, "c_created 1700000010.0\n") {
+		t.Errorf("created timestamp did not track wall-clock step:\n%s", om)
+	}
+	wallStart, elapsed := link.Clock(r)
+	if wallStart.UnixNano() != base+int64(10*time.Second) || elapsed != time.Second {
+		t.Errorf("link.Clock = (%d, %v), want (%d, 1s)", wallStart.UnixNano(), elapsed, base+int64(10*time.Second))
 	}
 }

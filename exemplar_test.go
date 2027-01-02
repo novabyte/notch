@@ -370,3 +370,23 @@ func TestExemplarBusySlot(t *testing.T) {
 		t.Errorf("a write of a free slot: sequence %d, trace ID word %#x, want 4 and the trace ID", seq, hi)
 	}
 }
+
+func TestHistogramDurationWithExemplar(t *testing.T) {
+	r := NewRegistry()
+	h := Must(r.Scope().Histogram("dur_seconds", "", []float64{0.1, 1, 10}, WithExemplars()))
+	tc1 := testTrace(0x11, true)
+	tc2 := testTrace(0x22, true)
+	h.ObserveDurationWithExemplar(50*time.Millisecond, tc1)
+	h.ObserveSinceWithExemplar(time.Now().Add(-200*time.Millisecond), tc2)
+
+	if h.Count() != 2 {
+		t.Fatalf("Count = %d, want 2", h.Count())
+	}
+	om := scrapeOpenMetrics(r, false)
+	if !strings.Contains(om, `trace_id="11111111111111111111111111111111"`) {
+		t.Errorf("missing ObserveDurationWithExemplar trace:\n%s", om)
+	}
+	if !strings.Contains(om, `trace_id="22222222222222222222222222222222"`) {
+		t.Errorf("missing ObserveSinceWithExemplar trace:\n%s", om)
+	}
+}

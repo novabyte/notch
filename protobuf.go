@@ -90,14 +90,9 @@ const (
 // scheme esc, or written as they are with escapeNone. Protobuf holds any
 // name, but as in the Prometheus Go client, scrapers that don't ask for
 // UTF-8 names get them escaped.
-func (r *Registry) appendProtoContext(ctx context.Context, b []byte, lb *lazyBuffer, esc escaping) ([]byte, bool) {
-	start := -1
+func (r *Registry) appendProtoContext(ctx context.Context, stop func() bool, b []byte, lb *lazyBuffer, esc escaping) ([]byte, bool) {
 	ls := &r.series
-	ok := r.scrapeContext(ctx, func(f *family, list []*series) {
-		if start < 0 {
-			b = r.grow(lb.take(b), formatProto)
-			start = len(b)
-		}
+	return r.encodeScrape(ctx, stop, b, lb, FormatProtobuf, func(b []byte, f *family, list []*series) []byte {
 		familyName, labelNames := f.name, f.labelNames
 		if esc != escapeNone {
 			n := f.names(esc)
@@ -141,22 +136,8 @@ func (r *Registry) appendProtoContext(ctx context.Context, b []byte, lb *lazyBuf
 		if f.unit != "" {
 			b = wire.AppendString(b, pbFamilyUnit, f.unit)
 		}
-		b = wire.CloseLong(b, msg)
-		// ls is the registry's, so it's only touched under the scrape's
-		// lock, and it keeps no series of this scrape alive.
-		ls.LabelValues = nil
+		return wire.CloseLong(b, msg)
 	})
-	if ok {
-		var size int64
-		if start >= 0 {
-			size = int64(len(b) - start)
-		}
-		r.sizes[formatProto].Store(size)
-		if !pastPool(size) {
-			r.releaseBig()
-		}
-	}
-	return b, ok
 }
 
 func (k kind) protoType() uint64 {
@@ -184,8 +165,7 @@ func (f *family) appendProtoValue(b []byte, s *series, ls *link.Series) []byte {
 		if len(ls.Exemplars) > 0 {
 			b = f.appendProtoExemplar(b, pbCounterExemplar, &ls.Exemplars[0])
 		}
-		// See family.hasStart.
-		if f.kind != kindCounterFunc && !f.noStart {
+		if f.hasStart() {
 			b = f.reg.appendProtoTimestamp(b, pbCounterCreated, s.created)
 		}
 	case kindGauge, kindGaugeFunc, kindIntGauge:

@@ -12,16 +12,6 @@ import (
 	"github.com/novabyte/notch/internal/link"
 )
 
-// scrapeContext runs the OnCollect functions with ctx, then calls fn for
-// every family with at least one series scrapes show, with those series
-// sorted by labels. Families come sorted by name. It gives up if ctx is
-// done before the scrape starts, while it waits for the scrapes before it,
-// and reports whether it scraped. Scrapes are serialized, and fn must not
-// scrape the registry; list is only valid during the call.
-func (r *Registry) scrapeContext(ctx context.Context, fn func(f *family, list []*series)) bool {
-	return r.scrapeFamilies(ctx, nil, nil, fn)
-}
-
 func acquireSlot(ctx context.Context, slot chan struct{}) bool {
 	// Done may allocate, so a scrape that doesn't wait doesn't call it.
 	select {
@@ -70,7 +60,7 @@ func (r *Registry) evalScalarFunc(ctx context.Context, f *family, s *series) (v 
 // isn't nil, it calls fn only for the families whose names want accepts,
 // sweeps only them, runs only the hooks that update them and no OnCollect
 // function, and doesn't count as a scrape (see link.CollectNamed).
-func (r *Registry) scrapeFamilies(ctx context.Context, stop func() bool, want func(string) bool, fn func(f *family, list []*series)) bool {
+func (r *Registry) scrapeFamilies(ctx context.Context, stop func() bool, want func(string) bool, fn func(f *family, list []*series)) (completed bool) {
 	r.mustInit()
 	if r.discard {
 		return ctx.Err() == nil
@@ -86,7 +76,11 @@ func (r *Registry) scrapeFamilies(ctx context.Context, stop func() bool, want fu
 		}
 		if r.timeScrapes.Load() {
 			start = r.now()
-			defer r.countScrape(start)
+			defer func() {
+				if completed {
+					r.countScrape(start)
+				}
+			}()
 		}
 		r.mu.Lock()
 		hooks := r.hooks
@@ -105,8 +99,18 @@ func (r *Registry) scrapeFamilies(ctx context.Context, stop func() bool, want fu
 	}
 
 	if want == nil {
-		r.scrapeSlot <- struct{}{}
-		defer func() { <-r.scrapeSlot }()
+		if stop != nil {
+			if !acquireSlot(ctx, r.scrapeSlot) {
+				return false
+			}
+			defer func() { <-r.scrapeSlot }()
+			if stop() {
+				return false
+			}
+		} else {
+			r.scrapeSlot <- struct{}{}
+			defer func() { <-r.scrapeSlot }()
+		}
 	} else {
 		if !acquireSlot(ctx, r.scrapeSlot) {
 			return false

@@ -19,17 +19,45 @@ const minScale = -4
 // lists only those with observations.
 const maxExponentialSpan = 1024
 
-// fitExponential halves the resolution of the native buckets of s until
-// each sign's buckets span at most maxExponentialSpan, or the schema is
-// -4. The buckets of a series are capped by number, not span, so
-// observations of 1e-300 and 1e300 would otherwise take half a million
-// zeros between them.
+// maxFiniteKey returns the largest bucket key that a finite positive float64
+// (math.MaxFloat64) maps to at schema. Prometheus places ±Inf in the bucket
+// immediately above it, which OTLP exponential histograms cannot represent.
+func maxFiniteKey(schema int32) int32 {
+	if schema >= 0 {
+		return int32(1024) << schema
+	}
+	return int32(1024) >> -schema
+}
+
+func stripInfBuckets(bs []link.Bucket, maxKey int32) []link.Bucket {
+	for len(bs) > 0 && bs[len(bs)-1].Key > maxKey {
+		bs = bs[:len(bs)-1]
+	}
+	return bs
+}
+
+func sumBuckets(bs []link.Bucket) uint64 {
+	var total uint64
+	for _, bk := range bs {
+		total += bk.Count
+	}
+	return total
+}
+
+// fitExponential drops ±Inf sentinel buckets, halves the resolution of the
+// native buckets of s until each sign's buckets span at most
+// maxExponentialSpan (or the schema is -4), and aligns s.Count to the total
+// of its finite positive, negative and zero buckets as OTLP requires.
 func fitExponential(s *link.Series) {
+	maxKey := maxFiniteKey(s.Schema)
+	s.Positive = stripInfBuckets(s.Positive, maxKey)
+	s.Negative = stripInfBuckets(s.Negative, maxKey)
 	for s.Schema > minScale && (span(s.Positive) > maxExponentialSpan || span(s.Negative) > maxExponentialSpan) {
 		s.Positive = link.Downscale(s.Positive)
 		s.Negative = link.Downscale(s.Negative)
 		s.Schema--
 	}
+	s.Count = s.ZeroCount + sumBuckets(s.Positive) + sumBuckets(s.Negative)
 }
 
 func span(bs []link.Bucket) int64 {

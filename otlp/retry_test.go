@@ -99,7 +99,7 @@ func newRetryExporter(t *testing.T, tr http.RoundTripper, cfg Config) *Exporter 
 	t.Helper()
 	r := notch.NewRegistry()
 	notch.Must(r.Scope().Counter("c_total", "")).Inc()
-	cfg.Client = &http.Client{Transport: tr}
+	cfg.Transport = tr
 	return mustExporter(t, r, cfg)
 }
 
@@ -336,15 +336,15 @@ func TestExportRedactsURL(t *testing.T) {
 		r := notch.NewRegistry()
 		notch.Must(r.Scope().Counter("c_total", "")).Inc()
 		e := mustExporter(t, r, Config{
-			Endpoint: "http://user:s3cr3t@collector/v1/metrics?api_key=s3cr3t&x",
-			Client:   &http.Client{Transport: refused},
-			Timeout:  10 * time.Second,
+			Endpoint:  "http://user:s3cr3t@collector/v1/metrics?api_key=s3cr3t&x",
+			Transport: refused,
+			Timeout:   10 * time.Second,
 		})
 		err := e.Export(t.Context())
 		if re, ok := errors.AsType[*RetryError](err); !ok || re.Attempts < 3 || !errors.Is(err, syscall.ECONNREFUSED) {
 			t.Errorf("got %v, want a *RetryError of 3 attempts or more", err)
 		}
-		if msg := fmt.Sprint(err); strings.Contains(msg, "s3cr3t") || !strings.Contains(msg, `"http://user:xxxxx@collector/v1/metrics?api_key=xxxxx&xxxxx"`) {
+		if msg := fmt.Sprint(err); strings.Contains(msg, "s3cr3t") || !strings.Contains(msg, `"http://xxxxx@collector/v1/metrics?api_key=xxxxx&xxxxx"`) {
 			t.Errorf("error %q, want the endpoint without credentials", msg)
 		}
 	})
@@ -548,7 +548,9 @@ func TestTransient(t *testing.T) {
 		{&url.Error{Op: "Post", URL: "http://x", Err: context.DeadlineExceeded}, true},
 		{&url.Error{Op: "Post", URL: "http://x", Err: &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}}, false},
 		{&url.Error{Op: "Post", URL: "http://x", Err: errors.New("stopped after 10 redirects")}, false},
-		{errors.New("other"), false},
+		{&url.Error{Op: "Post", URL: "http://x", Err: errors.New("unsupported protocol scheme \"ftp\"")}, false},
+		{&url.Error{Op: "Post", URL: "http://x", Err: context.Canceled}, false},
+		{&url.Error{Op: "Post", URL: "http://x", Err: errors.New("http2: server sent GOAWAY and closed the connection")}, true},
 		{&url.Error{Op: "Post", URL: "http://x"}, false},
 	} {
 		if got := transient(tc.err); got != tc.want {

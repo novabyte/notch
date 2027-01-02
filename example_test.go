@@ -91,10 +91,10 @@ func ExampleRegistry_Handler_openMetrics() {
 	// # EOF
 }
 
-// WithoutOpenMetrics makes the handler serve the text format to scrapers
-// that prefer OpenMetrics, such as Prometheus 2, which then stores the
-// bound 1 as le="1", as the text format writes it, rather than le="1.0".
-func ExampleWithoutOpenMetrics() {
+// WithFormats lets a handler disable OpenMetrics 1.0 so scrapers such as
+// Prometheus 2 receive the text format (where the bound 1 is le="1"
+// rather than le="1.0").
+func ExampleWithFormats() {
 	reg := notch.NewRegistry()
 	latency := notch.Must(reg.Scope().Histogram("request_duration_seconds", "Request latency.", []float64{0.5, 1}))
 	latency.Observe(0.75)
@@ -103,7 +103,7 @@ func ExampleWithoutOpenMetrics() {
 	// Prometheus 2's Accept header.
 	req.Header.Set("Accept", "application/openmetrics-text;version=1.0.0,application/openmetrics-text;version=0.0.1;q=0.75,text/plain;version=0.0.4;q=0.5,*/*;q=0.1")
 	rec := httptest.NewRecorder()
-	reg.Handler(notch.WithoutOpenMetrics()).ServeHTTP(rec, req)
+	reg.Handler(notch.WithFormats(notch.FormatText, notch.FormatProtobuf)).ServeHTTP(rec, req)
 	fmt.Println(rec.Header().Get("Content-Type"))
 	fmt.Print(rec.Body.String())
 	// Output:
@@ -419,12 +419,12 @@ func ExampleWithExemplars() {
 	// # EOF
 }
 
-// WithOpenMetrics2 makes the handler serve OpenMetrics 2.0 to scrapers
-// that ask for it by version, as Prometheus 3.17 does with its
-// openmetrics2 feature flag: a counter keeps its name, counters and
-// histograms have their start times inline, after st@, and a histogram is
-// one line, with its native buckets too.
-func ExampleWithOpenMetrics2() {
+// Including FormatOpenMetrics2 in WithFormats makes the handler serve
+// OpenMetrics 2.0 to scrapers that ask for it by version, as Prometheus
+// 3.17 does with its openmetrics2 feature flag: a counter keeps its name,
+// counters and histograms have their start times inline, after st@, and a
+// histogram is one line, with its native buckets too.
+func ExampleWithFormats_openMetrics2() {
 	reg := notch.NewRegistry()
 	jobs := notch.Must(reg.Scope().Counter("jobs_total", "Jobs run."))
 	jobs.Add(3)
@@ -437,7 +437,7 @@ func ExampleWithOpenMetrics2() {
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 	req.Header.Set("Accept", "application/openmetrics-text;version=2.0.0;escaping=allow-utf-8;q=0.8,*/*;q=0.7")
 	rec := httptest.NewRecorder()
-	reg.Handler(notch.WithOpenMetrics2()).ServeHTTP(rec, req)
+	reg.Handler(notch.WithFormats(notch.FormatText, notch.FormatOpenMetrics, notch.FormatProtobuf, notch.FormatOpenMetrics2)).ServeHTTP(rec, req)
 	fmt.Println(rec.Header().Get("Content-Type"))
 	for line := range strings.Lines(rec.Body.String()) {
 		// A start time is when the series was created, which changes from

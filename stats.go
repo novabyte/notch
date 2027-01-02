@@ -31,6 +31,7 @@ func (r *Registry) readStats(st *link.Stats) {
 	}
 	st.Scrapes = r.scrapes.Load()
 	st.ScrapeTime = time.Duration(r.scrapeNanos.Load())
+	st.ScrapesRejected = r.scrapesRejected.Load()
 	st.CallbackPanics = r.callbackPanics.Load()
 	st.InvalidSamples = r.invalidSamples.Load()
 	st.Families = st.Families[:0]

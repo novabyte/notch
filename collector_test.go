@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -679,3 +681,31 @@ type funcFlagVisitor struct{ funcs map[string]bool }
 
 func (v funcFlagVisitor) Family(f *link.Family) { v.funcs[f.Name] = f.Func }
 func (funcFlagVisitor) Series(*link.Series)     {}
+
+func TestCollectorRemoveRaceWithScrape(t *testing.T) {
+	r := NewRegistry()
+	for i := range 50 {
+		key := "c" + strconv.Itoa(i)
+		remove, err := link.AddCollector(r.Scope().Tagged(Labels{"i": key}), key, nil, gaugeCollector("cg", func() float64 {
+			runtime.Gosched()
+			return 1
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for range 10 {
+				scrape(r)
+			}
+		})
+		wg.Go(func() {
+			runtime.Gosched()
+			remove()
+		})
+		wg.Wait()
+		if got := scrape(r); strings.Contains(got, `i="`+key+`"`) {
+			t.Fatalf("collector series resurrected after remove: %q", got)
+		}
+	}
+}

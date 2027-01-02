@@ -86,8 +86,13 @@ type Registry struct {
 	// scrape escapes (see nameSet).
 	labelBuf []byte
 	// sizes are the sizes of the last output in each format, which the
-	// next scrape's buffer is grown to once (see grow).
-	sizes [numFormats]atomic.Int64
+	// next scrape's buffer is grown to once (see grow). sizeScrapes tracks
+	// the scrape sequence number when each format was last scraped so stale
+	// format sizes age out of big-buffer retention.
+	sizes           [numFormats]atomic.Int64
+	sizeScrapes     [numFormats]atomic.Uint64
+	scrapeSeq       atomic.Uint64
+	bigShrinkStreak atomic.Int32
 	// big keeps a buffer too large for the shared buffer pool (see
 	// maxPooledBuffer) for the registry's next large scrape.
 	big atomic.Pointer[[]byte]
@@ -96,6 +101,7 @@ type Registry struct {
 	// themselves and the nanoseconds they take.
 	timeScrapes          atomic.Bool
 	scrapes, scrapeNanos atomic.Uint64
+	scrapesRejected      atomic.Uint64
 	callbackPanics       atomic.Uint64
 	invalidSamples       atomic.Uint64
 }

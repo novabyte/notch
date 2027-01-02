@@ -307,7 +307,11 @@ func sentMetrics(t *testing.T, exp *otlp.Exporter) []metric {
 			}
 		}
 	}
-	walkPB(exp.AppendRequest(nil), func(num protowire.Number, _ protowire.Type, _ uint64, rm []byte) {
+	raw, err := exp.AppendRequest(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	walkPB(raw, func(num protowire.Number, _ protowire.Type, _ uint64, rm []byte) {
 		if num != 1 { // resource_metrics
 			return
 		}

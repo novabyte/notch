@@ -54,6 +54,9 @@ type RetryError struct {
 
 // Error returns the error of the last attempt with the number of attempts.
 func (e *RetryError) Error() string {
+	if e.Err == nil {
+		return fmt.Sprintf("notch: otlp: export failed (%d attempts)", e.Attempts)
+	}
 	return e.Err.Error() + " (" + strconv.Itoa(e.Attempts) + " attempts)"
 }
 
@@ -63,9 +66,9 @@ func (e *RetryError) Unwrap() error {
 }
 
 // A PartialSuccessError is an export the endpoint accepted, but with some
-// data points rejected, or with a warning if Rejected is 0, which Export
-// doesn't return as an error, but Run passes to its onError. It mustn't be
-// retried.
+// data points rejected (Rejected > 0). Non-rejection warnings (Rejected == 0
+// with a message) are delivered to Config.OnWarning rather than returned as
+// an error. It mustn't be retried.
 type PartialSuccessError struct {
 	Rejected int64
 	Message  string

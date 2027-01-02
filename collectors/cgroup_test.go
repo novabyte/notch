@@ -320,7 +320,7 @@ func TestCgroupCollector(t *testing.T) {
 // Registry.Handler serves them.
 func checkCgroupNoStart(t *testing.T, r *notch.Registry) {
 	t.Helper()
-	h := r.Handler(notch.WithCreatedSamples(), notch.WithOpenMetrics2())
+	h := r.Handler(notch.WithCreatedSamples(), notch.WithFormats(notch.FormatText, notch.FormatOpenMetrics, notch.FormatProtobuf, notch.FormatOpenMetrics2))
 	for _, version := range []string{"1.0.0", "2.0.0"} {
 		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
 		req.Header.Set("Accept", "application/openmetrics-text; version="+version)

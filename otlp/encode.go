@@ -104,8 +104,10 @@ type encoder struct {
 	// link.Series.Created, the wall clock time scrapes write for it.
 	epoch uint64
 
-	b   []byte
-	now uint64
+	b        []byte
+	reg      any
+	now      uint64
+	lazyTime bool
 	// Only exports have a size limit and a cancelable scrape. Cache the
 	// method value passed to CollectUntil so each scrape needn't allocate.
 	limit    int
@@ -149,9 +151,16 @@ func newEncoder(resource map[string]string, scope, version string, epoch time.Ti
 	return e
 }
 
-// begin starts an encoding of reg into b at now.
-func (e *encoder) begin(b []byte, now time.Time) {
-	e.b, e.now, e.metric, e.points = b, uint64(now.UnixNano()), 0, 0
+// begin starts an encoding of reg into b at now. If now is zero, the wall
+// clock timestamp and registry epoch are captured lazily on the first
+// family callback, after any OnCollect hooks and scrape wait have finished.
+func (e *encoder) begin(b []byte, reg any, now time.Time) {
+	e.b, e.reg, e.metric, e.points = b, reg, 0, 0
+	if now.IsZero() {
+		e.now, e.lazyTime = 0, true
+	} else {
+		e.now, e.lazyTime = uint64(now.UnixNano()), false
+	}
 	e.tooLarge, e.padding = false, 0
 	e.states.begin()
 }
@@ -183,14 +192,12 @@ func (e *encoder) collect(ctx context.Context, reg any, v link.Visitor, stoppabl
 }
 
 // end releases the scrape's references, even if a callback panicked.
-func (e *encoder) end() {
-	// Don't evict a warm cache when we never got to read it. Once we
-	// have added states, prune even on failure to bound churn.
-	aborted := e.tooLarge || (e.ctx != nil && e.ctx.Err() != nil)
-	if !aborted || e.states.seen != 0 {
-		e.states.end()
+func (e *encoder) end(completed bool) {
+	e.states.end(completed)
+	if cap(e.bounds) > largeScratchBytes && len(e.bounds) <= cap(e.bounds)/8 {
+		e.bounds = nil
 	}
-	e.ctx, e.b, e.series.LabelValues = nil, nil, nil
+	e.ctx, e.reg, e.b, e.series.LabelValues = nil, nil, nil, nil
 }
 
 // startFamily starts the series of the family f.
@@ -247,8 +254,9 @@ func (e *encoder) number(s *link.Series) (i int64, d float64, isInt bool) {
 // encode appends the metrics of reg to b, and returns the extended buffer
 // and the number of data points.
 func (e *encoder) encode(ctx context.Context, b []byte, reg any, now time.Time, stoppable bool) ([]byte, int) {
-	e.begin(b, now)
-	defer e.end()
+	e.begin(b, reg, now)
+	completed := false
+	defer func() { e.end(completed) }()
 	e.padding = 4 * 3 // see full
 	if e.limit > 0 && len(e.resource) > e.limit {
 		// Avoid copying the header. Family will reject it on the first
@@ -262,9 +270,10 @@ func (e *encoder) encode(ctx context.Context, b []byte, reg any, now time.Time, 
 	e.b, sm = wire.OpenLong(e.b, resourceMetricsScopeMetrics)
 	e.b = append(e.b, e.scope...)
 	e.collect(ctx, reg, e, stoppable)
-	if e.tooLarge {
+	if e.tooLarge || (stoppable && ctx.Err() != nil) {
 		return b, 0
 	}
+	completed = true
 	e.closeMetric()
 	e.b = wire.CloseLong(e.b, sm)
 	e.b = wire.CloseLong(e.b, rm)
@@ -273,6 +282,12 @@ func (e *encoder) encode(ctx context.Context, b []byte, reg any, now time.Time, 
 
 // Family starts the Metric of f. See link.Visitor.
 func (e *encoder) Family(f *link.Family) {
+	if e.lazyTime {
+		epoch, _ := link.Clock(e.reg)
+		e.epoch = uint64(epoch.UnixNano())
+		e.now = uint64(time.Now().UnixNano())
+		e.lazyTime = false
+	}
 	e.closeMetric()
 	if e.limit > 0 && (len(e.resource) > e.limit || e.full(len(f.Name)+len(f.Help))) {
 		e.tooLarge = true
@@ -404,7 +419,7 @@ func (e *encoder) Series(s *link.Series) {
 	e.b = append(e.b, attrs...)
 	e.b = append(e.b, fixed[:n]...)
 	if len(s.Exemplars) > 0 {
-		e.appendExemplars(numberExemplars, s, at)
+		e.appendExemplars(numberExemplars, s, start, at)
 	}
 	e.b = wire.CloseMessage(e.b, p)
 }
@@ -416,18 +431,24 @@ func (e *encoder) appendHistogram(native bool, s *link.Series, start, at uint64,
 	var p int
 	e.b, p = wire.OpenMessage2(e.b, dataPoints)
 	e.b = append(e.b, attrs...)
+	emitSum := s.Count > 0 && !math.IsNaN(s.Sum) && !math.IsInf(s.Sum, 0)
 	if native {
 		e.b = wire.AppendFixed64(e.b, expStart, start)
 		e.b = wire.AppendFixed64(e.b, expTime, at)
 		e.b = wire.AppendFixed64(e.b, expCount, s.Count)
-		e.b = wire.AppendDouble(e.b, expSum, s.Sum)
+		if emitSum {
+			e.b = wire.AppendDouble(e.b, expSum, s.Sum)
+		}
 		e.b = wire.AppendSint(e.b, expScale, int64(s.Schema))
 		e.b = wire.AppendFixed64(e.b, expZeroCount, s.ZeroCount)
+		if e.limit > 0 && e.full(int(span(s.Positive)+span(s.Negative))) {
+			return
+		}
 		e.b = appendExponentialBuckets(e.b, expPositive, s.Positive)
 		e.b = appendExponentialBuckets(e.b, expNegative, s.Negative)
 		e.b = wire.AppendDouble(e.b, expZeroThreshold, s.ZeroThreshold)
 		if len(s.Exemplars) > 0 {
-			e.appendExemplars(expExemplars, s, at)
+			e.appendExemplars(expExemplars, s, start, at)
 		}
 		e.b = wire.CloseMessage2(e.b, p)
 		return
@@ -435,7 +456,9 @@ func (e *encoder) appendHistogram(native bool, s *link.Series, start, at uint64,
 	e.b = wire.AppendFixed64(e.b, histogramStart, start)
 	e.b = wire.AppendFixed64(e.b, histogramTime, at)
 	e.b = wire.AppendFixed64(e.b, histogramCount, s.Count)
-	e.b = wire.AppendDouble(e.b, histogramSum, s.Sum)
+	if emitSum {
+		e.b = wire.AppendDouble(e.b, histogramSum, s.Sum)
+	}
 	if e.full(8*len(s.Counts) + len(e.bounds)) {
 		return
 	}
@@ -448,7 +471,7 @@ func (e *encoder) appendHistogram(native bool, s *link.Series, start, at uint64,
 	}
 	e.b = append(e.b, e.bounds...)
 	if len(s.Exemplars) > 0 {
-		e.appendExemplars(histogramExemplars, s, at)
+		e.appendExemplars(histogramExemplars, s, start, at)
 	}
 	e.b = wire.CloseMessage2(e.b, p)
 }

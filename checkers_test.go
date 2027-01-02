@@ -207,8 +207,10 @@ func (fs *omFamilies) metadata(line string, c omLineChecker) error {
 		if value == "" || !omClassicMetricRe.MatchString("a"+value) {
 			return fmt.Errorf("unit %q", value)
 		}
-		// In OpenMetrics 2.0, a counter's family has the counter's name.
-		if !strings.HasSuffix(name, "_"+value) && (!fs.om2 || fs.typ != "counter" || !strings.HasSuffix(name, "_"+value+"_total")) {
+		// In OpenMetrics 1.0, a family with # UNIT must end with _<unit>.
+		// OpenMetrics 2.0 relaxes the suffix rule to SHOULD, preserving # UNIT
+		// across UTF-8 escaping schemes.
+		if !fs.om2 && !strings.HasSuffix(name, "_"+value) {
 			return fmt.Errorf("family %s doesn't end with its unit %s", name, value)
 		}
 	case "HELP":

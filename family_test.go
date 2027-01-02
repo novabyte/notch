@@ -5,6 +5,7 @@ package notch
 
 import (
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"runtime/debug"
 	"strconv"
@@ -690,5 +691,52 @@ func TestListGrowth(t *testing.T) {
 	}
 	if got := strings.Count(scrape(r), "c_total{"); got != 5999 {
 		t.Errorf("the scrape has %d series, want 5,999", got)
+	}
+}
+
+func TestFloatCounterIgnoresInfAndBucketHelpers(t *testing.T) {
+	r := NewRegistry()
+	fc := Must(r.Scope().FloatCounter("fc_total", "", WithExemplars()))
+	fc.Add(1.5)
+	fc.Add(math.Inf(1))
+	fc.Add(math.NaN())
+	fc.AddWithExemplar(math.Inf(1), testTrace(0x01, true))
+	mustPanic(t, "FloatCounter.Add(-Inf)", func() { fc.Add(math.Inf(-1)) })
+	if got := fc.Value(); got != 1.5 {
+		t.Errorf("FloatCounter value = %v, want 1.5", got)
+	}
+
+	mustPanic(t, "LinearBuckets NaN start", func() { LinearBuckets(math.NaN(), 1, 3) })
+	mustPanic(t, "LinearBuckets Inf width", func() { LinearBuckets(0, math.Inf(1), 3) })
+	mustPanic(t, "ExponentialBuckets Inf factor", func() { ExponentialBuckets(1, math.Inf(1), 3) })
+	mustPanic(t, "ExponentialBucketsRange Inf max", func() { ExponentialBucketsRange(1, math.Inf(1), 3) })
+
+	bs := ExponentialBucketsRange(1e-100, 1e100, 5)
+	if len(bs) != 5 || bs[0] != 1e-100 || math.IsNaN(bs[4]) || math.IsInf(bs[4], 0) {
+		t.Errorf("ExponentialBucketsRange(1e-100, 1e100, 5) = %v", bs)
+	}
+}
+
+func TestIndexChurnAndMapShrink(t *testing.T) {
+	r := NewRegistry()
+	cv := Must(r.Scope().CounterVec("churn_total", "", []string{"k"}, WithMaxSeries(0)))
+	f := cv.v.fam
+	for i := range 32 {
+		cv.With(strconv.Itoa(i)).Inc()
+	}
+	initialCap := len(f.index.table.Load().slots)
+	for round := range 50 {
+		for i := range 8 {
+			cv.Delete(strconv.Itoa(round*8 + i))
+			cv.With(strconv.Itoa(32 + round*8 + i)).Inc()
+		}
+	}
+	if got := len(f.index.table.Load().slots); got > initialCap*2 {
+		t.Errorf("index table grew from %d to %d under steady-state churn", initialCap, got)
+	}
+
+	sc := r.Scope()
+	if sc.Tagged(nil) != sc || sc.Tagged(Labels{}) != sc {
+		t.Error("Tagged with empty labels allocated a new Scope")
 	}
 }

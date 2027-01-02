@@ -41,9 +41,9 @@ scope github.com/novabyte/notch
 both exponential temporality=2 ""
   {k=a} start=100 time=1000000000 count=3 sum=5 scale=0 zero=0 zt=2.938735877055719e-39 pos=-2:[1 0 1 1]
 empty exponential temporality=2 ""
-  {} start=100 time=1000000000 count=0 sum=0 scale=3 zero=0 zt=2.938735877055719e-39
+  {} start=100 time=1000000000 count=0 scale=3 zero=0 zt=2.938735877055719e-39
 native_seconds exponential unit=s temporality=2 "Native."
-  {} start=100 time=1000000000 count=6 sum=NaN scale=3 zero=1 zt=2.938735877055719e-39 neg=-1:[1] pos=-1:[1 0 0 0 0 0 0 0 1 0 0 0 0 1]
+  {} start=100 time=1000000000 count=5 scale=3 zero=1 zt=2.938735877055719e-39 neg=-1:[1] pos=-1:[1 0 0 0 0 0 0 0 1 0 0 0 0 1]
 `
 	if got != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
@@ -76,5 +76,29 @@ func TestEncodeExponentialWide(t *testing.T) {
 	}
 	if n := strings.Count(p.neg, " ") + 1; n != 998 {
 		t.Errorf("%d negative buckets, want 998", n)
+	}
+}
+
+func TestExponentialHistogramInfAndSumInvariants(t *testing.T) {
+	r := notch.NewRegistry()
+	h := notch.Must(r.Scope().Histogram("exp_inf", "", nil, notch.WithNativeBuckets()))
+	h.Observe(1)
+	h.Observe(2)
+	h.Observe(math.Inf(1))
+	h.Observe(math.Inf(-1))
+	h.Observe(math.NaN())
+
+	e := newEncoder(nil, modulePath, "", time.Unix(0, 100))
+	b, _ := e.encode(t.Context(), nil, r, time.Unix(1, 0), false)
+	req := decodeRequest(t, b)
+	p := req.metrics[0].points[0]
+	if p.count != 2 {
+		t.Errorf("exp count = %d, want 2 (excluding ±Inf and NaN)", p.count)
+	}
+	if p.hasSum {
+		t.Errorf("exp hasSum = true (sum=%v), want omitted for non-finite sum", p.sum)
+	}
+	if p.neg != "" {
+		t.Errorf("exp neg = %q, want empty (-Inf stripped)", p.neg)
 	}
 }

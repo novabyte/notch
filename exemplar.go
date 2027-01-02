@@ -155,22 +155,30 @@ func (f *family) appendExemplars(xs []link.Exemplar, s *series) []link.Exemplar 
 // of f, if it has one, as OpenMetrics writes it after a counter's or a
 // bucket's value: # {trace_id="...",span_id="..."} value timestamp. The
 // +Inf bucket of a histogram with native buckets only, the only bucket it
-// writes, has the latest of its exemplars.
-func (f *family) appendOpenMetricsExemplar(b []byte, s *series, i int) []byte {
+// writes, has the latest of its exemplars. In OpenMetrics 1.0 (om1 == true),
+// non-finite exemplar values (NaN and ±Inf) are omitted.
+func (f *family) appendOpenMetricsExemplar(b []byte, s *series, i int, om1 bool) []byte {
 	ex := s.cells[len(s.cells):cap(s.cells)]
 	var e exemplarValue
+	finite := func(x *exemplarValue) bool {
+		if !om1 || f.kind == kindCounter {
+			return true
+		}
+		v := math.Float64frombits(x.bits)
+		return !math.IsNaN(v) && !math.IsInf(v, 0)
+	}
 	if f.hasNative && len(f.bounds) == 0 {
 		found := false
 		for j := 0; j < len(ex); j += exemplarWords {
 			var x exemplarValue
-			if readExemplar(ex[j:], &x) && (!found || x.time > e.time) {
+			if readExemplar(ex[j:], &x) && finite(&x) && (!found || x.time > e.time) {
 				e, found = x, true
 			}
 		}
 		if !found {
 			return b
 		}
-	} else if !readExemplar(ex[i*exemplarWords:], &e) {
+	} else if !readExemplar(ex[i*exemplarWords:], &e) || !finite(&e) {
 		return b
 	}
 	return f.appendOpenMetricsExemplarValue(b, &e)

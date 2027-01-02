@@ -13,6 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/novabyte/notch"
 	"github.com/novabyte/notch/internal/race"
 )
 
@@ -39,6 +42,7 @@ var exceptions = []exception{
 		"and in the text format by their classic buckets, sum and count"},
 	{"textHelpBlanks", "the text format separates the help from the name with blanks, so parsers drop the help's leading blanks and tabs; " +
 		"they're trimmed from client_golang's help before it's compared with notch's text scrape"},
+	{"textHelpTrailingCR", "notch trims trailing carriage returns from # HELP in text and OpenMetrics formats so CRLF line endings cannot break strict OpenMetrics parsers"},
 	{"timestamps", "created timestamps differ by when each library created a series, and exemplars aren't recorded, " +
 		"so neither is compared; neither library writes sample timestamps"},
 }
@@ -208,4 +212,74 @@ func (p *program) withoutFamily(fi int) *program {
 		q.ops = append(q.ops, o)
 	}
 	return q
+}
+
+// TestDifferentialOpenMetricsAndDownscale checks OpenMetrics 2.0 via expfmt
+// on random programs, OpenMetrics 1.0 via expfmt on non-negative programs
+// (with units, exemplars, and trailing CR in help), and low
+// WithNativeMaxBuckets downscaling against client_golang.
+func TestDifferentialOpenMetricsAndDownscale(t *testing.T) {
+	seeds := 50
+	if testing.Short() {
+		seeds = 10
+	}
+	for seed := range seeds {
+		p := generate(newRandSource(uint64(seed)))
+		if fl := runWithOM2(p); fl != nil {
+			t.Fatalf("seed %d OM2: %s: %s", seed, fl.where, fl.what)
+		}
+	}
+
+	// Low nativeMax downscaling equivalence against client_golang.
+	for _, maxBuckets := range []int{8, 16} {
+		t.Run(fmt.Sprintf("downscale_%d", maxBuckets), func(t *testing.T) {
+			nr := notch.NewRegistry()
+			nh := notch.Must(nr.Scope().Histogram("lat_seconds", "Latency.\r", []float64{0.1, 1},
+				notch.WithNativeBucketFactor(1.1), notch.WithNativeMaxBuckets(maxBuckets)))
+			pr := prometheus.NewPedanticRegistry()
+			ph := prometheus.NewHistogram(prometheus.HistogramOpts{
+				Name:                           "lat_seconds",
+				Help:                           "Latency.\r",
+				Buckets:                        []float64{0.1, 1},
+				NativeHistogramBucketFactor:    1.1,
+				NativeHistogramMaxBucketNumber: uint32(maxBuckets),
+			})
+			pr.MustRegister(ph)
+			for i := -30; i <= 30; i++ {
+				var v float64
+				if i < 0 {
+					v = 1 / float64(int(1)<<min(-i, 20))
+				} else {
+					v = float64(int(1) << min(i, 20))
+				}
+				nh.Observe(v)
+				ph.Observe(v)
+			}
+			gathered, err := pr.Gather()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ns := &notchSide{
+				reg:     nr,
+				handler: nr.Handler(notch.WithFormats(notch.FormatText, notch.FormatOpenMetrics, notch.FormatProtobuf, notch.FormatOpenMetrics2)),
+			}
+			pb, err := ns.scrapeProto()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := render(pb), render(gathered); got != want {
+				t.Errorf("protobuf downscale(%d) mismatch:\n%s", maxBuckets, lineDiff(want, got))
+			}
+			om2, err := ns.scrapeOpenMetrics2()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := render(om2), render(om2View(gathered)); got != want {
+				t.Errorf("OM2 downscale(%d) mismatch:\n%s", maxBuckets, lineDiff(want, got))
+			}
+			if _, err := ns.scrapeOpenMetrics1(); err != nil {
+				t.Errorf("OM1 decode failed: %v", err)
+			}
+		})
+	}
 }

@@ -228,7 +228,7 @@ func TestScrapeGrowAllocations(t *testing.T) {
 	}
 	r := benchLargeRegistry()
 	out := r.AppendText(nil)
-	if n := r.sizes[formatText].Load(); n != int64(len(out)) {
+	if n := r.sizes[FormatText].Load(); n != int64(len(out)) {
 		t.Fatalf("last text output of %d bytes recorded as %d", len(out), n)
 	}
 	if n := testing.AllocsPerRun(10, func() { out = r.AppendText(nil) }); n != 1 {

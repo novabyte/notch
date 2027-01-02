@@ -39,22 +39,27 @@ func (e *encoder) exemplarDouble(x *link.Exemplar) (float64, bool) {
 	return 0, false
 }
 
-// exemplarTimeAt returns the timestamp of exemplar x in a point at at.
-// Like start times, exemplar times are on the registry's clock, which may
-// be ahead of the point's time.
-func (e *encoder) exemplarTimeAt(x *link.Exemplar, at uint64) uint64 {
-	return min(e.epoch+uint64(x.Time), at)
+// exemplarTimeAt returns the timestamp of exemplar x in a point starting
+// at start and ending at at. Like start times, exemplar times are on the
+// registry's clock, which may be slightly ahead of or behind the point's
+// bounds.
+func (e *encoder) exemplarTimeAt(x *link.Exemplar, start, at uint64) uint64 {
+	t := min(e.epoch+uint64(x.Time), at)
+	if start != 0 && t < start {
+		t = start
+	}
+	return t
 }
 
 // appendExemplars appends the exemplars of s, a series of the open Metric,
-// as the Exemplar fields num of a point whose time is at.
-func (e *encoder) appendExemplars(num int, s *link.Series, at uint64) {
+// as the Exemplar fields num of a point starting at start with time at.
+func (e *encoder) appendExemplars(num int, s *link.Series, start, at uint64) {
 	for i := range s.Exemplars {
 		if e.limit > 0 && e.full(0) {
 			return
 		}
 		x := &s.Exemplars[i]
-		t := e.exemplarTimeAt(x, at)
+		t := e.exemplarTimeAt(x, start, at)
 		var p int
 		e.b, p = wire.OpenMessage(e.b, num)
 		e.b = wire.AppendFixed64(e.b, exemplarTime, t)

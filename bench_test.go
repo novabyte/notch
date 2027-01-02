@@ -473,7 +473,7 @@ func BenchmarkHandler(b *testing.B) {
 	om := r.appendOpenMetrics(nil, false)
 	proto := r.appendProto(nil)
 	om2 := r.appendOpenMetrics2(nil, escapeUnderscores)
-	h, h2 := r.Handler(), r.Handler(WithOpenMetrics2())
+	h, h2 := r.Handler(), r.Handler(WithFormats(FormatText, FormatOpenMetrics, FormatProtobuf, FormatOpenMetrics2))
 	for _, tc := range []struct {
 		name, accept, encoding string
 		size                   int

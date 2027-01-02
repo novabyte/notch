@@ -45,21 +45,23 @@ type recorder struct {
 
 func newRecorder(t *testing.T, e *env) *recorder {
 	m, u := e.app.main, e.app.utf8
+	noOM := notch.WithFormats(notch.FormatText, notch.FormatProtobuf)
+	allFormats := notch.WithFormats(notch.FormatText, notch.FormatOpenMetrics, notch.FormatProtobuf, notch.FormatOpenMetrics2)
 	r := &recorder{
 		handlers: map[string]http.Handler{
 			"main":          m.Handler(),
 			"main-created":  m.Handler(notch.WithCreatedSamples()),
-			"main-noom":     m.Handler(notch.WithoutOpenMetrics()),
-			"main-om2":      m.Handler(notch.WithOpenMetrics2()),
+			"main-noom":     m.Handler(noOM),
+			"main-om2":      m.Handler(allFormats),
 			"utf8":          u.Handler(),
-			"utf8-noom":     u.Handler(notch.WithoutOpenMetrics()),
+			"utf8-noom":     u.Handler(noOM),
 			"utf8-created":  u.Handler(notch.WithCreatedSamples()),
-			"utf8-om2":      u.Handler(notch.WithOpenMetrics2()),
+			"utf8-om2":      u.Handler(allFormats),
 			"edge":          e.edge.main.Handler(),
-			"edge-noom":     e.edge.main.Handler(notch.WithoutOpenMetrics()),
-			"edge-om2":      e.edge.main.Handler(notch.WithOpenMetrics2()),
+			"edge-noom":     e.edge.main.Handler(noOM),
+			"edge-om2":      e.edge.main.Handler(allFormats),
 			"edge-utf8":     e.edge.utf8.Handler(),
-			"edge-utf8-om2": e.edge.utf8.Handler(notch.WithOpenMetrics2()),
+			"edge-utf8-om2": e.edge.utf8.Handler(allFormats),
 		},
 		lintSrc: map[string]http.Handler{
 			"main": m.Handler(),

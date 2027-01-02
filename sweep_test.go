@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -188,4 +189,64 @@ func TestMergeChangesDuplicateSeries(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNonZeroGaugeDoesNotExpire(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := NewRegistry()
+		g := Must(r.Scope().GaugeVec("g", "", []string{"k"}, WithIdleTimeout(time.Minute)))
+		ig := Must(r.Scope().IntGaugeVec("ig", "", []string{"k"}, WithIdleTimeout(time.Minute)))
+		g.With("busy").Set(3)
+		g.With("idle").Set(0)
+		ig.With("busy").Set(-2)
+		ig.With("idle").Set(0)
+
+		scrape(r)
+		time.Sleep(2 * time.Minute)
+		out := scrape(r)
+		if !strings.Contains(out, `g{k="busy"} 3`) || !strings.Contains(out, `ig{k="busy"} -2`) {
+			t.Errorf("non-zero gauges expired:\n%s", out)
+		}
+		if strings.Contains(out, `k="idle"`) {
+			t.Errorf("zero-valued gauges did not expire:\n%s", out)
+		}
+
+		g.With("busy").Set(0)
+		ig.With("busy").Set(0)
+		scrape(r)
+		time.Sleep(2 * time.Minute)
+		if out := scrape(r); out != "" {
+			t.Errorf("gauges returned to zero did not expire:\n%s", out)
+		}
+	})
+}
+
+func TestReattachSetsTouchedAndVisible(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := NewRegistry()
+		cv := Must(r.Scope().CounterVec("c_total", "", []string{"k"}, WithIdleTimeout(time.Minute)))
+		h := cv.With("a")
+		h.Inc()
+		scrape(r)
+
+		time.Sleep(2 * time.Minute)
+		if out := scrape(r); out != "" {
+			t.Fatalf("expected series to expire, got %q", out)
+		}
+		if !seriesOf(h).is(flagDetached) {
+			t.Fatal("expected series to be detached")
+		}
+
+		h.Inc()
+		if seriesOf(h).is(flagDetached) {
+			t.Fatal("series remained detached after update")
+		}
+		if seriesOf(h).touched.Load() != 1 {
+			t.Fatal("reattached series did not mark touched=1")
+		}
+		time.Sleep(30 * time.Second)
+		if out := scrape(r); !strings.Contains(out, `c_total{k="a"} 2`) {
+			t.Errorf("reattached series missing from scrape: %q", out)
+		}
+	})
 }

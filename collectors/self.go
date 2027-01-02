@@ -22,6 +22,8 @@ import (
 //     scrapes of the registry in every format (the otlp package's exports
 //     included) and the time they took, from the start of the OnCollect
 //     functions to the end of the encoding, without writing the response;
+//   - notch_scrapes_rejected_total, HTTP scrape requests rejected with
+//     503 Service Unavailable because WithMaxRequestsInFlight was reached;
 //   - notch_callback_panics_total, panics recovered from OnCollect and
 //     func callbacks during scrapes;
 //   - notch_invalid_samples_total, counter callback samples omitted
@@ -50,6 +52,7 @@ func RegisterSelf(s *notch.Scope) error {
 		p.counterVec(&c.expired, "notch_series_expired_total", "Series idle expiry removed from a family.", "family")
 		p.counter(&c.scrapes, "notch_scrapes_total", "Scrapes of the registry in every format.")
 		p.floatCounter(&c.scrapeTime, "notch_scrape_duration_seconds_total", "Time spent in scrapes of the registry, without writing the response.")
+		p.counter(&c.scrapesRejected, "notch_scrapes_rejected_total", "HTTP scrape requests rejected because the in-flight scrape limit was reached.")
 		p.counter(&c.callbackPanics, "notch_callback_panics_total", "Panics recovered from scrape callbacks.")
 		p.counter(&c.invalidSamples, "notch_invalid_samples_total", "Counter callback samples omitted because they were negative or NaN.")
 		if err := p.register(register); err != nil {
@@ -69,6 +72,7 @@ type selfCollector struct {
 	overflows, expired *notch.CounterVec
 	scrapes            *notch.Counter
 	scrapeTime         *notch.FloatCounter
+	scrapesRejected    *notch.Counter
 	callbackPanics     *notch.Counter
 	invalidSamples     *notch.Counter
 }
@@ -77,6 +81,7 @@ func (c *selfCollector) update() {
 	link.ReadStats(c.reg, &c.stats)
 	link.SetCounter(c.scrapes, c.stats.Scrapes)
 	link.SetFloatCounter(c.scrapeTime, c.stats.ScrapeTime.Seconds())
+	link.SetCounter(c.scrapesRejected, c.stats.ScrapesRejected)
 	link.SetCounter(c.callbackPanics, c.stats.CallbackPanics)
 	link.SetCounter(c.invalidSamples, c.stats.InvalidSamples)
 	for _, f := range c.stats.Families {

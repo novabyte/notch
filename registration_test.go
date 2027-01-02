@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -766,4 +767,70 @@ func TestRegistrationValidation(t *testing.T) {
 	}
 	v := Must(s.GaugeVec("g", "", []string{"a", "b"}))
 	mustPanic(t, "With with 1 of 2 values", func() { v.With("x") })
+}
+
+func TestMaxLabelValueLengthAndOnOverflow(t *testing.T) {
+	mustPanic(t, "negative WithMaxLabelValueLength", func() { WithMaxLabelValueLength(-1) })
+	mustPanic(t, "negative WithDefaultMaxSeries", func() { WithDefaultMaxSeries(-1) })
+
+	var mu sync.Mutex
+	var notified []string
+	r := NewRegistry(
+		WithMaxLabelValueLength(8),
+		WithOnOverflow(func(family string) {
+			mu.Lock()
+			notified = append(notified, family)
+			mu.Unlock()
+		}),
+	)
+	cv := Must(r.Scope().CounterVec("req_total", "", []string{"path"}, WithMaxSeries(0)))
+	cv.With("short").Inc()
+	cv.With("12345678").Inc()
+	cv.With("123456789").Inc()
+	cv.With("another-very-long-label").Add(2)
+
+	out := scrape(r)
+	if !strings.Contains(out, `req_total{path="short"} 1`) ||
+		!strings.Contains(out, `req_total{path="12345678"} 1`) ||
+		!strings.Contains(out, `req_total{path="__overflow__"} 3`) {
+		t.Errorf("unexpected scrape output:\n%s", out)
+	}
+	if len(notified) != 1 || notified[0] != "req_total" {
+		t.Errorf("OnOverflow called with %v, want [req_total] once", notified)
+	}
+
+	r2 := NewRegistry(WithMaxLabelValueLength(0))
+	cv2 := Must(r2.Scope().CounterVec("long_total", "", []string{"k"}))
+	long := strings.Repeat("a", 5000)
+	cv2.With(long).Inc()
+	if got := scrape(r2); !strings.Contains(got, `k="`+long+`"`) {
+		t.Error("WithMaxLabelValueLength(0) unexpectedly capped label value")
+	}
+}
+
+func TestStrictOptionAndVecValidation(t *testing.T) {
+	s := NewRegistry().Scope()
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"scalar WithMaxSeries(0)", errOf(s.Counter("c1_total", "", WithMaxSeries(0)))},
+		{"scalar WithIdleTimeout(0)", errOf(s.Gauge("g1", "", WithIdleTimeout(0)))},
+		{"vecfunc WithMaxSeries(0)", errOf(s.GaugeVecFunc("vf1", "", []string{"k"}, func(context.Context, *Values) {}, WithMaxSeries(0)))},
+		{"vecfunc WithIdleTimeout(0)", errOf(s.GaugeVecFunc("vf2", "", []string{"k"}, func(context.Context, *Values) {}, WithIdleTimeout(0)))},
+		{"CounterVec nil labels", errOf(s.CounterVec("cv0_total", "", nil))},
+		{"CounterVec empty labels", errOf(s.CounterVec("cv0b_total", "", []string{}))},
+		{"FloatCounterVec nil labels", errOf(s.FloatCounterVec("fv0_total", "", nil))},
+		{"GaugeVec nil labels", errOf(s.GaugeVec("gv0", "", nil))},
+		{"IntGaugeVec nil labels", errOf(s.IntGaugeVec("igv0", "", nil))},
+		{"HistogramVec nil labels", errOf(s.HistogramVec("hv0", "", nil, DefaultBuckets()))},
+		{"WithStripes(-2)", errOf(s.Counter("cs1_total", "", WithStripes(-2)))},
+		{"WithStripes(-1)", errOf(s.Counter("cs2_total", "", WithStripes(-1)))},
+		{"WithStripes(0)", errOf(s.Counter("cs3_total", "", WithStripes(0)))},
+		{"WithStripes(1)", errOf(s.Counter("cs4_total", "", WithStripes(1)))},
+	} {
+		if !errors.Is(tc.err, ErrInvalid) {
+			t.Errorf("%s: got %v, want ErrInvalid", tc.name, tc.err)
+		}
+	}
 }

@@ -67,6 +67,7 @@ func TestSelfCollector(t *testing.T) {
 notch_invalid_samples_total 0
 notch_overflow_lookups_total{family="capped_total"} 2
 notch_overflow_lookups_total{family="plain_total"} 0
+notch_scrapes_rejected_total 0
 notch_scrapes_total 0
 notch_series{family="capped_total"} 1
 notch_series{family="idle"} 1
@@ -93,6 +94,7 @@ notch_series_expired_total{family="idle"} 0
 notch_invalid_samples_total 0
 notch_overflow_lookups_total{family="capped_total"} 2
 notch_overflow_lookups_total{family="plain_total"} 0
+notch_scrapes_rejected_total 0
 notch_scrapes_total 2
 notch_series{family="capped_total"} 1
 notch_series{family="idle"} 0

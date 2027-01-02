@@ -23,7 +23,11 @@ import (
 )
 
 // protoAccept asks Registry.Handler for the Prometheus protobuf format.
-const protoAccept = "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited"
+const (
+	protoAccept = "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited"
+	om1Accept   = "application/openmetrics-text;version=1.0.0"
+	om2Accept   = "application/openmetrics-text;version=2.0.0"
+)
 
 // A failure is a difference between the libraries.
 type failure struct {
@@ -61,7 +65,7 @@ func run(p *program, tl tally) (fl *failure) {
 		o := &p.ops[i]
 		where = fmt.Sprintf("op %d, %s", i, o.String(p))
 		if o.kind == opCheck {
-			if fl := compare(p, n, c, tl); fl != nil {
+			if fl := compare(p, n, c, tl, false); fl != nil {
 				fl.where = where
 				return fl
 			}
@@ -104,17 +108,39 @@ func run(p *program, tl tally) (fl *failure) {
 		}
 	}
 	where = "final check"
-	if fl := compare(p, n, c, tl); fl != nil {
+	if fl := compare(p, n, c, tl, false); fl != nil {
 		fl.where = where
 		return fl
 	}
 	return nil
 }
 
+// runWithOM2 is run plus OpenMetrics 2.0 decoding on the final check.
+func runWithOM2(p *program) (fl *failure) {
+	n, err := newNotchSide(p)
+	if err != nil {
+		return &failure{where: "registration", what: "notch: " + err.Error()}
+	}
+	c, err := newClientSide(p)
+	if err != nil {
+		return &failure{where: "registration", what: "client_golang: " + err.Error()}
+	}
+	for i := range p.ops {
+		o := &p.ops[i]
+		if o.kind == opCheck {
+			continue
+		}
+		n.apply(p, o)
+		c.apply(p, o)
+	}
+	return compare(p, n, c, nil, true)
+}
+
 // compare scrapes both registries and compares the normalized families:
 // client_golang's with notch's in the protobuf format, then, without what
-// the text format can't carry, with notch's in the text format.
-func compare(p *program, n *notchSide, c *clientSide, tl tally) *failure {
+// the text format can't carry, with notch's in the text format, and on
+// final checks with notch's OpenMetrics 2.0 format decoded via expfmt.
+func compare(p *program, n *notchSide, c *clientSide, tl tally, checkOM2 bool) *failure {
 	gathered, err := c.reg.Gather()
 	if err != nil {
 		return &failure{what: "client_golang: Gather: " + err.Error()}
@@ -155,6 +181,20 @@ func compare(p *program, n *notchSide, c *clientSide, tl tally) *failure {
 			want: want, got: got,
 		}
 	}
+	if checkOM2 {
+		om2, err := n.scrapeOpenMetrics2()
+		if err != nil {
+			return &failure{what: "notch OpenMetrics 2.0 scrape: " + err.Error()}
+		}
+		want = render(om2View(gathered))
+		if got := render(om2); got != want {
+			return &failure{
+				what:     "notch's OpenMetrics 2.0 scrape differs from client_golang's Gather",
+				wantName: "client_golang Gather, as OM2", gotName: "notch OpenMetrics 2.0",
+				want: want, got: got,
+			}
+		}
+	}
 	return nil
 }
 
@@ -173,7 +213,11 @@ type notchSide struct {
 
 func newNotchSide(p *program) (*notchSide, error) {
 	reg := notch.NewRegistry(notch.WithDefaultMaxSeries(0))
-	n := &notchSide{reg: reg, handler: reg.Handler(), cache: map[string]any{}}
+	n := &notchSide{
+		reg:     reg,
+		handler: reg.Handler(notch.WithFormats(notch.FormatText, notch.FormatOpenMetrics, notch.FormatProtobuf, notch.FormatOpenMetrics2)),
+		cache:   map[string]any{},
+	}
 	for fi := range p.fams {
 		f := &p.fams[fi]
 		var row []any
@@ -352,6 +396,66 @@ func (n *notchSide) scrapeText() ([]*dto.MetricFamily, error) {
 		fams = append(fams, mf)
 	}
 	return fams, nil
+}
+
+func (n *notchSide) scrapeOpenMetrics1() ([]*dto.MetricFamily, error) {
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Header.Set("Accept", om1Accept)
+	rec := httptest.NewRecorder()
+	n.handler.ServeHTTP(rec, req)
+	res := rec.Result()
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("status %s", res.Status)
+	}
+	format := expfmt.ResponseFormat(res.Header)
+	if format.FormatType() != expfmt.TypeOpenMetrics || format.Version() != "1.0.0" {
+		return nil, fmt.Errorf("Content-Type %q", res.Header.Get("Content-Type"))
+	}
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		return nil, err
+	}
+	dec := expfmt.NewDecoder(bytes.NewReader(body), format)
+	var fams []*dto.MetricFamily
+	for {
+		mf := &dto.MetricFamily{}
+		if err := dec.Decode(mf); errors.Is(err, io.EOF) {
+			return fams, nil
+		} else if err != nil {
+			return nil, fmt.Errorf("%w in:\n%s", err, body)
+		}
+		fams = append(fams, mf)
+	}
+}
+
+func (n *notchSide) scrapeOpenMetrics2() ([]*dto.MetricFamily, error) {
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Header.Set("Accept", om2Accept)
+	rec := httptest.NewRecorder()
+	n.handler.ServeHTTP(rec, req)
+	res := rec.Result()
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("status %s", res.Status)
+	}
+	format := expfmt.ResponseFormat(res.Header)
+	if format.FormatType() != expfmt.TypeOpenMetrics || format.Version() != "2.0.0" {
+		return nil, fmt.Errorf("Content-Type %q", res.Header.Get("Content-Type"))
+	}
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		return nil, err
+	}
+	dec := expfmt.NewDecoder(bytes.NewReader(body), format)
+	var fams []*dto.MetricFamily
+	for {
+		mf := &dto.MetricFamily{}
+		if err := dec.Decode(mf); errors.Is(err, io.EOF) {
+			return fams, nil
+		} else if err != nil {
+			return nil, fmt.Errorf("%w in:\n%s", err, body)
+		}
+		fams = append(fams, mf)
+	}
 }
 
 func (n *notchSide) scrapeProto() ([]*dto.MetricFamily, error) {

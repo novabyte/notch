@@ -362,50 +362,50 @@ func TestUTF8Handler(t *testing.T) {
 	Must(classic.Scope().Gauge("g", "")).Set(1)
 	for _, tc := range []struct {
 		accept, contentType string
-		format              format
+		format              Format
 		esc                 escaping
 	}{
-		{"", text + under, formatText, escapeUnderscores},
-		{"*/*", text + under, formatText, escapeUnderscores},
-		{acceptPrometheus2, om + under, formatOpenMetrics, escapeUnderscores},
-		{acceptPrometheus255, om + under, formatOpenMetrics, escapeUnderscores},
-		{acceptPrometheus30, om + utf8OK, formatOpenMetrics, escapeNone},
-		{acceptPrometheus3, om + utf8OK, formatOpenMetrics, escapeNone},
-		{acceptPrometheus2Proto, proto + under, formatProto, escapeUnderscores},
+		{"", text + under, FormatText, escapeUnderscores},
+		{"*/*", text + under, FormatText, escapeUnderscores},
+		{acceptPrometheus2, om + under, FormatOpenMetrics, escapeUnderscores},
+		{acceptPrometheus255, om + under, FormatOpenMetrics, escapeUnderscores},
+		{acceptPrometheus30, om + utf8OK, FormatOpenMetrics, escapeNone},
+		{acceptPrometheus3, om + utf8OK, FormatOpenMetrics, escapeNone},
+		{acceptPrometheus2Proto, proto + under, FormatProtobuf, escapeUnderscores},
 		// Prometheus 3 sends no escaping parameter for protobuf, so it gets
 		// the names escaped there, as from the Prometheus Go client.
-		{acceptPrometheus3Proto, proto + under, formatProto, escapeUnderscores},
-		{"application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited;escaping=allow-utf-8;q=0.5,*/*;q=0.1", proto + utf8OK, formatProto, escapeNone},
-		{"text/plain;version=1.0.0;escaping=allow-utf-8", text1 + utf8OK, formatText, escapeNone},
-		{"text/plain;version=1.0.0", text1 + under, formatText, escapeUnderscores},
+		{acceptPrometheus3Proto, proto + under, FormatProtobuf, escapeUnderscores},
+		{"application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited;escaping=allow-utf-8;q=0.5,*/*;q=0.1", proto + utf8OK, FormatProtobuf, escapeNone},
+		{"text/plain;version=1.0.0;escaping=allow-utf-8", text1 + utf8OK, FormatText, escapeNone},
+		{"text/plain;version=1.0.0", text1 + under, FormatText, escapeUnderscores},
 		// As in the Prometheus Go client, the escaping parameter decides,
 		// whatever the version.
-		{"text/plain;version=0.0.4;escaping=allow-utf-8", text + utf8OK, formatText, escapeNone},
-		{"*/*;escaping=allow-utf-8", text + utf8OK, formatText, escapeNone},
-		{"text/plain;escaping=dots", text + "; escaping=dots", formatText, escapeDots},
-		{"application/openmetrics-text;version=1.0.0;escaping=values", om + "; escaping=values", formatOpenMetrics, escapeValues},
-		{"application/openmetrics-text;escaping=underscores", om + under, formatOpenMetrics, escapeUnderscores},
-		{`application/openmetrics-text; escaping="allow-utf-8"`, om + utf8OK, formatOpenMetrics, escapeNone},
+		{"text/plain;version=0.0.4;escaping=allow-utf-8", text + utf8OK, FormatText, escapeNone},
+		{"*/*;escaping=allow-utf-8", text + utf8OK, FormatText, escapeNone},
+		{"text/plain;escaping=dots", text + "; escaping=dots", FormatText, escapeDots},
+		{"application/openmetrics-text;version=1.0.0;escaping=values", om + "; escaping=values", FormatOpenMetrics, escapeValues},
+		{"application/openmetrics-text;escaping=underscores", om + under, FormatOpenMetrics, escapeUnderscores},
+		{`application/openmetrics-text; escaping="allow-utf-8"`, om + utf8OK, FormatOpenMetrics, escapeNone},
 		// Unknown schemes are ignored, and names are case-sensitive.
-		{"application/openmetrics-text;escaping=bogus", om + under, formatOpenMetrics, escapeUnderscores},
-		{"application/openmetrics-text;escaping=ALLOW-UTF-8", om + under, formatOpenMetrics, escapeUnderscores},
-		{"application/openmetrics-text;escaping=", text + under, formatText, escapeUnderscores},
-		// The scheme comes from the entry that gave the format its
-		// quality: the highest, then the first.
-		{"application/openmetrics-text;escaping=allow-utf-8;q=0.5,application/openmetrics-text;escaping=dots;q=0.8", om + "; escaping=dots", formatOpenMetrics, escapeDots},
-		{"application/openmetrics-text;escaping=dots;q=0.5,application/openmetrics-text;escaping=values;q=0.5", om + "; escaping=dots", formatOpenMetrics, escapeDots},
-		{"text/plain;escaping=allow-utf-8;q=0.1,application/openmetrics-text;q=0.9", om + under, formatOpenMetrics, escapeUnderscores},
-		{"application/openmetrics-text;escaping=allow-utf-8;q=0.9,*/*;escaping=dots;q=0.1", om + utf8OK, formatOpenMetrics, escapeNone},
-		{"text/*;escaping=values,text/plain;escaping=dots;q=0.5", text + "; escaping=dots", formatText, escapeDots},
+		{"application/openmetrics-text;escaping=bogus", om + under, FormatOpenMetrics, escapeUnderscores},
+		{"application/openmetrics-text;escaping=ALLOW-UTF-8", om + under, FormatOpenMetrics, escapeUnderscores},
+		{"application/openmetrics-text;escaping=", text + under, FormatText, escapeUnderscores},
+		// The scheme comes from the highest-quality matching concrete
+		// representation, breaking ties by specificity then default order.
+		{"application/openmetrics-text;escaping=allow-utf-8;q=0.5,application/openmetrics-text;escaping=dots;q=0.8", om + "; escaping=dots", FormatOpenMetrics, escapeDots},
+		{"application/openmetrics-text;escaping=dots;q=0.5,application/openmetrics-text;escaping=values;q=0.5", om + "; escaping=dots", FormatOpenMetrics, escapeDots},
+		{"text/plain;escaping=allow-utf-8;q=0.1,application/openmetrics-text;q=0.9", om + under, FormatOpenMetrics, escapeUnderscores},
+		{"application/openmetrics-text;escaping=allow-utf-8;q=0.9,*/*;escaping=dots;q=0.1", om + utf8OK, FormatOpenMetrics, escapeNone},
+		{"text/*;escaping=values,text/plain;escaping=dots;q=0.5", text + "; escaping=values", FormatText, escapeValues},
 	} {
 		rec := serve(r.Handler(), http.MethodGet, tc.accept, "")
 		var want []byte
 		switch tc.format {
-		case formatText:
+		case FormatText:
 			want = r.appendTextEscaped(nil, tc.esc)
-		case formatOpenMetrics:
+		case FormatOpenMetrics:
 			want = r.appendOpenMetricsEscaped(nil, false, tc.esc)
-		case formatProto:
+		case FormatProtobuf:
 			want = r.appendProtoEscaped(nil, tc.esc)
 		}
 		if ct := rec.Header().Get("Content-Type"); ct != tc.contentType {
@@ -633,6 +633,9 @@ func TestUTF8Units(t *testing.T) {
 		units := strings.Count(om, "# UNIT ")
 		if want := map[escaping]int{escapeNone: 3, escapeUnderscores: 3, escapeDots: 1, escapeValues: 1}[esc]; units != want {
 			t.Errorf("OpenMetrics with %v has %d # UNIT lines, want %d:\n%s", esc, units, want, om)
+		}
+		if units2 := strings.Count(om2, "# UNIT "); units2 != 3 {
+			t.Errorf("OpenMetrics 2.0 with %v has %d # UNIT lines, want 3:\n%s", esc, units2, om2)
 		}
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -113,7 +114,7 @@ func BenchmarkStatesMemory(b *testing.B) {
 	var perSeries float64
 	for b.Loop() {
 		e := mustExporter(b, r, Config{})
-		buf = e.AppendRequest(buf[:0])
+		buf, _ = e.AppendRequest(b.Context(), buf[:0])
 		before := heapAlloc()
 		e.enc.states = newStates()
 		after := heapAlloc()
@@ -133,4 +134,36 @@ func heapAlloc() uint64 {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	return ms.HeapAlloc
+}
+
+func TestBufferAndStateMapShrinkAfterSpike(t *testing.T) {
+	r := notch.NewRegistry(notch.WithDefaultMaxSeries(0))
+	v := notch.Must(r.Scope().CounterVec("c_total", "", []string{"k"}))
+	for i := range 20000 {
+		v.With(fmt.Sprintf("series-with-long-name-%06d-%s", i, strings.Repeat("x", 60))).Inc()
+	}
+	rc := &receiver{ctype: protobufContentType}
+	e := mustExporter(t, r, Config{Transport: memTransport{rc}, Compression: CompressionGzip})
+	if err := e.Export(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if cap(e.buf) <= maxRetainedBuffer {
+		t.Fatalf("expected burst e.buf cap > %d, got %d", maxRetainedBuffer, cap(e.buf))
+	}
+	v.Reset()
+	v.With("one").Inc()
+	for range bufferShrinkExports {
+		if err := e.Export(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if cap(e.buf) > maxRetainedBuffer {
+		t.Errorf("e.buf did not shrink after burst: cap = %d", cap(e.buf))
+	}
+	if e.zbuf.Cap() > maxRetainedBuffer {
+		t.Errorf("e.zbuf did not shrink after burst: cap = %d", e.zbuf.Cap())
+	}
+	if len(e.enc.states.series) != 1 || e.enc.states.peakSeries != 1 {
+		t.Errorf("states.series len=%d peak=%d, want 1, 1", len(e.enc.states.series), e.enc.states.peakSeries)
+	}
 }

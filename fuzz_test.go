@@ -316,19 +316,19 @@ func FuzzAccept(f *testing.F) {
 		if got >= numFormats {
 			t.Fatalf("negotiate(%q) = %d", accept, got)
 		}
-		// With UTF-8 names, the scheme and media type come from the
-		// parameters of an entry of the header.
-		f, params := negotiateParams([]string{accept}, false, false)
-		esc, ct := negotiateNames(f, params)
-		if f != got || !strings.Contains(accept, params) || esc >= numEscapings ||
-			(ct != utf8ContentTypes[f][0][esc] && ct != utf8ContentTypes[f][1][esc]) {
-			t.Fatalf("negotiateParams(%q) = %v, %q, then %v, %q", accept, f, params, esc, ct)
+		// With UTF-8 names, the version and escaping come from a valid
+		// combination in utf8ContentTypes.
+		f, ver, esc := negotiateFormat([]string{accept}, defaultAllowedFormats, FormatText)
+		ct := utf8ContentTypes[f][ver][esc]
+		if f != got || ver > 1 || esc >= numEscapings || ct == "" {
+			t.Fatalf("negotiateFormat(%q) = %v, %d, %v, %q", accept, f, ver, esc, ct)
 		}
 		// Without OpenMetrics, the choice is the same unless it was
 		// OpenMetrics.
-		f, params = negotiateParams([]string{accept}, true, false)
-		if f == formatOpenMetrics || (got != formatOpenMetrics && f != got) || !strings.Contains(accept, params) {
-			t.Fatalf("negotiateParams(%q) without OpenMetrics = %v, %q, with it %v", accept, f, params, got)
+		noOM := uint8((1 << FormatText) | (1 << FormatProtobuf))
+		f, _, _ = negotiateFormat([]string{accept}, noOM, FormatText)
+		if f == FormatOpenMetrics || (got != FormatOpenMetrics && f != got) {
+			t.Fatalf("negotiateFormat(%q) without OpenMetrics = %v, with it %v", accept, f, got)
 		}
 		// With OpenMetrics 2.0, it's chosen only for an entry that names
 		// its version, and the choice is the same otherwise, also without
@@ -337,23 +337,25 @@ func FuzzAccept(f *testing.F) {
 		for rest := accept; rest != ""; {
 			var elem string
 			elem, rest = cutAt(rest, ',')
-			if m, ok := parseMediaRange(elem); ok && m.q > 0 && formatOpenMetrics2.match(&m) > 0 {
+			if m, ok := parseMediaRange(elem); ok && m.q > 0 && (formatVariant{FormatOpenMetrics2, 0}.match(&m) > 0 || formatVariant{FormatOpenMetrics2, 1}.match(&m) > 0) {
 				om2Entry = true
 			}
 		}
-		f2, params2 := negotiateParams([]string{accept}, false, true)
-		if v := mediaParam(params2, "version"); f2 == formatOpenMetrics2 && (!om2Entry || v != "2.0.0" && v != "2.0.0-rc") || f2 != formatOpenMetrics2 && f2 != got {
-			t.Fatalf("negotiateParams(%q) with OpenMetrics 2.0 = %v, %q, without it %v", accept, f2, params2, got)
+		allFormats := defaultAllowedFormats | (1 << FormatOpenMetrics2)
+		f2, ver2, esc2 := negotiateFormat([]string{accept}, allFormats, FormatText)
+		if f2 == FormatOpenMetrics2 && (!om2Entry || ver2 > 1) || f2 != FormatOpenMetrics2 && f2 != got {
+			t.Fatalf("negotiateFormat(%q) with OpenMetrics 2.0 = %v (v%d), without it %v", accept, f2, ver2, got)
 		}
-		if esc, ct := negotiateNames(f2, params2); ct != utf8ContentTypes[f2][0][esc] && ct != utf8ContentTypes[f2][1][esc] {
-			t.Fatalf("negotiateNames(%v, %q) = %v, %q", f2, params2, esc, ct)
+		if ct := utf8ContentTypes[f2][ver2][esc2]; ct == "" {
+			t.Fatalf("utf8ContentTypes[%v][%d][%v] is empty", f2, ver2, esc2)
 		}
-		f, params = negotiateParams([]string{accept}, true, true)
-		if f == formatOpenMetrics || f2 == formatOpenMetrics2 && f != f2 || f != formatOpenMetrics2 && got != formatOpenMetrics && f != got || !strings.Contains(accept, params) {
-			t.Fatalf("negotiateParams(%q) with OpenMetrics 2.0 only = %v, %q, with both %v, with 1.0 %v", accept, f, params, f2, got)
+		noOMWith2 := noOM | (1 << FormatOpenMetrics2)
+		f, _, _ = negotiateFormat([]string{accept}, noOMWith2, FormatText)
+		if f == FormatOpenMetrics || f2 == FormatOpenMetrics2 && f != f2 || f != FormatOpenMetrics2 && got != FormatOpenMetrics && f != got {
+			t.Fatalf("negotiateFormat(%q) with OpenMetrics 2.0 only = %v, with both %v, with 1.0 %v", accept, f, f2, got)
 		}
 		// The text format, named with the highest quality, wins ties.
-		if got := negotiate([]string{"text/plain;version=0.0.4", accept}); got != formatText {
+		if got := negotiate([]string{"text/plain;version=0.0.4", accept}); got != FormatText {
 			t.Fatalf("negotiate(%q) after text/plain = %v", accept, got)
 		}
 		// Read as Accept-Encoding, it allows gzip only by name or "*".

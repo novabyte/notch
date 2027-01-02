@@ -29,23 +29,23 @@ const protobufContentType = "application/x-protobuf"
 const modulePath = "github.com/novabyte/notch"
 
 // Compression is the HTTP request body compression of an Exporter.
-// The zero value is CompressionNone.
+// The zero value is CompressionGzip.
 type Compression uint8
 
 const (
-	// CompressionNone sends uncompressed request bodies, the default.
-	CompressionNone Compression = iota
-	// CompressionGzip compresses request bodies with gzip.
-	CompressionGzip
+	// CompressionGzip compresses request bodies with gzip, the default.
+	CompressionGzip Compression = iota
+	// CompressionNone sends uncompressed request bodies.
+	CompressionNone
 )
 
 // String returns the name of c.
 func (c Compression) String() string {
 	switch c {
-	case CompressionNone:
-		return "none"
 	case CompressionGzip:
 		return "gzip"
+	case CompressionNone:
+		return "none"
 	}
 	return "Compression(" + strconv.Itoa(int(c)) + ")"
 }
@@ -67,7 +67,7 @@ type Config struct {
 	// the OpenTelemetry SDKs.
 	Resource map[string]string
 	// Compression chooses request body compression. The default is
-	// CompressionNone.
+	// CompressionGzip.
 	Compression Compression
 	// MaxRequestSize is the largest an export's request body may be before
 	// compression, in bytes, such as the limit of an endpoint. An export
@@ -78,8 +78,10 @@ type Config struct {
 	// default, means no limit.
 	MaxRequestSize int
 	// Timeout applies once an export gets its turn, including the wait
-	// for the registry and any retries. It defaults to 10 seconds. A
-	// callback already running must cooperate with cancellation.
+	// for the registry, encoding, and any retries. It defaults to 10
+	// seconds. A callback already running must cooperate with cancellation.
+	// For per-attempt connection or response-header timeouts, configure
+	// Transport (for example, http.Transport.ResponseHeaderTimeout).
 	Timeout time.Duration
 	// Interval is the time between the exports of Run. The default is a
 	// minute.
@@ -88,32 +90,41 @@ type Config struct {
 	// first after one Interval, so the endpoint gets the metrics of a
 	// program from its start.
 	ExportAtStart bool
-	// Client sends the requests. Without it, NewExporter makes a client of
-	// its own on http.DefaultTransport that doesn't follow redirects: a
-	// redirect is an export that failed with its status. With Client, its
-	// CheckRedirect applies.
-	Client *http.Client
+	// Transport sends the HTTP requests. If nil, http.DefaultTransport is
+	// used. The Exporter always owns its http.Client and never follows
+	// redirects: a redirect fails the export with its status so headers
+	// are not leaked to another host and POSTs are not turned into GETs.
+	Transport http.RoundTripper
+	// OnWarning is called when an endpoint accepts every data point in an
+	// export (HTTP 2xx with rejected_data_points == 0) but attaches a
+	// non-empty advisory message. Such warnings do not fail Export, Run or
+	// Shutdown.
+	OnWarning func(string)
 }
 
 // An Exporter pushes the cumulative metrics of a registry to an OTLP/HTTP
 // endpoint in the binary protobuf encoding. It's safe for concurrent use;
 // exports are serialized.
 type Exporter struct {
-	reg      *notch.Registry
-	endpoint string
-	header   http.Header
-	client   *http.Client
-	timeout  time.Duration
-	interval time.Duration
-	gzip     bool
-	atStart  bool
-	maxSize  int
+	reg       *notch.Registry
+	endpoint  string
+	header    http.Header
+	client    *http.Client
+	timeout   time.Duration
+	interval  time.Duration
+	gzip      bool
+	atStart   bool
+	maxSize   int
+	onWarning func(string)
 
 	// shut is set by Shutdown, and life is canceled with it, which stops
 	// Run and ends the waits before the retries of the exports in
-	// progress. abort is canceled when Shutdown returns, which ends a
+	// progress. shutDone closes when the first Shutdown completes, so
+	// concurrent Shutdown calls wait for the final export before returning
+	// ErrShutdown. abort is canceled when Shutdown returns, which ends a
 	// request of Run that Shutdown's context didn't wait for.
 	shut     atomic.Bool
+	shutDone chan struct{}
 	life     context.Context
 	stop     context.CancelFunc
 	abort    context.Context
@@ -128,13 +139,15 @@ type Exporter struct {
 	// mu guards enc. sem holds a token while an export runs, which guards
 	// the buffers of the request, and open counts the bodies reading them
 	// that the transport hasn't closed yet.
-	mu   gate
-	enc  *encoder
-	sem  gate
-	open *atomic.Int32
-	buf  []byte
-	zbuf bytes.Buffer
-	zw   *gzip.Writer
+	mu               gate
+	enc              *encoder
+	sem              gate
+	open             *atomic.Int32
+	buf              []byte
+	zbuf             bytes.Buffer
+	zw               *gzip.Writer
+	bufShrinkStreak  int
+	zbufShrinkStreak int
 }
 
 type gate chan struct{}
@@ -173,18 +186,20 @@ func NewExporter(reg *notch.Registry, cfg Config) (*Exporter, error) {
 		return nil, err
 	}
 	e := &Exporter{
-		reg:      reg,
-		endpoint: s.endpoint,
-		header:   s.header,
-		client:   cfg.Client,
-		timeout:  s.timeout,
-		interval: s.interval,
-		gzip:     s.gzip,
-		atStart:  cfg.ExportAtStart,
-		maxSize:  cfg.MaxRequestSize,
-		mu:       make(gate, 1),
-		sem:      make(gate, 1),
-		open:     new(atomic.Int32),
+		reg:       reg,
+		endpoint:  s.endpoint,
+		header:    s.header,
+		client:    &http.Client{Transport: cfg.Transport, CheckRedirect: noRedirect},
+		timeout:   s.timeout,
+		interval:  s.interval,
+		gzip:      s.gzip,
+		atStart:   cfg.ExportAtStart,
+		maxSize:   cfg.MaxRequestSize,
+		onWarning: cfg.OnWarning,
+		shutDone:  make(chan struct{}),
+		mu:        make(gate, 1),
+		sem:       make(gate, 1),
+		open:      new(atomic.Int32),
 	}
 	version := moduleVersion()
 	e.life, e.stop = context.WithCancel(context.Background())
@@ -199,17 +214,14 @@ func NewExporter(reg *notch.Registry, cfg Config) (*Exporter, error) {
 	} else {
 		e.header.Del("Content-Encoding")
 	}
-	// With its own client, the transport sends a request again on a new
-	// connection if the server closed the one it was sent on, as it does
-	// an idle one, only if it's idempotent, as an export is. A nil value
-	// isn't sent, but a Config.Client's round tripper, such as one that
-	// signs requests, would see it. A redirect could send the headers,
-	// such as an API key, to another host, or the request as a GET.
-	if e.client == nil {
+	// With net/http's Transport, a request on a closed kept-alive
+	// connection is replayed on a new connection only if it's idempotent,
+	// as an export is. A nil value isn't sent, but a custom RoundTripper,
+	// such as one that signs requests, would see it.
+	if _, isStd := cfg.Transport.(*http.Transport); cfg.Transport == nil || isStd {
 		if _, ok := e.header["Idempotency-Key"]; !ok {
 			e.header["Idempotency-Key"] = nil
 		}
-		e.client = &http.Client{CheckRedirect: noRedirect}
 	}
 	// The registry's recorded start, rather than a reading of the clock
 	// less the time since it, so start times are those of scrapes.
@@ -271,14 +283,23 @@ func buildVersion(bi *debug.BuildInfo) string {
 // the extended buffer. It scrapes the registry as Registry.AppendText does,
 // and with a large enough buffer it doesn't allocate either, once every
 // labeled series has its cached attributes. It suits other transports,
-// such as OTLP/gRPC. The request isn't byte for byte what a protobuf
-// library would encode, since the lengths of large messages are padded,
-// but protobuf parsers read it the same.
-func (e *Exporter) AppendRequest(b []byte) []byte {
-	e.mu.Lock()
+// such as OTLP/gRPC. If ctx is canceled before or during encoding, it
+// returns b unchanged and an error wrapping ctx.Err(). The request isn't
+// byte for byte what a protobuf library would encode, since the lengths of
+// large messages are padded, but protobuf parsers read it the same.
+func (e *Exporter) AppendRequest(ctx context.Context, b []byte) ([]byte, error) {
+	if cerr := ctx.Err(); cerr != nil {
+		return b, fmt.Errorf("notch: otlp: %w", cerr)
+	}
+	if !e.mu.LockContext(ctx) {
+		return b, fmt.Errorf("notch: otlp: waiting for encoder: %w", ctx.Err())
+	}
 	defer e.mu.Unlock()
-	b, _ = e.enc.encode(context.Background(), b, e.reg, time.Now(), false)
-	return b
+	out, _ := e.enc.encode(ctx, b, e.reg, time.Time{}, true)
+	if cerr := ctx.Err(); cerr != nil {
+		return b, fmt.Errorf("notch: otlp: encoding request: %w", cerr)
+	}
+	return out, nil
 }
 
 // Export pushes the metrics of the registry once. It sends nothing if no
@@ -294,13 +315,14 @@ func (e *Exporter) AppendRequest(b []byte) []byte {
 //
 // The error is a *StatusError if the endpoint answered with a status other
 // than 2xx, and a *PartialSuccessError if it accepted the request but
-// rejected data points. A warning the endpoint returned without rejecting
-// any isn't an error (Run passes it on, see Run). If the request was sent
-// more than once, the error is a *RetryError wrapping the last one. If the
-// request is larger than Config.MaxRequestSize, the error wraps
-// ErrRequestTooLarge, and nothing is sent. After Shutdown, the error is
-// ErrShutdown, and nothing is sent. Errors show the endpoint without its
-// password and the values of its query, which may hold credentials.
+// rejected data points (Rejected > 0). A warning the endpoint returned
+// without rejecting any is passed to Config.OnWarning without failing the
+// export. If the request was sent more than once, the error is a
+// *RetryError wrapping the last one. If the request is larger than
+// Config.MaxRequestSize, the error wraps ErrRequestTooLarge, and nothing
+// is sent. After Shutdown, the error is ErrShutdown, and nothing is sent.
+// Errors show the endpoint without its userinfo and the values of its
+// query, which may hold credentials.
 //
 // Exports are serialized. If ctx is done while waiting for another
 // export, the encoder or the registry, Export returns an error wrapping
@@ -308,18 +330,16 @@ func (e *Exporter) AppendRequest(b []byte) []byte {
 // sends the latest values when it's called, and returns once the endpoint
 // has answered.
 func (e *Exporter) Export(ctx context.Context) error {
-	_, err := e.export(ctx, false)
-	return err
+	return e.export(ctx, false, false)
 }
 
 // Run exports every Config.Interval until ctx is done or Shutdown is
 // called, and passes the error of each failed export to onError, if it
-// isn't nil, and the warning of an endpoint that accepted every data
-// point, as a *PartialSuccessError whose Rejected is 0. The deadline
-// for each export, including retries, is one interval after it starts.
-// A func or OnCollect function that panics fails the export, and
-// Run passes the panic on as an error. With Config.ExportAtStart, Run
-// exports once as it starts too.
+// isn't nil. Non-rejection warnings (HTTP 2xx with 0 rejected data points)
+// are passed to Config.OnWarning instead. The deadline for each export,
+// including retries, is one interval after it starts. A func or OnCollect
+// function that panics fails the export, and Run passes the panic on as an
+// error. With Config.ExportAtStart, Run exports once as it starts too.
 //
 // If the Retry-After header of a 429, 502, 503 or 504 response asked to
 // wait past the time an export is due, Run waits for it, or if it's past
@@ -344,7 +364,7 @@ func (e *Exporter) Run(ctx context.Context, onError func(error)) error {
 	}
 	defer e.running.Store(false)
 	if e.atStart {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || e.shut.Load() {
 			return nil
 		}
 		e.runExport(ctx, time.Now(), onError)
@@ -352,12 +372,18 @@ func (e *Exporter) Run(ctx context.Context, onError func(error)) error {
 	t := time.NewTicker(e.interval)
 	defer t.Stop()
 	for {
+		if ctx.Err() != nil || e.shut.Load() {
+			return nil
+		}
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-e.life.Done():
 			return nil
 		case <-t.C:
+			if ctx.Err() != nil || e.shut.Load() {
+				return nil
+			}
 			// Not the tick's time, which is past if onError took long.
 			e.runExport(ctx, time.Now(), onError)
 		}
@@ -365,10 +391,10 @@ func (e *Exporter) Run(ctx context.Context, onError func(error)) error {
 }
 
 // runExport is an export of Run at now, which ends when the next one is
-// due, and passes its error or warning to onError unless ctx is done or
-// Shutdown was called.
+// due, and passes its error to onError unless ctx is done or Shutdown was
+// called.
 func (e *Exporter) runExport(ctx context.Context, now time.Time, onError func(error)) {
-	var warn, err error
+	var err error
 	defer func() {
 		if r := recover(); r != nil {
 			if re, ok := r.(error); ok {
@@ -377,27 +403,34 @@ func (e *Exporter) runExport(ctx context.Context, now time.Time, onError func(er
 				err = fmt.Errorf("notch: otlp: export panicked: %v", r)
 			}
 		}
-		if err == nil {
-			err = warn
-		}
 		if err != nil && onError != nil && ctx.Err() == nil && !e.shut.Load() {
 			onError(err)
 		}
 	}()
 	due := now.Add(e.interval)
-	if nb := time.Unix(0, e.notBefore.Load()); nb.After(now) {
-		if !nb.Before(due) {
-			err = fmt.Errorf("notch: otlp: export skipped, since the endpoint asked to wait until %s", nb.UTC().Format(time.RFC3339Nano))
-			return
+	for {
+		cur := time.Now()
+		if nb := time.Unix(0, e.notBefore.Load()); nb.After(cur) {
+			if !nb.Before(due) {
+				err = fmt.Errorf("notch: otlp: export skipped, since the endpoint asked to wait until %s", nb.UTC().Format(time.RFC3339Nano))
+				return
+			}
+			if !e.wait(ctx, nb.Sub(cur), false) {
+				return
+			}
+			continue
 		}
-		if !e.wait(ctx, time.Until(nb), false) {
-			return
+		ectx, cancel := context.WithDeadline(ctx, due)
+		stopAbort := context.AfterFunc(e.abort, cancel)
+		err = e.export(ectx, false, true)
+		stopAbort()
+		cancel()
+		if err == errWaitRetryAfter {
+			err = nil
+			continue
 		}
+		return
 	}
-	ectx, cancel := context.WithDeadline(ctx, due)
-	defer cancel()
-	defer context.AfterFunc(e.abort, cancel)()
-	warn, err = e.export(ectx, false)
 }
 
 // Shutdown stops the exporter and exports the latest values one last
@@ -405,15 +438,21 @@ func (e *Exporter) runExport(ctx context.Context, now time.Time, onError func(er
 // progress, and waits for those exports to end, unless ctx is done first:
 // it then returns an error wrapping ctx's, without exporting, and cancels
 // the request of Run in progress, if any. Then it exports as Export does,
-// with ctx and Config.Timeout, and returns the error of that export. After
-// it, Export, Run and Shutdown do nothing, and Export and Shutdown return
-// ErrShutdown.
+// with ctx and Config.Timeout, and returns the error of that export. A
+// concurrent Shutdown waits for the first Shutdown to finish (unless its
+// ctx is done first) and returns ErrShutdown. After Shutdown completes,
+// Export, Run and Shutdown do nothing and return ErrShutdown.
 func (e *Exporter) Shutdown(ctx context.Context) error {
 	if !e.shut.CompareAndSwap(false, true) {
-		return ErrShutdown
+		select {
+		case <-e.shutDone:
+			return ErrShutdown
+		case <-ctx.Done():
+			return fmt.Errorf("notch: otlp: %w", ctx.Err())
+		}
 	}
+	defer close(e.shutDone)
 	e.stop()
 	defer e.abortRun()
-	_, err := e.export(ctx, true)
-	return err
+	return e.export(ctx, true, false)
 }

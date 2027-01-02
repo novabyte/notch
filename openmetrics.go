@@ -10,16 +10,18 @@ import (
 
 // appendOpenMetricsHeader appends the metadata lines of f, with the names
 // n and the family name name, in the order OpenMetrics recommends: # TYPE,
-// then # UNIT and # HELP if it has a unit and help. A name escaped with
-// dots or values may no longer end with its unit, as OpenMetrics requires
-// of a family with one, since they double underscores; it gets no # UNIT.
-func (f *family) appendOpenMetricsHeader(b []byte, n *nameSet, name string) []byte {
+// then # UNIT and # HELP if it has a unit and help. In OpenMetrics 1.0
+// (om2 == false), name is already the OpenMetrics family name (with one
+// _total stripped for counters), and a name escaped with dots or values
+// that no longer ends with its unit gets no # UNIT. In OpenMetrics 2.0
+// (om2 == true), # UNIT is preserved whenever the family has a unit.
+func (f *family) appendOpenMetricsHeader(b []byte, n *nameSet, name string, om2 bool) []byte {
 	b = append(b, "# TYPE "...)
 	b = n.appendName(b, name)
 	b = append(b, ' ')
 	b = append(b, f.kind.typeName()...)
 	b = append(b, '\n')
-	if f.unit != "" && strings.HasSuffix(omFamily(name, f.kind), "_"+f.unit) {
+	if f.unit != "" && (om2 || strings.HasSuffix(name, "_"+f.unit)) {
 		b = append(b, "# UNIT "...)
 		b = n.appendName(b, name)
 		b = append(b, ' ')
@@ -32,7 +34,7 @@ func (f *family) appendOpenMetricsHeader(b []byte, n *nameSet, name string) []by
 		b = append(b, ' ')
 		// Unlike the text format, OpenMetrics escapes quotes in help, as
 		// in label values.
-		b = appendLabelValue(b, f.validHelp)
+		b = appendLabelValue(b, strings.TrimRight(f.validHelp, "\r"))
 		b = append(b, '\n')
 	}
 	return b

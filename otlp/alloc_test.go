@@ -21,8 +21,11 @@ func TestEncodeAllocations(t *testing.T) {
 	}
 	r := allocRegistry(t)
 	e := mustExporter(t, r, Config{})
-	buf := e.AppendRequest(nil)
-	if n := testing.AllocsPerRun(100, func() { buf = e.AppendRequest(buf[:0]) }); n != 0 {
+	buf, err := e.AppendRequest(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := testing.AllocsPerRun(100, func() { buf, _ = e.AppendRequest(context.Background(), buf[:0]) }); n != 0 {
 		t.Errorf("AppendRequest: %v allocations, want 0", n)
 	}
 }
@@ -124,11 +127,14 @@ func BenchmarkEncode(b *testing.B) {
 		})
 		b.Run("OTLP"+tc.name, func(b *testing.B) {
 			e := mustExporter(b, tc.reg, Config{})
-			buf := e.AppendRequest(nil)
+			buf, err := e.AppendRequest(b.Context(), nil)
+			if err != nil {
+				b.Fatal(err)
+			}
 			b.SetBytes(int64(len(buf)))
 			b.ReportAllocs()
 			for b.Loop() {
-				buf = e.AppendRequest(buf[:0])
+				buf, _ = e.AppendRequest(context.Background(), buf[:0])
 			}
 		})
 	}
@@ -148,7 +154,7 @@ func BenchmarkExport(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			e := mustExporter(b, r, Config{
 				Compression: tc.compression,
-				Client:      &http.Client{Transport: &stubTransport{status: http.StatusOK}},
+				Transport:   &stubTransport{status: http.StatusOK},
 			})
 			ctx := b.Context()
 			b.ReportAllocs()

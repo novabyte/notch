@@ -7,11 +7,16 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/novabyte/notch/internal/link"
 )
 
 func TestGaugeVecFunc(t *testing.T) {
@@ -267,4 +272,172 @@ func TestVecFuncConflictAfterUnregister(t *testing.T) {
 	if _, err := a.GaugeVecFunc("g", "", []string{"k"}, set); err != nil {
 		t.Errorf("registering a's func again: %v", err)
 	}
+}
+
+func TestCollectNamedDoesNotWaitForOnCollect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := NewRegistry()
+		g := Must(r.Scope().Gauge("overload_signal", ""))
+		g.Set(42)
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		r.Scope().OnCollect(func(context.Context) {
+			close(entered)
+			<-release
+		})
+
+		scrapeDone := make(chan string, 1)
+		go func() {
+			scrapeDone <- scrape(r)
+		}()
+		<-entered
+
+		var got float64
+		var visited bool
+		v := &funcSeriesVisitor{
+			onSeries: func(f *link.Family, s *link.Series) {
+				if f.Name == "overload_signal" {
+					visited = true
+					got = s.Float
+				}
+			},
+		}
+		var lf link.Family
+		var ls link.Series
+		link.CollectNamed(t.Context(), r, func(name string) bool { return name == "overload_signal" }, v, &lf, &ls)
+		if !visited || got != 42 {
+			t.Fatalf("CollectNamed during blocked OnCollect: visited=%v got=%v, want true 42", visited, got)
+		}
+
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+		visited = false
+		link.CollectNamed(canceled, r, func(string) bool { return true }, v, &lf, &ls)
+		if visited {
+			t.Error("CollectNamed visited a series with a canceled context")
+		}
+
+		close(release)
+		if out := <-scrapeDone; !strings.Contains(out, "overload_signal 42\n") {
+			t.Errorf("full scrape output: %q", out)
+		}
+	})
+}
+
+type funcSeriesVisitor struct {
+	fam      *link.Family
+	onSeries func(*link.Family, *link.Series)
+}
+
+func (v *funcSeriesVisitor) Family(f *link.Family) { v.fam = f }
+func (v *funcSeriesVisitor) Series(s *link.Series) { v.onSeries(v.fam, s) }
+
+func TestCallbackPanicIsolation(t *testing.T) {
+	type panicRecord struct {
+		family string
+		value  any
+	}
+	var mu sync.Mutex
+	var records []panicRecord
+	r := NewRegistry(WithOnCallbackPanic(func(family string, recovered any) {
+		mu.Lock()
+		records = append(records, panicRecord{family: family, value: recovered})
+		mu.Unlock()
+	}))
+
+	s := r.Scope()
+	Must(s.Counter("good_total", "Good counter.")).Add(7)
+	s.OnCollect(func(context.Context) { panic("oncollect-boom") })
+	if _, err := s.CounterFunc("bad_counter_total", "Bad counter.", func(context.Context) float64 {
+		panic("counter-boom")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GaugeFunc("bad_gauge", "Bad gauge.", func(context.Context) float64 {
+		panic("gauge-boom")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CounterVecFunc("bad_cvec_total", "Bad cvec.", []string{"k"}, func(_ context.Context, v *Values) {
+		v.Set(1, "a")
+		panic("cvec-boom")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GaugeVecFunc("bad_gvec", "Bad gvec.", []string{"k"}, func(_ context.Context, v *Values) {
+		v.Set(2, "b")
+		panic("gvec-boom")
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out := scrape(r)
+	want := "# HELP good_total Good counter.\n# TYPE good_total counter\ngood_total 7\n"
+	if out != want {
+		t.Errorf("scrape with panicking callbacks:\ngot:\n%s\nwant:\n%s", out, want)
+	}
+	var st link.Stats
+	link.ReadStats(r, &st)
+	if st.CallbackPanics != 5 {
+		t.Errorf("CallbackPanics = %d, want 5", st.CallbackPanics)
+	}
+	if len(records) != 5 {
+		t.Fatalf("OnCallbackPanic records = %+v, want 5", records)
+	}
+
+	r2 := NewRegistry(WithOnCallbackPanic(func(string, any) { panic("handler-boom") }))
+	Must(r2.Scope().Gauge("ok", "")).Set(1)
+	if _, err := r2.Scope().GaugeFunc("bad", "", func(context.Context) float64 { panic("inner") }); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := scrape(r2), "# TYPE ok gauge\nok 1\n"; got != want {
+		t.Errorf("scrape with panicking handler: got %q, want %q", got, want)
+	}
+}
+
+func TestInvalidCounterCallbackSamples(t *testing.T) {
+	r := NewRegistry()
+	s := r.Scope()
+	if _, err := s.CounterFunc("neg_total", "Negative.", func(context.Context) float64 { return -1 }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CounterFunc("nan_total", "NaN.", func(context.Context) float64 { return math.NaN() }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CounterVecFunc("vec_total", "Vec.", []string{"k"}, func(_ context.Context, v *Values) {
+		if v.Set(-5, "neg") {
+			t.Error("Values.Set accepted negative counter value")
+		}
+		if v.Set(math.NaN(), "nan") {
+			t.Error("Values.Set accepted NaN counter value")
+		}
+		if !v.Set(3, "ok") {
+			t.Error("Values.Set rejected valid counter value")
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out := scrape(r)
+	want := "# HELP vec_total Vec.\n# TYPE vec_total counter\nvec_total{k=\"ok\"} 3\n"
+	if out != want {
+		t.Errorf("got:\n%s\nwant:\n%s", out, want)
+	}
+	var st link.Stats
+	link.ReadStats(r, &st)
+	if st.InvalidSamples != 4 {
+		t.Errorf("InvalidSamples = %d, want 4", st.InvalidSamples)
+	}
+}
+
+func TestScalarFuncClosureGCWithoutScrape(t *testing.T) {
+	r := NewRegistry()
+	freed := make(chan struct{})
+	unregister, err := r.Scope().GaugeFunc("held", "", heldFunc(freed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unregister()
+	waitFreed(t, freed, "unregistered GaugeFunc closure without an intervening scrape")
 }

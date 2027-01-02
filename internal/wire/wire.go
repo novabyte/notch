@@ -159,8 +159,10 @@ func CloseLong(b []byte, start int) []byte {
 		b[start-1] = byte(n >> 21)
 		return b
 	}
-	b = append(b, 0)
-	copy(b[start+1:], b[start:start+n])
-	binary.PutUvarint(b[start-4:], uint64(n))
+	var size [binary.MaxVarintLen64]byte
+	k := binary.PutUvarint(size[:], uint64(n))
+	b = append(b, size[:k-4]...)
+	copy(b[start+k-4:], b[start:start+n])
+	copy(b[start-4:], size[:k])
 	return b
 }

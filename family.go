@@ -461,7 +461,7 @@ func (f *family) newSeries(h uint64, cv, vv []string, fn func(context.Context) f
 // escaping, and the others are sliced from one new string.
 func ownValues(values []string, labels string) {
 	var stack [8]bool
-	escaped := stack[:0]
+	var escaped []bool
 	if len(values) <= len(stack) {
 		escaped = stack[:len(values)]
 	} else {

@@ -93,7 +93,7 @@ func TestRunConcurrent(t *testing.T) {
 		r := notch.NewRegistry()
 		notch.Must(r.Scope().Counter("c_total", "")).Inc()
 		rc := &receiver{ctype: protobufContentType}
-		e := mustExporter(t, r, Config{Client: &http.Client{Transport: memTransport{rc}}, Interval: interval, ExportAtStart: true})
+		e := mustExporter(t, r, Config{Transport: memTransport{rc}, Interval: interval, ExportAtStart: true})
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
 		go func() { done <- e.Run(ctx, nil) }()
@@ -128,7 +128,7 @@ func TestShutdownCancelsRun(t *testing.T) {
 		r := notch.NewRegistry()
 		notch.Must(r.Scope().Counter("c_total", "")).Inc()
 		rc := &receiver{ctype: protobufContentType, status: http.StatusServiceUnavailable, retry: "3600"}
-		e := mustExporter(t, r, Config{Client: &http.Client{Transport: memTransport{rc}}, Interval: 2 * time.Hour, Timeout: 2 * time.Hour, ExportAtStart: true})
+		e := mustExporter(t, r, Config{Transport: memTransport{rc}, Interval: 2 * time.Hour, Timeout: 2 * time.Hour, ExportAtStart: true})
 		done, errs := runExporter(t, e)
 		synctest.Wait()
 		if n := rc.count(); n != 1 {
@@ -164,7 +164,7 @@ func TestShutdownWaitsForExport(t *testing.T) {
 		r := notch.NewRegistry()
 		notch.Must(r.Scope().Counter("c_total", "")).Inc()
 		rc := &receiver{ctype: protobufContentType}
-		e := mustExporter(t, r, Config{Client: &http.Client{Transport: memTransport{rc}}})
+		e := mustExporter(t, r, Config{Transport: memTransport{rc}})
 		e.sem <- struct{}{}
 		exported := make(chan error, 1)
 		go func() { exported <- e.Export(t.Context()) }()
@@ -239,7 +239,7 @@ func TestExportAtStart(t *testing.T) {
 			at = append(at, time.Now())
 			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
 		})
-		e := mustExporter(t, r, Config{Client: &http.Client{Transport: tr}, Interval: interval})
+		e := mustExporter(t, r, Config{Transport: tr, Interval: interval})
 		start := time.Now()
 		done, _ := runExporter(t, e)
 		time.Sleep(interval + time.Second)
@@ -266,7 +266,7 @@ type slowReceiver struct {
 func (rc *slowReceiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b, _ := io.ReadAll(r.Body)
 	var v int64
-	if _, err := fmt.Sscanf(decodeRequest(rc.t, b).metrics[0].points[0].value, "int %d", &v); err != nil {
+	if _, err := fmt.Sscanf(decodeBody(rc.t, r.Header, b).metrics[0].points[0].value, "int %d", &v); err != nil {
 		rc.t.Error(err)
 	}
 	rc.mu.Lock()
@@ -296,7 +296,7 @@ func TestShutdownRunInFlight(t *testing.T) {
 				r := notch.NewRegistry()
 				notch.Must(r.Scope().Counter("c_total", "")).Add(10)
 				rc := &slowReceiver{t: t, delay: 5 * time.Second}
-				e := mustExporter(t, r, Config{Client: &http.Client{Transport: memTransport{rc}}, Interval: time.Hour, ExportAtStart: true})
+				e := mustExporter(t, r, Config{Transport: memTransport{rc}, Interval: time.Hour, ExportAtStart: true})
 				done, errs := runExporter(t, e)
 				synctest.Wait()
 				ctx, cancel := context.WithTimeout(t.Context(), tc.timeout)
@@ -362,24 +362,77 @@ func TestNoRedirects(t *testing.T) {
 	}
 }
 
-// TestRunWarning checks that Run passes a warning of an endpoint that
-// accepted every data point to onError, which Export doesn't return.
+// TestRunWarning checks that a 2xx warning without rejected data points
+// is delivered to Config.OnWarning without failing Export or Run.
 func TestRunWarning(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := notch.NewRegistry()
 		notch.Must(r.Scope().Counter("c_total", "")).Inc()
 		rc := &receiver{ctype: protobufContentType, body: encodeResponse(0, "slow down")}
-		e := mustExporter(t, r, Config{Client: &http.Client{Transport: memTransport{rc}}, Interval: time.Hour, ExportAtStart: true})
+		warns := make(chan string, 4)
+		e := mustExporter(t, r, Config{
+			Transport:     memTransport{rc},
+			Interval:      time.Hour,
+			ExportAtStart: true,
+			OnWarning:     func(msg string) { warns <- msg },
+		})
 		if err := e.Export(t.Context()); err != nil {
 			t.Errorf("Export: %v", err)
+		}
+		if got := <-warns; got != "slow down" {
+			t.Errorf("Export warning = %q, want %q", got, "slow down")
 		}
 		errs := make(chan error, 1)
 		ctx, cancel := context.WithCancel(t.Context())
 		go e.Run(ctx, func(err error) { errs <- err })
-		if ps, ok := errors.AsType[*PartialSuccessError](<-errs); !ok || *ps != (PartialSuccessError{Message: "slow down"}) {
-			t.Errorf("Run passed on %v, want the warning", ps)
+		if got := <-warns; got != "slow down" {
+			t.Errorf("Run warning = %q, want %q", got, "slow down")
 		}
 		cancel()
 		synctest.Wait()
+		if len(errs) != 0 {
+			t.Errorf("Run reported unexpected error: %v", <-errs)
+		}
+	})
+}
+
+func TestConcurrentShutdownWaitsForFirst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := notch.NewRegistry()
+		notch.Must(r.Scope().Counter("c_total", "")).Inc()
+		started, release := make(chan struct{}), make(chan struct{})
+		tr := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			close(started)
+			<-release
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
+		})
+		e := mustExporter(t, r, Config{Transport: tr})
+		firstDone := make(chan error, 1)
+		go func() { firstDone <- e.Shutdown(t.Context()) }()
+		<-started
+
+		secondDone := make(chan error, 1)
+		go func() { secondDone <- e.Shutdown(t.Context()) }()
+		synctest.Wait()
+
+		select {
+		case err := <-secondDone:
+			t.Fatalf("second Shutdown returned early with %v before first finished", err)
+		default:
+		}
+
+		cctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := e.Shutdown(cctx); !errors.Is(err, context.Canceled) {
+			t.Errorf("canceled concurrent Shutdown = %v, want context.Canceled", err)
+		}
+
+		close(release)
+		if err := <-firstDone; err != nil {
+			t.Errorf("first Shutdown: %v", err)
+		}
+		if err := <-secondDone; !errors.Is(err, ErrShutdown) {
+			t.Errorf("second Shutdown = %v, want ErrShutdown", err)
+		}
 	})
 }

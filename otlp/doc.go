@@ -30,8 +30,8 @@
 // or the uncompressed request exceeds Config.MaxRequestSize. They send
 // no partial request. Cancellation is cooperative: a callback already
 // running must return before collection can stop. The size limit applies
-// to the request, not all memory used by a scrape. AppendRequest always
-// appends the complete request.
+// to the request, not all memory used by a scrape. AppendRequest also
+// honors context cancellation.
 //
 // # Metrics
 //
@@ -41,8 +41,10 @@
 // funcs gauges, and histograms explicit bucket histograms, or exponential
 // histograms if they have native buckets (see notch.WithNativeBuckets),
 // without their classic buckets, since an OTLP metric has one type. An
-// exponential histogram's count includes its observations of NaN, as
-// Prometheus counts them, though OTLP says it's the count of its buckets.
+// exponential histogram's count equals the sum of its finite positive,
+// negative and zero buckets (excluding NaN and infinite observations, which
+// OTLP exponential buckets cannot represent). A histogram's optional sum is
+// omitted when its count is zero or its sum is non-finite.
 // Exemplars (see notch.WithExemplars) go with their data points. A unit
 // (see notch.WithUnit) is sent in UCUM, such as s for seconds, when
 // Prometheus' OTLP translation maps it back, and otherwise as a UCUM

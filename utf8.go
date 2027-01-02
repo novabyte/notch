@@ -66,20 +66,6 @@ func (e escaping) String() string {
 	return "underscores"
 }
 
-// parseEscaping returns the scheme of an escaping parameter, and the
-// default one if it's empty or unknown, as in the Prometheus Go client.
-func parseEscaping(s string) escaping {
-	switch s {
-	case "dots":
-		return escapeDots
-	case "values":
-		return escapeValues
-	case "allow-utf-8":
-		return escapeNone
-	}
-	return escapeUnderscores
-}
-
 // utf8ContentTypes are the media types a registry with UTF-8 names
 // responds with, by format, version (for the text format 0.0.4 or 1.0.0,
 // for OpenMetrics 2.0 2.0.0 or 2.0.0-rc) and escaping scheme.
@@ -87,10 +73,10 @@ var utf8ContentTypes = func() (t [numFormats][2][numEscapings]string) {
 	for f := range numFormats {
 		for v := range 2 {
 			ct := f.contentType()
-			if f == formatText && v == 1 {
+			if f == FormatText && v == 1 {
 				ct = strings.Replace(ct, "version=0.0.4", "version=1.0.0", 1)
 			}
-			if f == formatOpenMetrics2 && v == 1 {
+			if f == FormatOpenMetrics2 && v == 1 {
 				ct = openMetrics2RCContentType
 			}
 			for e := range numEscapings {
@@ -100,32 +86,6 @@ var utf8ContentTypes = func() (t [numFormats][2][numEscapings]string) {
 	}
 	return t
 }()
-
-// negotiateNames returns the escaping scheme and the media type of the
-// response in format f of a registry with UTF-8 names, for the parameters
-// of the Accept entry that picked f. The text format's version is 1.0.0
-// if the entry asked for it, and OpenMetrics 2.0's the version it asked
-// for. OpenMetrics 2.0 is UTF-8 native, so an entry for it without a known
-// scheme gets quoted names, as in the Prometheus Go client.
-func negotiateNames(f format, params string) (escaping, string) {
-	p := mediaParam(params, "escaping")
-	esc := parseEscaping(p)
-	v := 0
-	switch f {
-	case formatText:
-		if mediaParam(params, "version") == "1.0.0" {
-			v = 1
-		}
-	case formatOpenMetrics2:
-		if esc == escapeUnderscores && p != "underscores" {
-			esc = escapeNone
-		}
-		if openMetrics2RC(params) {
-			v = 1
-		}
-	}
-	return esc, utf8ContentTypes[f][v][esc]
-}
 
 // validUTF8Name reports whether name is a valid metric or label name of a
 // registry with UTF-8 names: valid UTF-8, not empty, and without control
@@ -229,6 +189,9 @@ type nameSet struct {
 	// quotes and escaped as label values are; otherwise it's classic or
 	// escaped.
 	name string
+	// omName is omFamily(name, f.kind), precomputed for OpenMetrics 1.0
+	// _created samples.
+	omName string
 	// labelNames are the escaped label names, if any of them isn't
 	// classic and the scheme escapes them; series' label pairs are
 	// rendered with them on scrape rather than taken from their labels.
@@ -245,11 +208,11 @@ type nameSet struct {
 
 // header returns the metadata lines of the names n in the format fm, one
 // of the text formats.
-func (n *nameSet) header(fm format) []byte {
+func (n *nameSet) header(fm Format) []byte {
 	switch fm {
-	case formatOpenMetrics:
+	case FormatOpenMetrics:
 		return n.headers[n.omStart:n.omEnd]
-	case formatOpenMetrics2:
+	case FormatOpenMetrics2:
 		return n.headers[n.om2Start:n.om2End]
 	}
 	return n.headers[:n.omStart]
@@ -324,7 +287,8 @@ func (f *family) setNames() {
 // setNameSet sets n to the names of f with the metric name name, quoted
 // if quoted is set, and the label names labelNames.
 func (f *family) setNameSet(n *nameSet, name string, quoted bool, labelNames []string) {
-	*n = nameSet{name: name, quoted: quoted, labelNames: labelNames}
+	family := omFamily(name, f.kind)
+	*n = nameSet{name: name, omName: family, quoted: quoted, labelNames: labelNames}
 	var h []byte
 	if f.help != "" {
 		h = append(h, "# HELP "...)
@@ -339,13 +303,13 @@ func (f *family) setNameSet(n *nameSet, name string, quoted bool, labelNames []s
 	h = append(h, f.kind.typeName()...)
 	h = append(h, '\n')
 	n.omStart = uint32(len(h))
-	family := omFamily(name, f.kind)
-	h = f.appendOpenMetricsHeader(h, n, family)
+	h = f.appendOpenMetricsHeader(h, n, family, false)
 	n.omEnd = uint32(len(h))
-	// OpenMetrics 2.0 writes 1.0's lines but for counters.
+	// OpenMetrics 2.0 shares 1.0's header unless the family name differs
+	// (counters) or 1.0 dropped # UNIT due to escaping.
 	n.om2Start, n.om2End = n.omStart, n.omEnd
-	if family != name {
-		h = f.appendOpenMetricsHeader(h, n, name)
+	if family != name || (f.unit != "" && !strings.HasSuffix(family, "_"+f.unit)) {
+		h = f.appendOpenMetricsHeader(h, n, name, true)
 		n.om2Start, n.om2End = n.omEnd, uint32(len(h))
 	}
 	n.headers = slices.Clip(h)

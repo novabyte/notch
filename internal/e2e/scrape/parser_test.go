@@ -123,7 +123,7 @@ func decodeOpenMetrics2(t *testing.T, r *notch.Registry, accept, version string)
 	req := httptest.NewRequest("GET", "/metrics", nil)
 	req.Header.Set("Accept", accept)
 	w := httptest.NewRecorder()
-	r.Handler(notch.WithOpenMetrics2()).ServeHTTP(w, req)
+	r.Handler(notch.WithFormats(notch.FormatText, notch.FormatOpenMetrics, notch.FormatProtobuf, notch.FormatOpenMetrics2)).ServeHTTP(w, req)
 	ct, body := w.Header().Get("Content-Type"), w.Body.Bytes()
 	f := expfmt.Format(ct)
 	if f.FormatType() != expfmt.TypeOpenMetrics || f.Version() != version {

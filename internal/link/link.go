@@ -161,6 +161,9 @@ type Stats struct {
 	// ReadStats, and ScrapeTime adds up their durations.
 	Scrapes    uint64
 	ScrapeTime time.Duration
+	// ScrapesRejected counts HTTP scrape requests rejected with 503 because
+	// WithMaxRequestsInFlight was reached.
+	ScrapesRejected uint64
 	// CallbackPanics counts isolated panics in OnCollect, CounterFunc,
 	// GaugeFunc, CounterVecFunc and GaugeVecFunc callbacks.
 	CallbackPanics uint64
