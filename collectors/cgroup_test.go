@@ -314,12 +314,6 @@ func TestCgroupCollector(t *testing.T) {
 	if got := vals.value(t, "cgroup_memory_usage_bytes"); got != 104857600 {
 		t.Errorf("after garbage, cgroup_memory_usage_bytes = %v, want the last value", got)
 	}
-	if got := vals.value(t, `notch_collector_read_errors_total{collector="cgroup",source="memory_current"}`); got != 1 {
-		t.Errorf("memory_current read errors = %v, want 1", got)
-	}
-	if got := vals.value(t, `notch_collector_read_errors_total{collector="cgroup",source="pressure_memory"}`); got < 1 {
-		t.Errorf("pressure_memory read errors = %v, want >= 1", got)
-	}
 }
 
 // checkCgroupNoStart checks that the cgroup's counters have no start time
@@ -434,9 +428,6 @@ func TestCgroupUnreadableAncestorLimitAndProbeRetention(t *testing.T) {
 	if _, ok := vals["cgroup_memory_limit_bytes"]; ok {
 		t.Error("cgroup_memory_limit_bytes registered despite corrupt ancestor limit")
 	}
-	if got := vals.value(t, `notch_collector_read_errors_total{collector="cgroup",source="memory_max"}`); got != 1 {
-		t.Errorf("memory_max read errors = %v, want 1", got)
-	}
 	if got := vals.value(t, "cgroup_memory_usage_bytes"); got != 4096 {
 		t.Errorf("cgroup_memory_usage_bytes = %v, want 4096 retained from initial probe", got)
 	}
@@ -486,17 +477,25 @@ func TestCgroupParseErrorsAndReadLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = scrapeSamples(t, r)
-	// Corrupt files on subsequent scrape: parse failures must increment read errors.
+	// Corrupt files on subsequent scrape: parse failures must retain previous values.
 	collectorWriteFiles(t, dir, map[string]string{
 		"cpu.stat":      "usage_usec bad\n",
 		"memory.events": "other 1\n",
 		"cpu.pressure":  "garbage\n",
 	})
 	vals := scrapeSamples(t, r)
-	for _, src := range []string{"cpu_stat", "memory_events", "pressure_cpu"} {
-		k := `notch_collector_read_errors_total{collector="cgroup",source="` + src + `"}`
-		if got := vals.value(t, k); got != 1 {
-			t.Errorf("%s = %v, want 1", k, got)
+	for _, tc := range []struct {
+		name string
+		want float64
+	}{
+		{"cgroup_cpu_usage_seconds_total", 0.001},
+		{"cgroup_cpu_periods_total", 10},
+		{"cgroup_memory_oom_kills_total", 2},
+		{"cgroup_pressure_cpu_waiting_seconds_total", 0.0001},
+		{"cgroup_pressure_cpu_stalled_seconds_total", 0.00005},
+	} {
+		if got := vals.value(t, tc.name); got != tc.want {
+			t.Errorf("%s = %v, want retained %v", tc.name, got, tc.want)
 		}
 	}
 	// Oversized file must fail readFileLimit without unbounded allocation.

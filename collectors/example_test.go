@@ -55,7 +55,7 @@ func ExampleRegisterGoRuntimeMetrics() {
 func ExampleRegisterProcess() {
 	reg := notch.NewRegistry()
 	for _, register := range []func(*notch.Scope) error{
-		func(s *notch.Scope) error { return collectors.RegisterGo(s) },
+		collectors.RegisterGo,
 		collectors.RegisterProcess,
 		collectors.RegisterCgroup,
 	} {

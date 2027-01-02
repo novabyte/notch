@@ -5,11 +5,27 @@ package collectors
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"os"
+	"runtime"
 	"syscall"
 	"time"
 	"unsafe"
+
+	"github.com/novabyte/notch"
+	"github.com/novabyte/notch/internal/link"
+)
+
+// Help texts of the process metrics, the same as the Prometheus clients.
+const (
+	helpProcessCPU      = "Total user and system CPU time spent in seconds."
+	helpProcessOpenFds  = "Number of open file descriptors."
+	helpProcessMaxFds   = "Maximum number of open file descriptors."
+	helpProcessVirtual  = "Virtual memory size in bytes."
+	helpProcessVirtMax  = "Maximum amount of virtual memory available in bytes."
+	helpProcessResident = "Resident memory size in bytes."
+	helpProcessStart    = "Start time of the process since unix epoch in seconds."
 )
 
 // clockTicks is the USER_HZ of /proc times: 100 on every Linux
@@ -32,99 +48,103 @@ const (
 // descriptor table.
 var errFdDirSelf = errors.New("notch: the directory doesn't list the descriptor that reads it")
 
-// processReader reads /proc/self/stat, the open descriptors and the
-// descriptor and address space limits.
-type processReader struct {
+// processCollector reads /proc/self/stat, the open descriptors and the
+// descriptor and address space limits. A metric isn't registered if it can't
+// be read when the collector is registered.
+type processCollector struct {
 	stat, dirents []byte
 	pageSize      uint64
 	// statFds is set if the size stat reports for /proc/self/fd is the
 	// number of open descriptors, as since Linux 6.2.
 	statFds bool
+
+	cpu                      *notch.FloatCounter
+	virtual, resident        *notch.Gauge
+	openFds, maxFds, virtMax *notch.Gauge
 }
 
-func newProcessReader() processReader {
-	r := processReader{
+func newProcessCollector() *processCollector {
+	c := &processCollector{
 		pageSize: uint64(os.Getpagesize()),
 	}
 	var sfs syscall.Statfs_t
-	var st1, st2 syscall.Stat_t
-	if statfsRetry("/proc/self/fd", &sfs) == nil && sfs.Type == procSuperMagic &&
-		statRetry("/proc/self/fd", &st1) == nil && st1.Size > 0 {
-		// Cross-check against directory count once so a non-count size is never
-		// mistaken for open FDs.
-		if n, err := r.countFdDir("/proc/self/fd"); err == nil && n > 0 &&
-			statRetry("/proc/self/fd", &st2) == nil && fdStatMatches(st1.Size, st2.Size, n) {
-			r.statFds = true
-		}
+	var st syscall.Stat_t
+	if syscall.Statfs("/proc/self/fd", &sfs) == nil && sfs.Type == procSuperMagic &&
+		syscall.Stat("/proc/self/fd", &st) == nil && st.Size > 0 {
+		c.statFds = true
 	}
-	return r
+	return c
 }
 
-func fdStatMatches(before, after int64, count int) bool {
-	if before <= 0 || after <= 0 || count <= 0 {
-		return false
-	}
-	lo, hi := min(before, after), max(before, after)
-	c := int64(count)
-	return c >= lo-2 && c <= hi+2
+func registerProcess(register link.Registrar) (update func(), err error) {
+	return newProcessCollector().register(register)
 }
 
-func statfsRetry(path string, st *syscall.Statfs_t) error {
-	for {
-		err := syscall.Statfs(path, st)
-		if err != syscall.EINTR {
-			return err
-		}
+func (c *processCollector) register(register link.Registrar) (update func(), err error) {
+	// The counters start when the process did.
+	start, fromSystem := processStartTime()
+	p := plan{start: start}
+	var startGauge *notch.Gauge
+	if fromSystem {
+		p.gauge(&startGauge, "process_start_time_seconds", helpProcessStart)
 	}
+	if _, ok := c.readStat(); ok {
+		p.floatCounter(&c.cpu, "process_cpu_seconds_total", helpProcessCPU)
+		p.gauge(&c.virtual, "process_virtual_memory_bytes", helpProcessVirtual)
+		p.gauge(&c.resident, "process_resident_memory_bytes", helpProcessResident)
+	}
+	var lim syscall.Rlimit
+	hasMaxFds := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim) == nil
+	if hasMaxFds {
+		p.gauge(&c.maxFds, "process_max_fds", helpProcessMaxFds)
+	}
+	if syscall.Getrlimit(syscall.RLIMIT_AS, &lim) == nil {
+		p.gauge(&c.virtMax, "process_virtual_memory_max_bytes", helpProcessVirtMax)
+	}
+	if _, err := c.readOpenFds(); err == nil || (err == syscall.EMFILE && hasMaxFds) {
+		p.gauge(&c.openFds, "process_open_fds", helpProcessOpenFds)
+	}
+	if len(p.metrics) == 0 {
+		return nil, fmt.Errorf("notch: process collector on %s: no process metrics readable: %w", runtime.GOOS, errors.ErrUnsupported)
+	}
+	if err := p.register(register); err != nil {
+		return nil, err
+	}
+	if startGauge != nil {
+		startGauge.Set(startSeconds(start))
+	}
+	return c.update, nil
 }
 
-func statRetry(path string, st *syscall.Stat_t) error {
-	for {
-		err := syscall.Stat(path, st)
-		if err != syscall.EINTR {
-			return err
+func (c *processCollector) update() {
+	if c.cpu != nil {
+		if st, ok := c.readStat(); ok {
+			link.SetFloatCounter(c.cpu, float64(st.utime+st.stime)/clockTicks)
+			c.virtual.Set(float64(st.vsize))
+			c.resident.Set(float64(st.rss * c.pageSize))
 		}
 	}
-}
-
-func (r *processReader) read(s *processSample, want processFields) (has processFields) {
-	if want&(processCPU|processMemory) != 0 {
-		if st, ok := r.readStat(); ok {
-			s.cpu = float64(st.utime+st.stime) / clockTicks
-			s.virtual = float64(st.vsize)
-			s.resident = float64(st.rss * r.pageSize)
-			has |= processCPU | processMemory
-		}
+	var lim syscall.Rlimit
+	var maxFds float64
+	hasMaxFds := false
+	if c.maxFds != nil && syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim) == nil {
+		maxFds = rlimitValue(lim.Cur)
+		c.maxFds.Set(maxFds)
+		hasMaxFds = true
 	}
-	has |= readRlimits(s, want)
-	if want&processOpenFds != 0 {
-		switch n, err := r.openFds(); {
+	if c.virtMax != nil && syscall.Getrlimit(syscall.RLIMIT_AS, &lim) == nil {
+		c.virtMax.Set(rlimitValue(lim.Cur))
+	}
+	if c.openFds != nil {
+		switch n, err := c.readOpenFds(); {
 		case err == nil:
-			s.openFds = float64(n)
-			has |= processOpenFds
-		case err == syscall.EMFILE && has&processMaxFds != 0:
+			c.openFds.Set(float64(n))
+		case err == syscall.EMFILE && hasMaxFds:
 			// This process hit its own RLIMIT_NOFILE; system-wide ENFILE does
 			// not imply this process exhausted process_max_fds.
-			s.openFds = s.maxFds
-			has |= processOpenFds
+			c.openFds.Set(maxFds)
 		}
 	}
-	return has
-}
-
-// readRlimits reads the soft limits of the descriptors and of the address
-// space into s, those of want it can read.
-func readRlimits(s *processSample, want processFields) (has processFields) {
-	var lim syscall.Rlimit
-	if want&processMaxFds != 0 && syscall.Getrlimit(syscall.RLIMIT_NOFILE, &lim) == nil {
-		s.maxFds = rlimitValue(lim.Cur)
-		has |= processMaxFds
-	}
-	if want&processVirtMax != 0 && syscall.Getrlimit(syscall.RLIMIT_AS, &lim) == nil {
-		s.virtMax = rlimitValue(lim.Cur)
-		has |= processVirtMax
-	}
-	return has
 }
 
 // openDir opens dir read-only, retrying on EINTR.
@@ -137,43 +157,43 @@ func openDir(dir string) (int, error) {
 	}
 }
 
-func (r *processReader) readStat() (procStat, bool) {
+func (c *processCollector) readStat() (procStat, bool) {
 	var err error
-	if r.stat, err = readFile("/proc/self/stat", r.stat); err != nil {
+	if c.stat, err = readFile("/proc/self/stat", c.stat); err != nil {
 		return procStat{}, false
 	}
-	return parseProcStat(r.stat)
+	return parseProcStat(c.stat)
 }
 
-// openFds returns the number of open descriptors.
-func (r *processReader) openFds() (int, error) {
-	if !r.statFds {
-		return r.countFdDir("/proc/self/fd")
+// readOpenFds returns the number of open descriptors.
+func (c *processCollector) readOpenFds() (int, error) {
+	if !c.statFds {
+		return c.countFdDir("/proc/self/fd")
 	}
 	var st syscall.Stat_t
-	if err := statRetry("/proc/self/fd", &st); err != nil {
+	if err := syscall.Stat("/proc/self/fd", &st); err != nil {
 		return 0, err
 	}
 	if st.Size <= 0 {
-		return r.countFdDir("/proc/self/fd")
+		return c.countFdDir("/proc/self/fd")
 	}
 	return int(st.Size), nil
 }
 
 // countFdDir returns the number of descriptors the directory dir lists,
 // such as /proc/self/fd, without the one that reads it.
-func (r *processReader) countFdDir(dir string) (int, error) {
+func (c *processCollector) countFdDir(dir string) (int, error) {
 	fd, err := openDir(dir)
 	if err != nil {
 		return 0, err
 	}
 	defer syscall.Close(fd)
-	if r.dirents == nil {
-		r.dirents = make([]byte, 16<<10)
+	if c.dirents == nil {
+		c.dirents = make([]byte, 16<<10)
 	}
 	n, sawSelf := 0, false
 	for {
-		m, err := syscall.ReadDirent(fd, r.dirents)
+		m, err := syscall.ReadDirent(fd, c.dirents)
 		if err == syscall.EINTR {
 			continue
 		}
@@ -183,7 +203,7 @@ func (r *processReader) countFdDir(dir string) (int, error) {
 		if m <= 0 {
 			break
 		}
-		k, self := countFdDirents(r.dirents[:m], direntReclen, direntName, fd)
+		k, self := countFdDirents(c.dirents[:m], direntReclen, direntName, fd)
 		n += k
 		sawSelf = sawSelf || self
 	}
@@ -191,6 +211,14 @@ func (r *processReader) countFdDir(dir string) (int, error) {
 		return 0, errFdDirSelf
 	}
 	return n, nil
+}
+
+// startSeconds returns t, a process start in whole microseconds, as the
+// float64 nearest to it in seconds, which a parser also reads from the
+// counters' _created samples. Unix microseconds are exact in a float64
+// until 2255, so the division rounds once.
+func startSeconds(t time.Time) float64 {
+	return float64(t.UnixMicro()) / 1e6
 }
 
 // bootTime returns the btime of /proc/stat, when the system booted in Unix

@@ -36,12 +36,11 @@ import (
 // descriptor that reads it, and when the process itself has no
 // descriptor left to read it with (EMFILE), process_open_fds is
 // process_max_fds, since the process limit is reached. Any other value that
-// can't be read during a scrape keeps its previous value and increments
-// notch_collector_read_errors_total, such as the CPU time and memory sizes
-// on Linux, which need a descriptor to read /proc/self/stat. If none of the
-// process metrics can be read on the current platform, RegisterProcess
-// returns an error wrapping errors.ErrUnsupported. Registering the collector
-// again in the same scope does nothing.
+// can't be read during a scrape keeps its previous value, such as the CPU
+// time and memory sizes on Linux, which need a descriptor to read
+// /proc/self/stat. If none of the process metrics can be read on the current
+// platform, RegisterProcess returns an error wrapping errors.ErrUnsupported.
+// Registering the collector again in the same scope does nothing.
 func RegisterProcess(s *notch.Scope) error {
 	_, err := link.AddCollector(s, "process", nil, registerProcess)
 	return err

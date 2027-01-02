@@ -17,7 +17,7 @@ import (
 // is returned immediately.
 func RegisterDefaults(s *notch.Scope) error {
 	for _, fn := range [...]func(*notch.Scope) error{
-		func(s *notch.Scope) error { return RegisterGo(s) },
+		RegisterGo,
 		RegisterProcess,
 		RegisterCgroup,
 		RegisterBuildInfo,

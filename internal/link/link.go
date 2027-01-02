@@ -101,12 +101,6 @@ var (
 	// zero scope is an error wrapping notch.ErrInvalid.
 	AddCollector func(scope any, name string, owner any, build func(register Registrar) (update func(), err error)) (remove func(), err error)
 
-	// ExtendCollector adds or incrementally extends a stateless collector
-	// named name in scope. On the first call for name in scope, existing is
-	// nil; on subsequent calls, existing is the state returned by the prior
-	// call. build runs serialized against scrapes of the collector.
-	ExtendCollector func(scope any, name string, build func(existing any, register Registrar) (state any, update func(), err error)) error
-
 	// Register registers specs in scope, a *notch.Scope, as its
 	// constructors would one at a time, but all or none: if one of them
 	// can't be registered, none is. It returns their handles in order, as

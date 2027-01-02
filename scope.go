@@ -190,7 +190,6 @@ func (s *Scope) series(f *family, fn func(context.Context) float64) (ser *series
 // collector is a collector added to a registry (see addCollector).
 type collector struct {
 	owner any
-	state any
 	hook  *hook
 	// owned holds the series without variable labels the collector's
 	// registration created, and views the families with variable labels
@@ -257,90 +256,6 @@ func (s *Scope) addCollector(name string, owner any, build func(link.Registrar) 
 		r.mu.Unlock()
 	}
 	return func() { r.removeCollector(key, c) }, nil
-}
-
-// extendCollector adds or incrementally extends a collector in scope. See
-// link.ExtendCollector.
-func (s *Scope) extendCollector(name string, build func(any, link.Registrar) (any, func(), error)) error {
-	r := s.reg
-	if r.discard {
-		return nil
-	}
-	key := s.key(name)
-	r.addMu.Lock()
-	defer r.addMu.Unlock()
-	c, exists := r.collectors[key]
-	if !exists {
-		c = &collector{}
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	prevOwned, prevViews, prevFams := len(c.owned), len(c.views), len(c.families)
-	added := false
-	defer func() {
-		if !added {
-			for _, ser := range c.owned[prevOwned:] {
-				ser.fam.deleteOwn(ser)
-			}
-			c.owned = c.owned[:prevOwned]
-			c.views = c.views[:prevViews]
-			c.families = c.families[:prevFams]
-		}
-	}()
-	state, update, err := build(c.state, func(ms []link.Metric) ([]any, error) {
-		return s.register(ms, c)
-	})
-	if err != nil {
-		return err
-	}
-	c.state = state
-	if exists && len(c.owned) == prevOwned && len(c.views) == prevViews {
-		added = true
-		return nil
-	}
-	if update != nil {
-		update()
-	}
-	for _, ser := range c.owned[prevOwned:] {
-		ser.set(flagHidden, false)
-	}
-	added = true
-	if !exists {
-		r.collectors[key] = c
-		if update != nil {
-			c.hook = &hook{
-				update: func() {
-					c.runUpdate(update)
-				},
-				families: slices.Clone(c.families),
-			}
-			r.mu.Lock()
-			r.hooks = append(r.hooks, c.hook)
-			r.mu.Unlock()
-		}
-		return nil
-	}
-	if update != nil {
-		newHook := &hook{
-			update: func() {
-				c.runUpdate(update)
-			},
-			families: slices.Clone(c.families),
-		}
-		r.mu.Lock()
-		if c.hook == nil {
-			r.hooks = append(r.hooks, newHook)
-		} else if i := slices.Index(r.hooks, c.hook); i >= 0 {
-			next := slices.Clone(r.hooks)
-			next[i] = newHook
-			r.hooks = next
-		} else {
-			r.hooks = append(r.hooks, newHook)
-		}
-		c.hook = newHook
-		r.mu.Unlock()
-	}
-	return nil
 }
 
 func (c *collector) runUpdate(update func()) {

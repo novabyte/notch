@@ -59,18 +59,6 @@ func (p *plan) counterVec(dst **notch.CounterVec, name, help string, labelNames 
 	p.add(dst, link.Metric{Kind: link.Counter, Name: name, Help: help, LabelNames: labelNames, NoStart: p.noStart})
 }
 
-// readErrors registers the shared collector source health counter vector
-// notch_collector_read_errors_total{collector,source} with consistent identity
-// across collectors that share a scope.
-func (p *plan) readErrors(dst **notch.CounterVec) {
-	p.add(dst, link.Metric{
-		Kind:       link.Counter,
-		Name:       "notch_collector_read_errors_total",
-		Help:       "Number of collector source read or parse errors.",
-		LabelNames: []string{"collector", "source"},
-	})
-}
-
 // unitOf returns the unit a metric's name ends with, before _total for
 // counters, if it's one of the base units collectors use: seconds or
 // bytes.

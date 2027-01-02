@@ -191,7 +191,7 @@ func TestGoRuntimeMetrics(t *testing.T) {
 	r := notch.NewRegistry()
 	for _, register := range []func(*notch.Scope) error{
 		func(s *notch.Scope) error { return RegisterGoRuntimeMetrics(s) },
-		func(s *notch.Scope) error { return RegisterGo(s) },
+		RegisterGo,
 		func(s *notch.Scope) error { return RegisterGoRuntimeMetrics(s) },
 	} {
 		if err := register(r.Scope()); err != nil {
@@ -312,7 +312,7 @@ func checkGoBounds(t *testing.T, name string, bounds []float64, metric string) {
 // after enough garbage collections to fill the runtime's pause history, as
 // in a long-running process.
 func BenchmarkGoCollector(b *testing.B) {
-	benchmarkGo(b, func(s *notch.Scope) error { return RegisterGo(s) })
+	benchmarkGo(b, RegisterGo)
 }
 
 // BenchmarkGoRuntimeMetrics scrapes RegisterGo's and
@@ -320,20 +320,29 @@ func BenchmarkGoCollector(b *testing.B) {
 // before RegisterGo's default became smaller.
 func BenchmarkGoRuntimeMetrics(b *testing.B) {
 	benchmarkGo(b,
-		func(s *notch.Scope) error { return RegisterGo(s) },
+		RegisterGo,
 		func(s *notch.Scope) error { return RegisterGoRuntimeMetrics(s) },
 	)
 }
 
 func TestGoSelectiveRuntimeMetrics(t *testing.T) {
-	t.Run("RegisterGoWithSpecificMetric", func(t *testing.T) {
+	t.Run("SpecificMetrics", func(t *testing.T) {
 		r := notch.NewRegistry()
-		if err := RegisterGo(r.Scope(), WithRuntimeMetrics("/sched/latencies:seconds")); err != nil {
+		if err := RegisterDefaults(r.Scope()); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(scrape(r), "go_sched_latencies_seconds") {
+			t.Fatal("RegisterDefaults should not register go_sched_latencies_seconds by default")
+		}
+		if err := RegisterGoRuntimeMetrics(r.Scope(), "/sched/latencies:seconds", "/gc/heap/live:bytes"); err != nil {
 			t.Fatal(err)
 		}
 		fams := scrapedFamilies(scrape(r))
 		if _, ok := fams["go_sched_latencies_seconds"]; !ok {
 			t.Error("missing selected go_sched_latencies_seconds")
+		}
+		if _, ok := fams["go_gc_heap_live_bytes"]; !ok {
+			t.Error("missing selected go_gc_heap_live_bytes")
 		}
 		if _, ok := fams["go_goroutines"]; !ok {
 			t.Error("missing default go_goroutines")
@@ -341,13 +350,18 @@ func TestGoSelectiveRuntimeMetrics(t *testing.T) {
 		if _, ok := fams["go_gc_heap_allocs_by_size_bytes"]; ok {
 			t.Error("unselected histogram go_gc_heap_allocs_by_size_bytes was registered")
 		}
+		// Registering again in the same scope is idempotent.
+		if err := RegisterGoRuntimeMetrics(r.Scope()); err != nil {
+			t.Fatal(err)
+		}
+		if out := scrape(r); strings.Count(out, "# TYPE go_sched_latencies_seconds histogram") != 1 {
+			t.Fatalf("go_sched_latencies_seconds emitted %d times, want 1", strings.Count(out, "# TYPE go_sched_latencies_seconds histogram"))
+		}
 	})
 
-	t.Run("RegisterGoRuntimeMetricsWithFilter", func(t *testing.T) {
+	t.Run("ExactSumDependency", func(t *testing.T) {
 		r := notch.NewRegistry()
-		if err := RegisterGoRuntimeMetrics(r.Scope(), WithRuntimeMetricFilter(func(name string) bool {
-			return name == "/gc/heap/allocs-by-size:bytes"
-		})); err != nil {
+		if err := RegisterGoRuntimeMetrics(r.Scope(), "/gc/heap/allocs-by-size:bytes"); err != nil {
 			t.Fatal(err)
 		}
 		fams := scrapedFamilies(scrape(r))
@@ -361,6 +375,18 @@ func TestGoSelectiveRuntimeMetrics(t *testing.T) {
 		s := scrapeSamples(t, r)
 		if sum := s.value(t, "go_gc_heap_allocs_by_size_bytes_sum"); sum <= 0 {
 			t.Errorf("go_gc_heap_allocs_by_size_bytes_sum = %v, want > 0", sum)
+		}
+	})
+
+	t.Run("InvalidNames", func(t *testing.T) {
+		r := notch.NewRegistry()
+		for _, bad := range []string{"", "sched/latencies:seconds", "/no-unit", "/:bytes", "/x:"} {
+			if err := RegisterGoRuntimeMetrics(r.Scope(), bad); !errors.Is(err, notch.ErrInvalid) {
+				t.Errorf("RegisterGoRuntimeMetrics(%q) = %v, want ErrInvalid", bad, err)
+			}
+			if err := RegisterGoRuntimeMetrics(notch.NewDiscard(), bad); !errors.Is(err, notch.ErrInvalid) {
+				t.Errorf("RegisterGoRuntimeMetrics(discard, %q) = %v, want ErrInvalid", bad, err)
+			}
 		}
 	})
 }
@@ -502,40 +528,5 @@ func TestGoHistogram(t *testing.T) {
 	g.update(&rtmetrics.Float64Histogram{Buckets: []float64{0, 1}, Counts: []uint64{9}}, nil)
 	if out2 := scrape(r); out2 != want {
 		t.Errorf("after a mismatched update:\n%s", out2)
-	}
-}
-
-func TestRegisterGoAdditive(t *testing.T) {
-	r := notch.NewRegistry()
-	if err := RegisterDefaults(r.Scope()); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(scrape(r), "go_sched_latencies_seconds") {
-		t.Fatal("RegisterDefaults should not register go_sched_latencies_seconds by default")
-	}
-	if err := RegisterGo(r.Scope(), WithRuntimeMetrics("/sched/latencies:seconds")); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(scrape(r), "go_sched_latencies_seconds_count") {
-		t.Fatal("RegisterGo(WithRuntimeMetrics) after RegisterDefaults did not register go_sched_latencies_seconds")
-	}
-	// Adding another runtime metric and then RegisterGoRuntimeMetrics must
-	// append without error or duplicating families.
-	if err := RegisterGo(r.Scope(), WithRuntimeMetrics("/gc/heap/live:bytes")); err != nil {
-		t.Fatal(err)
-	}
-	out := scrape(r)
-	if !strings.Contains(out, "go_gc_heap_live_bytes ") {
-		t.Fatal("missing go_gc_heap_live_bytes after additive RegisterGo")
-	}
-	if err := RegisterGoRuntimeMetrics(r.Scope()); err != nil {
-		t.Fatal(err)
-	}
-	out = scrape(r)
-	if strings.Count(out, "# TYPE go_sched_latencies_seconds histogram") != 1 {
-		t.Fatalf("go_sched_latencies_seconds emitted %d times, want 1", strings.Count(out, "# TYPE go_sched_latencies_seconds histogram"))
-	}
-	if !strings.Contains(out, "go_gc_cycles_total_gc_cycles_total ") {
-		t.Fatal("missing remaining runtime metrics after RegisterGoRuntimeMetrics")
 	}
 }

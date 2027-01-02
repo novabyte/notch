@@ -19,13 +19,6 @@ func init() {
 		}
 		return s.addCollector(name, owner, build)
 	}
-	link.ExtendCollector = func(scope any, name string, build func(any, link.Registrar) (any, func(), error)) error {
-		s, _ := scope.(*Scope)
-		if !s.valid() {
-			return errNilScope
-		}
-		return s.extendCollector(name, build)
-	}
 	link.Register = func(scope any, specs []link.Spec) ([]any, error) {
 		s, _ := scope.(*Scope)
 		if !s.valid() {

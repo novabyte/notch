@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/novabyte/notch"
+	"github.com/novabyte/notch/internal/link"
 )
 
 // mapMemory maps size bytes of anonymous memory, outside the Go heap, and
@@ -64,14 +65,6 @@ func probeOpenFds(t *testing.T) int {
 	return n
 }
 
-// fallbackProcessReaders returns a reader that counts the descriptors
-// /proc/self/fd lists, as before Linux 6.2.
-func fallbackProcessReaders() []processReader {
-	r := newProcessReader()
-	r.statFds = false
-	return []processReader{r}
-}
-
 // TestCountFdDir checks the count of the descriptors /proc/self/fd lists,
 // which process_open_fds falls back on before Linux 6.2, against those
 // probeOpenFds finds and the number stat reports since, and that it fails
@@ -81,12 +74,12 @@ func TestCountFdDir(t *testing.T) {
 	if direntReclen != testDirentReclen || direntName != testDirentName {
 		t.Errorf("records with the length at %d and the name at %d, tests use %d and %d", direntReclen, direntName, testDirentReclen, testDirentName)
 	}
-	r := newProcessReader()
-	t.Logf("stat counts the descriptors: %v", r.statFds)
+	c := newProcessCollector()
+	t.Logf("stat counts the descriptors: %v", c.statFds)
 	runtime.GC()
 	for try := 1; ; try++ {
 		before := probeOpenFds(t)
-		n, err := r.countFdDir("/proc/self/fd")
+		n, err := c.countFdDir("/proc/self/fd")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -100,7 +93,7 @@ func TestCountFdDir(t *testing.T) {
 			}
 			continue
 		}
-		if n != before || r.statFds && st.Size != int64(before) {
+		if n != before || c.statFds && st.Size != int64(before) {
 			t.Errorf("%d descriptors listed, stat's size %d, want %d", n, st.Size, before)
 		}
 		break
@@ -110,10 +103,10 @@ func TestCountFdDir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "100000"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := r.countFdDir(filepath.Join(dir, "missing")); err == nil {
+	if n, err := c.countFdDir(filepath.Join(dir, "missing")); err == nil {
 		t.Errorf("count of a missing directory = %d, want an error", n)
 	}
-	if n, err := r.countFdDir(dir); !errors.Is(err, errFdDirSelf) {
+	if n, err := c.countFdDir(dir); !errors.Is(err, errFdDirSelf) {
 		t.Errorf("count of a directory without its descriptor = %d, %v", n, err)
 	}
 }
@@ -186,16 +179,19 @@ func TestProcessCollectorFdLimit(t *testing.T) {
 		}
 	}
 
-	readers := fallbackProcessReaders()
-	read := make([]processSample, len(readers))
-	has := make([]processFields, len(readers))
-	var vals samples
+	rFallback := notch.NewRegistry()
+	fallback := newProcessCollector()
+	fallback.statFds = false
+	if _, err := link.AddCollector(rFallback.Scope(), "process", nil, fallback.register); err != nil {
+		t.Fatal(err)
+	}
+	var vals, valsFallback samples
+	var statOK bool
 	for try := 1; ; try++ {
 		fill()
 		vals = scrapeSamples(t, r)
-		for i := range readers {
-			has[i] = readers[i].read(&read[i], processAll)
-		}
+		valsFallback = scrapeSamples(t, rFallback)
+		_, statOK = fallback.readStat()
 		if !fill() {
 			break
 		}
@@ -210,10 +206,14 @@ func TestProcessCollectorFdLimit(t *testing.T) {
 	if v := vals.value(t, "process_max_fds"); v != float64(limit) {
 		t.Errorf("at the limit of %d descriptors, process_max_fds = %v", limit, v)
 	}
-	for i, s := range read {
-		if has[i]&processOpenFds == 0 || s.openFds != wantOpen || s.maxFds != float64(limit) || has[i]&(processCPU|processMemory) != 0 {
-			t.Errorf("reader %d at the limit of %d descriptors: read %05b, %+v", i, limit, has[i], s)
-		}
+	if v := valsFallback.value(t, "process_open_fds"); v != wantOpen {
+		t.Errorf("fallback at the limit of %d descriptors, process_open_fds = %v, want %v", limit, v, wantOpen)
+	}
+	if v := valsFallback.value(t, "process_max_fds"); v != float64(limit) {
+		t.Errorf("fallback at the limit of %d descriptors, process_max_fds = %v", limit, v)
+	}
+	if statOK {
+		t.Errorf("readStat succeeded at the limit of %d descriptors", limit)
 	}
 }
 
@@ -245,15 +245,6 @@ func TestProcessCollectorRlimits(t *testing.T) {
 		if got := vals.value(t, l.name); got != want {
 			t.Errorf("%s = %v, want %v for the soft limit %d", l.name, got, want, lim.Cur)
 		}
-	}
-}
-
-func TestFdStatMatches(t *testing.T) {
-	if !fdStatMatches(10, 10, 10) || !fdStatMatches(10, 12, 11) {
-		t.Error("fdStatMatches rejected matching counts")
-	}
-	if fdStatMatches(4096, 4096, 12) || fdStatMatches(0, 0, 1) || fdStatMatches(10, 10, 0) {
-		t.Error("fdStatMatches accepted non-count size")
 	}
 }
 

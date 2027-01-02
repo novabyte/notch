@@ -18,8 +18,7 @@ func registerProcess(link.Registrar) (update func(), err error) {
 	return nil, fmt.Errorf("notch: process collector on %s: %w", runtime.GOOS, errors.ErrUnsupported)
 }
 
-// readProcessStart returns false: getrusage and the other portable sources
-// don't report when the process started.
+// readProcessStart returns false outside Linux, where /proc isn't read.
 func readProcessStart() (time.Time, bool) {
 	return time.Time{}, false
 }

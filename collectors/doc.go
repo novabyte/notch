@@ -57,8 +57,9 @@
 // the client's default Go metrics but go_memstats_alloc_bytes and the
 // go_gc_duration_seconds summary (see RegisterGo), so dashboards built for
 // those defaults work but for the panels that use these two.
-// RegisterGoRuntimeMetrics adds the other runtime metrics, with the names
-// the client's MetricsAll option gives them. Their help texts are the
+// RegisterGoRuntimeMetrics adds the other runtime metrics (all of them, or
+// only the named ones), with the names the client's MetricsAll option gives
+// them. Their help texts are the
 // runtime's descriptions, to which the client adds the runtime metric's
 // name. The byte histograms, go_gc_heap_allocs_by_size_bytes and
 // go_gc_heap_frees_by_size_bytes, have the client's buckets, with the same

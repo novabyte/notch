@@ -13,7 +13,6 @@ import (
 const (
 	maxCollectorFileBytes = 1 << 20
 	maxMountinfoBytes     = 4 << 20
-	maxRetainedFileBuf    = 64 << 10
 )
 
 var errFileTooLarge = errors.New("notch: collector file exceeds size limit")
@@ -38,7 +37,7 @@ func readFileLimit(path string, buf []byte, limit int) ([]byte, error) {
 	for {
 		if len(buf) == cap(buf) {
 			if len(buf) > limit {
-				return shrinkFileBuf(buf[:0]), errFileTooLarge
+				return buf[:0], errFileTooLarge
 			}
 			grow := min(cap(buf), limit+1-len(buf))
 			buf = slices.Grow(buf, grow)
@@ -50,22 +49,13 @@ func readFileLimit(path string, buf []byte, limit int) ([]byte, error) {
 		n, err := f.Read(buf[len(buf):end])
 		buf = buf[:len(buf)+n]
 		if len(buf) > limit {
-			return shrinkFileBuf(buf[:0]), errFileTooLarge
+			return buf[:0], errFileTooLarge
 		}
 		if errors.Is(err, io.EOF) {
-			return shrinkFileBuf(buf), nil
+			return buf, nil
 		}
 		if err != nil {
-			return shrinkFileBuf(buf[:0]), err
+			return buf[:0], err
 		}
 	}
-}
-
-func shrinkFileBuf(buf []byte) []byte {
-	if cap(buf) > maxRetainedFileBuf && len(buf) <= cap(buf)/8 {
-		out := make([]byte, len(buf), max(4096, len(buf)*2))
-		copy(out, buf)
-		return out
-	}
-	return buf
 }
