@@ -81,7 +81,7 @@ func newTestServer(t *testing.T, h http.Handler) *httptest.Server {
 
 func TestServer(t *testing.T) {
 	reg := notch.NewRegistry()
-	s := notch.Must(NewServer(reg.Scope()))
+	s := notch.Must(NewServer(reg.Scope(), ServerConfig{}))
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /users/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if s.active.Value() != 1 {
@@ -125,14 +125,14 @@ func TestServer(t *testing.T) {
 
 	equalLines(t, samples(t, reg, "_count", "active"), []string{
 		`http_server_active_requests 0`,
-		`http_server_request_duration_seconds_count{http_request_method="DELETE",http_response_status_code="405",http_route=""} 1`,
-		`http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="200",http_route="/users/{id}"} 2`,
-		`http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="202",http_route="/host"} 1`,
-		`http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="204",http_route="/early"} 1`,
-		`http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="404",http_route=""} 1`,
-		`http_server_request_duration_seconds_count{http_request_method="HEAD",http_response_status_code="200",http_route="/empty"} 1`,
-		`http_server_request_duration_seconds_count{http_request_method="POST",http_response_status_code="201",http_route="/created"} 1`,
-		`http_server_request_duration_seconds_count{http_request_method="_OTHER",http_response_status_code="405",http_route=""} 1`,
+		`http_server_request_duration_seconds_count{error_type="",http_request_method="DELETE",http_response_status_code="405",http_route=""} 1`,
+		`http_server_request_duration_seconds_count{error_type="",http_request_method="GET",http_response_status_code="200",http_route="/users/{id}"} 2`,
+		`http_server_request_duration_seconds_count{error_type="",http_request_method="GET",http_response_status_code="202",http_route="/host"} 1`,
+		`http_server_request_duration_seconds_count{error_type="",http_request_method="GET",http_response_status_code="204",http_route="/early"} 1`,
+		`http_server_request_duration_seconds_count{error_type="",http_request_method="GET",http_response_status_code="404",http_route=""} 1`,
+		`http_server_request_duration_seconds_count{error_type="",http_request_method="HEAD",http_response_status_code="200",http_route="/empty"} 1`,
+		`http_server_request_duration_seconds_count{error_type="",http_request_method="POST",http_response_status_code="201",http_route="/created"} 1`,
+		`http_server_request_duration_seconds_count{error_type="",http_request_method="_OTHER",http_response_status_code="405",http_route=""} 1`,
 	})
 }
 
@@ -140,7 +140,7 @@ func TestServer(t *testing.T) {
 // with the status code it sent, or none, as net/http sends none then.
 func TestServerPanic(t *testing.T) {
 	reg := notch.NewRegistry()
-	s := notch.Must(NewServer(reg.Scope()))
+	s := notch.Must(NewServer(reg.Scope(), ServerConfig{}))
 	for _, status := range []int{0, http.StatusAccepted} {
 		h := s.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if status != 0 {
@@ -159,14 +159,14 @@ func TestServerPanic(t *testing.T) {
 	}
 	equalLines(t, samples(t, reg, "_count", "active"), []string{
 		`http_server_active_requests 0`,
-		`http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="",http_route=""} 1`,
-		`http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="202",http_route=""} 1`,
+		`http_server_request_duration_seconds_count{error_type="panic",http_request_method="GET",http_response_status_code="",http_route=""} 1`,
+		`http_server_request_duration_seconds_count{error_type="panic",http_request_method="GET",http_response_status_code="202",http_route=""} 1`,
 	})
 }
 
 func TestServerHijack(t *testing.T) {
 	reg := notch.NewRegistry()
-	s := notch.Must(NewServer(reg.Scope()))
+	s := notch.Must(NewServer(reg.Scope(), ServerConfig{}))
 	// The server doesn't wait for the handlers of hijacked connections.
 	var handlers sync.WaitGroup
 	handlers.Add(2)
@@ -216,8 +216,8 @@ func TestServerHijack(t *testing.T) {
 
 	equalLines(t, samples(t, reg, "_count", "active"), []string{
 		`http_server_active_requests 0`,
-		`http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="",http_route=""} 1`,
-		`http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="101",http_route=""} 1`,
+		`http_server_request_duration_seconds_count{error_type="",http_request_method="GET",http_response_status_code="",http_route=""} 1`,
+		`http_server_request_duration_seconds_count{error_type="",http_request_method="GET",http_response_status_code="101",http_route=""} 1`,
 	})
 }
 
@@ -266,10 +266,17 @@ func TestServerWriter(t *testing.T) {
 			}
 			w.WriteHeader(http.StatusServiceUnavailable) // Too late.
 		}, http.StatusOK, ""},
+		{"ReadFrom past Content-Length", func(t *testing.T, w http.ResponseWriter) {
+			w.Header().Set("Content-Length", "0")
+			if _, err := io.Copy(w, struct{ io.Reader }{strings.NewReader("x")}); !errors.Is(err, http.ErrContentLength) {
+				t.Errorf("ReadFrom: %v", err)
+			}
+			w.WriteHeader(http.StatusServiceUnavailable) // Too late: net/http committed 200.
+		}, http.StatusOK, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reg := notch.NewRegistry()
-			s := notch.Must(NewServer(reg.Scope()))
+			s := notch.Must(NewServer(reg.Scope(), ServerConfig{}))
 			srv := newTestServer(t, s.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Minute)); err != nil {
 					t.Errorf("SetWriteDeadline through Unwrap: %v", err)
@@ -286,7 +293,7 @@ func TestServerWriter(t *testing.T) {
 				t.Errorf("got %d %q, want %d %q", resp.StatusCode, body, tc.code, tc.body)
 			}
 			equalLines(t, samples(t, reg, "_count"), []string{
-				fmt.Sprintf(`http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="%d",http_route=""} 1`, tc.code),
+				fmt.Sprintf(`http_server_request_duration_seconds_count{error_type="",http_request_method="GET",http_response_status_code="%d",http_route=""} 1`, tc.code),
 			})
 		})
 	}
@@ -299,7 +306,7 @@ func TestServerWriter(t *testing.T) {
 // response to be recorded as usual.
 func TestServerWriterInterfaces(t *testing.T) {
 	reg := notch.NewRegistry()
-	s := notch.Must(NewServer(reg.Scope()))
+	s := notch.Must(NewServer(reg.Scope(), ServerConfig{}))
 	cases := []struct {
 		name          string
 		w             http.ResponseWriter
@@ -376,7 +383,7 @@ func TestServerWriterInterfaces(t *testing.T) {
 		})
 	}
 	equalLines(t, samples(t, reg, "_count"), []string{
-		fmt.Sprintf(`http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="200",http_route=""} %d`, len(cases)+len(flushes)),
+		fmt.Sprintf(`http_server_request_duration_seconds_count{error_type="",http_request_method="GET",http_response_status_code="200",http_route=""} %d`, len(cases)+len(flushes)),
 	})
 }
 
@@ -385,17 +392,19 @@ func TestServerWriterInterfaces(t *testing.T) {
 // code.
 func TestServerWriteFailed(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		w      http.ResponseWriter
-		hijack bool
-		code   string
+		name    string
+		w       http.ResponseWriter
+		hijack  bool
+		code    string
+		errType string
 	}{
-		{"after a hijack", &allWriter{}, true, ""},
-		{"failed", &failWriter{}, false, "503"},
+		{"after a hijack", &allWriter{}, true, "", ""},
+		{"unsupported flush and failed copy", &unsupportedFlushFailWriter{}, false, "503", "503"},
+		{"post-commit flush error", &failWriter{}, false, "200", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reg := notch.NewRegistry()
-			s := notch.Must(NewServer(reg.Scope()))
+			s := notch.Must(NewServer(reg.Scope(), ServerConfig{}))
 			h := s.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if tc.hijack {
 					if _, _, err := w.(http.Hijacker).Hijack(); err != nil {
@@ -410,7 +419,7 @@ func TestServerWriteFailed(t *testing.T) {
 			}))
 			h.ServeHTTP(tc.w, httptest.NewRequest("GET", "/", nil))
 			equalLines(t, samples(t, reg, "_count"), []string{
-				fmt.Sprintf(`http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code=%q,http_route=""} 1`, tc.code),
+				fmt.Sprintf(`http_server_request_duration_seconds_count{error_type=%q,http_request_method="GET",http_response_status_code=%q,http_route=""} 1`, tc.errType, tc.code),
 			})
 		})
 	}
@@ -460,11 +469,17 @@ func (w *allWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 
 var errFailed = errors.New("failed")
 
-// failWriter's writes and flushes fail before sending anything.
+// failWriter's writes fail and FlushError fails after committing 200.
 type failWriter struct{ allWriter }
 
 func (w *failWriter) Write([]byte) (int, error) { return 0, errFailed }
 func (w *failWriter) FlushError() error         { return errFailed }
+
+// unsupportedFlushFailWriter's writes fail before sending anything and it
+// doesn't support Flush.
+type unsupportedFlushFailWriter struct{ plainWriter }
+
+func (w *unsupportedFlushFailWriter) Write([]byte) (int, error) { return 0, errFailed }
 
 // readerFromWriter counts the calls of its ReadFrom method.
 type readerFromWriter struct {
@@ -485,7 +500,7 @@ func (w *readerFromWriter) ReadFrom(r io.Reader) (int64, error) {
 // anyway.
 func TestServerReadFrom(t *testing.T) {
 	reg := notch.NewRegistry()
-	s := notch.Must(NewServer(reg.Scope()))
+	s := notch.Must(NewServer(reg.Scope(), ServerConfig{}))
 	for _, body := range []string{"abc", ""} {
 		// io.Copy, and a direct call with a reader that has WriteTo,
 		// which io.CopyBuffer would use rather than the original's
@@ -508,7 +523,7 @@ func TestServerReadFrom(t *testing.T) {
 		}
 	}
 	equalLines(t, samples(t, reg, "_count"), []string{
-		`http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="200",http_route=""} 4`,
+		`http_server_request_duration_seconds_count{error_type="",http_request_method="GET",http_response_status_code="200",http_route=""} 4`,
 	})
 }
 
@@ -523,7 +538,7 @@ func (w *unwrapWriter) Unwrap() http.ResponseWriter { return w.w }
 
 func TestClient(t *testing.T) {
 	reg := notch.NewRegistry()
-	c := notch.Must(NewClient(reg.Scope().Tagged(notch.Labels{"client": "test"})))
+	c := notch.Must(NewClient(reg.Scope().Tagged(notch.Labels{"client": "test"}), ClientConfig{}))
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -607,7 +622,7 @@ type idleTransport struct {
 func (t *idleTransport) CloseIdleConnections() { t.closed++ }
 
 func TestClientCloseIdleConnections(t *testing.T) {
-	c := notch.Must(NewClient(notch.NewRegistry().Scope()))
+	c := notch.Must(NewClient(notch.NewRegistry().Scope(), ClientConfig{}))
 	next := new(idleTransport)
 	(&http.Client{Transport: c.Wrap(next)}).CloseIdleConnections()
 	if next.closed != 1 {
@@ -687,28 +702,31 @@ func TestErrorType(t *testing.T) {
 
 func TestRegistration(t *testing.T) {
 	reg := notch.NewRegistry()
-	a := notch.Must(NewServer(reg.Scope()))
-	b := notch.Must(NewServer(reg.Scope()))
-	if a.duration.With("GET", "200", "") != b.duration.With("GET", "200", "") || a.active != b.active {
+	a := notch.Must(NewServer(reg.Scope(), ServerConfig{}))
+	b := notch.Must(NewServer(reg.Scope(), ServerConfig{}))
+	if a.duration.With("GET", "200", "", "") != b.duration.With("GET", "200", "", "") || a.active != b.active {
 		t.Error("registering a server twice gave other series")
 	}
-	notch.Must(NewClient(reg.Scope(), WithBuckets([]float64{0.1, 1})))
-	notch.Must(NewClient(reg.Scope(), WithBuckets([]float64{0.1, 1}), nil))
-	if _, err := NewClient(reg.Scope()); !errors.Is(err, notch.ErrConflict) {
+	clientBuckets := []float64{0.1, 1}
+	notch.Must(NewClient(reg.Scope(), ClientConfig{Buckets: clientBuckets}))
+	// Mutating caller's Buckets slice must not affect registered buckets.
+	clientBuckets[0] = 999
+	notch.Must(NewClient(reg.Scope(), ClientConfig{Buckets: []float64{0.1, 1}}))
+	if _, err := NewClient(reg.Scope(), ClientConfig{}); !errors.Is(err, notch.ErrConflict) {
 		t.Errorf("a client with other buckets: %v, want ErrConflict", err)
 	}
-	if _, err := NewServer(reg.Scope().Tagged(notch.Labels{"handler": "x"})); !errors.Is(err, notch.ErrConflict) {
+	if _, err := NewServer(reg.Scope().Tagged(notch.Labels{"handler": "x"}), ServerConfig{}); !errors.Is(err, notch.ErrConflict) {
 		t.Errorf("a server with other constant labels: %v, want ErrConflict", err)
 	}
-	if _, err := NewServer(nil); !errors.Is(err, notch.ErrInvalid) {
+	if _, err := NewServer(nil, ServerConfig{}); !errors.Is(err, notch.ErrInvalid) {
 		t.Errorf("nil scope: %v, want ErrInvalid", err)
 	}
 	other := notch.NewRegistry()
-	if _, err := NewServer(other.Scope(), WithBuckets([]float64{2, 1})); !errors.Is(err, notch.ErrInvalid) {
+	if _, err := NewServer(other.Scope(), ServerConfig{Buckets: []float64{2, 1}}); !errors.Is(err, notch.ErrInvalid) {
 		t.Errorf("decreasing buckets: %v, want ErrInvalid", err)
 	}
 	notch.Must(other.Scope().Gauge("http_server_active_requests", ""))
-	if _, err := NewServer(other.Scope()); !errors.Is(err, notch.ErrConflict) {
+	if _, err := NewServer(other.Scope(), ServerConfig{}); !errors.Is(err, notch.ErrConflict) {
 		t.Errorf("a gauge with the same name: %v, want ErrConflict", err)
 	}
 	// A failed registration registers neither metric.
@@ -718,14 +736,14 @@ func TestRegistration(t *testing.T) {
 
 	// The effective series cap is part of the histogram's identity.
 	unlimited := notch.NewRegistry(notch.WithDefaultMaxSeries(0)).Scope()
-	notch.Must(NewServer(unlimited))
-	notch.Must(NewServer(unlimited, WithHistogramOptions(notch.WithMaxSeries(0))))
-	if _, err := NewServer(unlimited, WithHistogramOptions(notch.WithMaxSeries(1))); !errors.Is(err, notch.ErrConflict) {
+	notch.Must(NewServer(unlimited, ServerConfig{}))
+	notch.Must(NewServer(unlimited, ServerConfig{HistogramOptions: []notch.Option{notch.WithMaxSeries(0)}}))
+	if _, err := NewServer(unlimited, ServerConfig{HistogramOptions: []notch.Option{notch.WithMaxSeries(1)}}); !errors.Is(err, notch.ErrConflict) {
 		t.Errorf("a server with a cap: %v, want ErrConflict", err)
 	}
 
-	// WithRoute isn't part of the metrics' identity.
-	bounds := WithBuckets([]float64{0.1, 1})
+	// Route isn't part of the metrics' identity.
+	bounds := []float64{0.1, 1}
 	for _, tc := range []struct {
 		name  string
 		scope *notch.Scope
@@ -733,14 +751,25 @@ func TestRegistration(t *testing.T) {
 		{"a registry", notch.NewRegistry().Scope()},
 		{"NewDiscard", notch.NewDiscard()},
 	} {
-		routed := notch.Must(NewServer(tc.scope, bounds, WithRoute(contextRoute)))
-		plain := notch.Must(NewServer(tc.scope, bounds))
-		if plain.duration.With("GET", "200", "/a") != routed.duration.With("GET", "200", "/a") || plain.active != routed.active {
-			t.Errorf("%s: a server with WithRoute got other series", tc.name)
+		routed := notch.Must(NewServer(tc.scope, ServerConfig{Buckets: bounds, Route: contextRoute}))
+		plain := notch.Must(NewServer(tc.scope, ServerConfig{Buckets: bounds}))
+		if plain.duration.With("GET", "200", "/a", "") != routed.duration.With("GET", "200", "/a", "") || plain.active != routed.active {
+			t.Errorf("%s: a server with Route got other series", tc.name)
 		}
-		if _, err := NewServer(tc.scope, bounds, WithRoute(func(*http.Request) string { return "/x" })); err != nil {
+		if _, err := NewServer(tc.scope, ServerConfig{Buckets: bounds, Route: func(*http.Request) string { return "/x" }}); err != nil {
 			t.Errorf("%s: a server with another route function: %v", tc.name, err)
 		}
+	}
+
+	// Descriptors expose scope and prefixed metric names.
+	subScope := notch.NewRegistry().Scope().Sub("api")
+	subSrv := notch.Must(NewServer(subScope, ServerConfig{}))
+	if subSrv.Scope() != subScope || subSrv.DurationMetric() != "api_http_server_request_duration_seconds" || subSrv.ActiveMetric() != "api_http_server_active_requests" {
+		t.Errorf("descriptors = (%v, %q, %q)", subSrv.Scope(), subSrv.DurationMetric(), subSrv.ActiveMetric())
+	}
+	subCli := notch.Must(NewClient(subScope, ClientConfig{}))
+	if subCli.Scope() != subScope || subCli.DurationMetric() != "api_http_client_request_duration_seconds" || subCli.ActiveMetric() != "api_http_client_active_requests" {
+		t.Errorf("client descriptors = (%v, %q, %q)", subCli.Scope(), subCli.DurationMetric(), subCli.ActiveMetric())
 	}
 }
 
@@ -758,17 +787,17 @@ func fakeClock(t *testing.T, step time.Duration) {
 func TestLatency(t *testing.T) {
 	fakeClock(t, 300*time.Millisecond)
 	reg := notch.NewRegistry()
-	s := notch.Must(NewServer(reg.Scope()))
+	s := notch.Must(NewServer(reg.Scope(), ServerConfig{}))
 	s.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
-	c := notch.Must(NewClient(reg.Scope()))
+	c := notch.Must(NewClient(reg.Scope(), ClientConfig{}))
 	_, _ = c.Wrap(staticTransport{&http.Response{StatusCode: http.StatusOK}}).RoundTrip(httptest.NewRequest("GET", "/", nil))
 	equalLines(t, samples(t, reg, `le="0.25"`, `le="0.5"`, "_sum"), []string{
 		`http_client_request_duration_seconds_bucket{error_type="",http_request_method="GET",http_response_status_code="200",le="0.25"} 0`,
 		`http_client_request_duration_seconds_bucket{error_type="",http_request_method="GET",http_response_status_code="200",le="0.5"} 1`,
 		`http_client_request_duration_seconds_sum{error_type="",http_request_method="GET",http_response_status_code="200"} 0.3`,
-		`http_server_request_duration_seconds_bucket{http_request_method="GET",http_response_status_code="200",http_route="",le="0.25"} 0`,
-		`http_server_request_duration_seconds_bucket{http_request_method="GET",http_response_status_code="200",http_route="",le="0.5"} 1`,
-		`http_server_request_duration_seconds_sum{http_request_method="GET",http_response_status_code="200",http_route=""} 0.3`,
+		`http_server_request_duration_seconds_bucket{error_type="",http_request_method="GET",http_response_status_code="200",http_route="",le="0.25"} 0`,
+		`http_server_request_duration_seconds_bucket{error_type="",http_request_method="GET",http_response_status_code="200",http_route="",le="0.5"} 1`,
+		`http_server_request_duration_seconds_sum{error_type="",http_request_method="GET",http_response_status_code="200",http_route=""} 0.3`,
 	})
 
 	// Exact match with notch.DurationBuckets at 1128ms, where
@@ -776,57 +805,60 @@ func TestLatency(t *testing.T) {
 	fakeClock(t, 1128*time.Millisecond)
 	reg2 := notch.NewRegistry()
 	bounds := notch.DurationBuckets(1128 * time.Millisecond)
-	s2 := notch.Must(NewServer(reg2.Scope(), WithBuckets(bounds)))
+	s2 := notch.Must(NewServer(reg2.Scope(), ServerConfig{Buckets: bounds}))
 	s2.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
-	c2 := notch.Must(NewClient(reg2.Scope(), WithBuckets(bounds)))
+	c2 := notch.Must(NewClient(reg2.Scope(), ClientConfig{Buckets: bounds}))
 	_, _ = c2.Wrap(staticTransport{&http.Response{StatusCode: http.StatusOK}}).RoundTrip(httptest.NewRequest("GET", "/", nil))
 	equalLines(t, samples(t, reg2, `le="1.128"`), []string{
 		`http_client_request_duration_seconds_bucket{error_type="",http_request_method="GET",http_response_status_code="200",le="1.128"} 1`,
-		`http_server_request_duration_seconds_bucket{http_request_method="GET",http_response_status_code="200",http_route="",le="1.128"} 1`,
+		`http_server_request_duration_seconds_bucket{error_type="",http_request_method="GET",http_response_status_code="200",http_route="",le="1.128"} 1`,
 	})
 }
 
 func TestHistogramMaxSeries(t *testing.T) {
 	reg := notch.NewRegistry(notch.WithDefaultMaxSeries(1))
-	s := notch.Must(NewServer(reg.Scope()))
-	c := notch.Must(NewClient(reg.Scope(), WithHistogramOptions(notch.WithMaxSeries(0))))
+	s := notch.Must(NewServer(reg.Scope(), ServerConfig{}))
+	c := notch.Must(NewClient(reg.Scope(), ClientConfig{HistogramOptions: []notch.Option{notch.WithMaxSeries(0)}}))
 	for _, method := range []string{"GET", "POST", "PUT"} {
-		s.duration.With(method, "200", "").Observe(1)
+		s.duration.With(method, "200", "", "").Observe(1)
 		c.duration.With(method, "200", "").Observe(1)
 	}
 	equalLines(t, samples(t, reg, "_count"), []string{
 		`http_client_request_duration_seconds_count{error_type="",http_request_method="GET",http_response_status_code="200"} 1`,
 		`http_client_request_duration_seconds_count{error_type="",http_request_method="POST",http_response_status_code="200"} 1`,
 		`http_client_request_duration_seconds_count{error_type="",http_request_method="PUT",http_response_status_code="200"} 1`,
-		`http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="200",http_route=""} 1`,
-		`http_server_request_duration_seconds_count{http_request_method="__overflow__",http_response_status_code="__overflow__",http_route="__overflow__"} 2`,
+		`http_server_request_duration_seconds_count{error_type="",http_request_method="GET",http_response_status_code="200",http_route=""} 1`,
+		`http_server_request_duration_seconds_count{error_type="__overflow__",http_request_method="__overflow__",http_response_status_code="__overflow__",http_route="__overflow__"} 2`,
 	})
 }
 
-// TestHistogramOptions checks that WithHistogramOptions reaches the
-// latency histograms, after the package's own options, and that its
+// TestHistogramOptions checks that HistogramOptions reaches the
+// latency histograms, that httpmetrics owns the seconds unit, and that
 // options are part of their identity.
 func TestHistogramOptions(t *testing.T) {
 	reg := notch.NewRegistry()
 	opts := []notch.Option{notch.WithNativeBuckets(), nil}
-	native := WithHistogramOptions(opts...)
-	opts[0] = nil // Reusing the caller's slice must not change the option.
-	s := notch.Must(NewServer(reg.Scope(), native))
-	s.duration.With("GET", "200", "").Observe(1)
-	c := notch.Must(NewClient(reg.Scope(), WithHistogramOptions(), native, WithHistogramOptions(notch.WithoutStripes())))
+	s := notch.Must(NewServer(reg.Scope(), ServerConfig{HistogramOptions: opts}))
+	opts[0] = nil // Reusing the caller's slice must not change the registered options.
+	s.duration.With("GET", "200", "", "").Observe(1)
+	c := notch.Must(NewClient(reg.Scope(), ClientConfig{
+		HistogramOptions: []notch.Option{notch.WithNativeBuckets(), notch.WithoutStripes()},
+	}))
 	c.duration.With("GET", "200", "").Observe(1)
 	var v nativeVisitor
 	link.Collect(context.Background(), reg, &v, new(link.Family), new(link.Series))
 	if got, want := strings.Join(v.native, " "), "http_client_request_duration_seconds http_server_request_duration_seconds"; got != want {
 		t.Errorf("histograms with native buckets: %s, want %s", got, want)
 	}
-	if _, err := NewServer(reg.Scope(), WithHistogramOptions(notch.WithNativeBuckets())); err != nil {
+	if _, err := NewServer(reg.Scope(), ServerConfig{HistogramOptions: []notch.Option{notch.WithNativeBuckets()}}); err != nil {
 		t.Errorf("a server with the same options: %v", err)
 	}
-	if _, err := NewServer(reg.Scope()); !errors.Is(err, notch.ErrConflict) {
+	if _, err := NewServer(reg.Scope(), ServerConfig{}); !errors.Is(err, notch.ErrConflict) {
 		t.Errorf("a server without native buckets: %v, want ErrConflict", err)
 	}
-	if _, err := NewClient(notch.NewRegistry().Scope(), WithHistogramOptions(notch.WithNativeBucketFactor(0.5))); !errors.Is(err, notch.ErrInvalid) {
+	if _, err := NewClient(notch.NewRegistry().Scope(), ClientConfig{
+		HistogramOptions: []notch.Option{notch.WithNativeBucketFactor(0.5)},
+	}); !errors.Is(err, notch.ErrInvalid) {
 		t.Errorf("an invalid factor: %v, want ErrInvalid", err)
 	}
 }
@@ -845,10 +877,15 @@ func (v *nativeVisitor) Series(*link.Series) {}
 // which OTLP sends, and the gauges of requests in flight none.
 func TestUnits(t *testing.T) {
 	reg := notch.NewRegistry()
-	server := notch.Must(NewServer(reg.Scope()))
+	// Passing WithUnit in HistogramOptions cannot override the package-owned "seconds" unit.
+	server := notch.Must(NewServer(reg.Scope(), ServerConfig{
+		HistogramOptions: []notch.Option{notch.WithUnit("bytes")},
+	}))
 	server.active.Inc()
-	server.duration.With("GET", "200", "").Observe(1)
-	client := notch.Must(NewClient(reg.Scope()))
+	server.duration.With("GET", "200", "", "").Observe(1)
+	client := notch.Must(NewClient(reg.Scope(), ClientConfig{
+		HistogramOptions: []notch.Option{notch.WithUnit("bytes")},
+	}))
 	client.active.Inc()
 	client.duration.With("GET", "200", "").Observe(1)
 	var v unitVisitor
@@ -879,13 +916,13 @@ func TestServerAllocations(t *testing.T) {
 		t.Skip("the race detector changes allocations")
 	}
 	reg := notch.NewRegistry()
-	s := notch.Must(NewServer(reg.Scope()))
-	routed := notch.Must(NewServer(reg.Scope(), WithRoute(contextRoute)))
+	s := notch.Must(NewServer(reg.Scope(), ServerConfig{}))
+	routed := notch.Must(NewServer(reg.Scope(), ServerConfig{Route: contextRoute}))
 	// Exemplars are part of the histogram's identity: they need another
 	// registry.
 	exReg := notch.NewRegistry()
-	exemplared := notch.Must(NewServer(exReg.Scope(), WithExemplars(testTrace)))
-	discarded := notch.Must(NewServer(notch.NewDiscard()))
+	exemplared := notch.Must(NewServer(exReg.Scope(), ServerConfig{Exemplars: testTrace}))
+	discarded := notch.Must(NewServer(notch.NewDiscard(), ServerConfig{}))
 	body := []byte("hello")
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -928,7 +965,7 @@ func TestServerAllocations(t *testing.T) {
 		})
 	}
 	for _, route := range []string{"/users/{id}", "/items/{id}"} {
-		if got := samples(t, reg, `_count{http_request_method="GET",http_response_status_code="200",http_route="`+route+`"}`); len(got) != 1 {
+		if got := samples(t, reg, `_count{error_type="",http_request_method="GET",http_response_status_code="200",http_route="`+route+`"}`); len(got) != 1 {
 			t.Errorf("route %s wasn't recorded", route)
 		}
 	}
@@ -941,12 +978,12 @@ func TestClientAllocations(t *testing.T) {
 	if race.Enabled {
 		t.Skip("the race detector changes allocations")
 	}
-	c := notch.Must(NewClient(notch.NewRegistry().Scope()))
+	c := notch.Must(NewClient(notch.NewRegistry().Scope(), ClientConfig{}))
 	// Exemplars are part of the histogram's identity: they need another
 	// registry.
 	exReg := notch.NewRegistry()
-	exemplared := notch.Must(NewClient(exReg.Scope(), WithExemplars(testTrace)))
-	discarded := notch.Must(NewClient(notch.NewDiscard()))
+	exemplared := notch.Must(NewClient(exReg.Scope(), ClientConfig{Exemplars: testTrace}))
+	discarded := notch.Must(NewClient(notch.NewDiscard(), ClientConfig{}))
 	ok := staticTransport{&http.Response{StatusCode: http.StatusOK}}
 	req := httptest.NewRequest("POST", "/", nil)
 	treq := httptest.NewRequest("GET", "/users/1", nil)
@@ -975,7 +1012,7 @@ func TestClientAllocations(t *testing.T) {
 
 func TestClientErrorStatus(t *testing.T) {
 	reg := notch.NewRegistry()
-	c := notch.Must(NewClient(reg.Scope()))
+	c := notch.Must(NewClient(reg.Scope(), ClientConfig{}))
 	req := httptest.NewRequest("GET", "/", nil)
 	for _, status := range []int{0, 99, 100, 200, 302, 399, 400, 404, 503, 999, 1000} {
 		_, _ = c.Wrap(staticTransport{&http.Response{StatusCode: status}}).RoundTrip(req)
@@ -997,7 +1034,7 @@ func TestClientErrorStatus(t *testing.T) {
 
 func BenchmarkServer(b *testing.B) {
 	reg := notch.NewRegistry()
-	s := notch.Must(NewServer(reg.Scope()))
+	s := notch.Must(NewServer(reg.Scope(), ServerConfig{}))
 	h := s.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -1020,7 +1057,7 @@ func BenchmarkServer(b *testing.B) {
 		})
 	})
 	b.Run("ServeHTTPWithRoute", func(b *testing.B) {
-		s := notch.Must(NewServer(reg.Scope(), WithRoute(contextRoute)))
+		s := notch.Must(NewServer(reg.Scope(), ServerConfig{Route: contextRoute}))
 		h := s.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		}))
@@ -1033,9 +1070,75 @@ func BenchmarkServer(b *testing.B) {
 	})
 }
 
+// TestServerMethodCapturedPreHandler checks that mutating r.Method inside a
+// handler does not alter the recorded incoming request method, and checks
+// server error_type for 5xx and canceled requests.
+func TestServerMethodCapturedPreHandler(t *testing.T) {
+	reg := notch.NewRegistry()
+	s := notch.Must(NewServer(reg.Scope(), ServerConfig{}))
+	h := s.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Method = http.MethodDelete
+		switch r.URL.Path {
+		case "/500":
+			w.WriteHeader(http.StatusInternalServerError)
+		case "/cancel":
+			// Context already canceled before headers.
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/ok", nil))
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/500", nil))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, "PUT", "/cancel", nil))
+
+	equalLines(t, samples(t, reg, "_count"), []string{
+		`http_server_request_duration_seconds_count{error_type="500",http_request_method="GET",http_response_status_code="500",http_route=""} 1`,
+		`http_server_request_duration_seconds_count{error_type="",http_request_method="POST",http_response_status_code="200",http_route=""} 1`,
+		`http_server_request_duration_seconds_count{error_type="canceled",http_request_method="PUT",http_response_status_code="",http_route=""} 1`,
+	})
+}
+
+// TestServerReadFromWriterTo checks that ReadFrom uses r.WriteTo directly when
+// the underlying ResponseWriter isn't an io.ReaderFrom.
+func TestServerReadFromWriterTo(t *testing.T) {
+	reg := notch.NewRegistry()
+	s := notch.Must(NewServer(reg.Scope(), ServerConfig{}))
+	wtCalls := 0
+	src := &writerToReader{
+		data: []byte("hello"),
+		onWriteTo: func() {
+			wtCalls++
+		},
+	}
+	w := &plainWriter{}
+	s.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, err := w.(io.ReaderFrom).ReadFrom(src)
+		if n != 5 || err != nil {
+			t.Errorf("ReadFrom: n=%d err=%v", n, err)
+		}
+	})).ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+	if wtCalls != 1 {
+		t.Errorf("WriteTo called %d times, want 1", wtCalls)
+	}
+}
+
+type writerToReader struct {
+	data      []byte
+	onWriteTo func()
+}
+
+func (r *writerToReader) Read(p []byte) (int, error) { return 0, io.EOF }
+func (r *writerToReader) WriteTo(w io.Writer) (int64, error) {
+	r.onWriteTo()
+	n, err := w.Write(r.data)
+	return int64(n), err
+}
+
 func BenchmarkClient(b *testing.B) {
 	reg := notch.NewRegistry()
-	c := notch.Must(NewClient(reg.Scope()))
+	c := notch.Must(NewClient(reg.Scope(), ClientConfig{}))
 	rt := c.Wrap(staticTransport{&http.Response{StatusCode: http.StatusOK}})
 	req := httptest.NewRequest("GET", "/", nil)
 	b.Run("RoundTrip", func(b *testing.B) {

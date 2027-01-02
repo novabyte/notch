@@ -30,107 +30,20 @@ var since = func() time.Duration {
 
 var histogramUnit = notch.WithUnit("seconds")
 
-// An Option configures a Server or Client. WithBuckets, WithExemplars and
-// WithHistogramOptions are part of the metrics' identity, as options are
-// in package notch: a Server or Client registered again in the same scope
-// needs the same ones.
-type Option func(*config)
-
-type config struct {
-	buckets   []float64
-	trace     func(*http.Request) notch.TraceContext
-	route     func(*http.Request) string
-	routeSet  bool
-	histogram []notch.Option
-}
-
-// WithBuckets sets the bucket upper bounds, in seconds, of the latency
-// histogram. They must increase. The default ones, which the OpenTelemetry
-// semantic conventions recommend, are 0.005, 0.01, 0.025, 0.05, 0.075, 0.1,
-// 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5 and 10.
-func WithBuckets(bounds []float64) Option {
-	return func(c *config) { c.buckets = bounds }
-}
-
-// WithHistogramOptions passes opts to the latency histogram, such as
-// notch.WithNativeBuckets for native buckets next to the classic ones,
-// notch.WithMaxSeries to override the registry's default series cap (0
-// removes it), notch.WithStripes or notch.WithIdleTimeout. They come
-// after the package's own options (its unit and WithExemplars' option),
-// so they can change them, and each call adds to the options of the calls
-// before it. As in package notch, they're part of the histogram's identity,
-// but for notch.WithStripes: a Server or Client registered again in the
-// same scope needs the same ones.
-func WithHistogramOptions(opts ...notch.Option) Option {
-	list := slices.Clone(opts)
-	return func(c *config) { c.histogram = append(c.histogram, list...) }
-}
-
-// WithExemplars records an exemplar with each request's latency (see
-// notch.WithExemplars), with the trace context trace returns for the
-// request, typically from the span a tracing middleware put in its
-// context, so the package needs no tracing library. With OpenTelemetry:
-//
-//	server := notch.Must(httpmetrics.NewServer(reg.Scope(), httpmetrics.WithExemplars(func(r *http.Request) notch.TraceContext {
-//		sc := trace.SpanContextFromContext(r.Context())
-//		return notch.TraceContext{TraceID: sc.TraceID(), SpanID: sc.SpanID()}
-//	})))
-//
-// A zero trace ID records no exemplar. A Server calls trace with the
-// request its handler got, after the handler returned, and a Client with
-// the request it sent, once the response headers arrived, so wrap the
-// handler or round tripper inside the tracing middleware. trace must be
-// safe for concurrent use. Once a series exists, recording its exemplar
-// adds no allocations beyond trace itself. The histogram keeps one per bucket,
-// and the option is part of its identity like WithBuckets: a Server or
-// Client registered again in the same scope needs it too, but may pass
-// another function.
-func WithExemplars(trace func(*http.Request) notch.TraceContext) Option {
-	return func(c *config) { c.trace = trace }
-}
-
-// WithRoute makes a Server take the route of each request from route, for
-// routers other than http.ServeMux, such as chi or gorilla/mux. The Server
-// calls route once per request, CONNECT requests included, with the
-// request its handler got, after the handler returned or panicked. A
-// non-empty result is the http_route label as is; for an empty one, the
-// Server falls back to the ServeMux pattern (see Server.Wrap), such as
-// that of a mux the router is mounted under.
-//
-// Each route is a series, so route must return values from a bounded set,
-// such as the router's route templates ("/users/{id}"), never raw paths.
-// It must be safe for concurrent use. Returning an existing route template
-// avoids building a new string for each request.
-//
-// Routers keep the route they matched in the context of the request they
-// pass to their handlers and middleware, which a handler wrapping the
-// router doesn't see, so install Wrap as a middleware inside the router.
-// With chi:
-//
-//	server := notch.Must(httpmetrics.NewServer(reg.Scope(), httpmetrics.WithRoute(func(r *http.Request) string {
-//		return chi.RouteContext(r.Context()).RoutePattern()
-//	})))
-//	router := chi.NewRouter()
-//	router.Use(server.Wrap)
-//
-// The option isn't part of the metrics' identity: a Server registered again
-// in the same scope may pass another function, or none. Passing WithRoute
-// to NewClient returns an error wrapping notch.ErrInvalid.
-func WithRoute(route func(*http.Request) string) Option {
-	return func(c *config) {
-		c.route = route
-		c.routeSet = true
-	}
-}
-
-func newConfig() config {
-	return config{buckets: []float64{.005, .01, .025, .05, .075, .1, .25, .5, .75, 1, 2.5, 5, 7.5, 10}}
+func defaultBuckets() []float64 {
+	return []float64{.005, .01, .025, .05, .075, .1, .25, .5, .75, 1, 2.5, 5, 7.5, 10}
 }
 
 // register registers a latency histogram with the variable labels
-// labelNames and a gauge of requests in flight, configured by c, both or
-// neither.
-func register(scope *notch.Scope, side string, labelNames []string, c config) (*notch.HistogramVec, *notch.IntGauge, error) {
+// labelNames and a gauge of requests in flight, both or neither.
+func register(
+	scope *notch.Scope,
+	side string,
+	labelNames []string,
+	buckets []float64,
+	extra []notch.Option,
+	hasExemplars bool,
+) (*notch.HistogramVec, *notch.IntGauge, string, string, error) {
 	var durationHelp, activeHelp string
 	if side == "server" {
 		durationHelp = "Duration of HTTP server requests, until the handler returned."
@@ -139,22 +52,40 @@ func register(scope *notch.Scope, side string, labelNames []string, c config) (*
 		durationHelp = "Duration of HTTP client requests, until the response headers arrived."
 		activeHelp = "Number of HTTP client requests waiting for their response headers."
 	}
-	hopts := make([]any, 0, 2+len(c.histogram))
+
+	var b []float64
+	if buckets == nil {
+		b = defaultBuckets()
+	} else {
+		b = slices.Clone(buckets)
+	}
+
+	hopts := make([]any, 0, len(extra)+2)
+	for _, opt := range extra {
+		if opt != nil {
+			hopts = append(hopts, opt)
+		}
+	}
+	// httpmetrics owns the seconds unit and exemplar flag.
 	hopts = append(hopts, histogramUnit)
-	if c.trace != nil {
+	if hasExemplars {
 		hopts = append(hopts, notch.WithExemplars())
 	}
-	for _, opt := range c.histogram {
-		hopts = append(hopts, opt)
-	}
+
+	durationName := "http_" + side + "_request_duration_seconds"
+	activeName := "http_" + side + "_active_requests"
 	ms, err := link.Register(scope, []link.Spec{
-		{Kind: link.Histogram, Name: "http_" + side + "_request_duration_seconds", Help: durationHelp, LabelNames: labelNames, Bounds: c.buckets, Options: hopts},
-		{Kind: link.IntGauge, Name: "http_" + side + "_active_requests", Help: activeHelp},
+		{Kind: link.Histogram, Name: durationName, Help: durationHelp, LabelNames: labelNames, Bounds: b, Options: hopts},
+		{Kind: link.IntGauge, Name: activeName, Help: activeHelp},
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", "", err
 	}
-	return ms[0].(*notch.HistogramVec), ms[1].(*notch.IntGauge), nil
+	prefix := ""
+	if link.ScopeMeta != nil {
+		prefix, _, _ = link.ScopeMeta(scope)
+	}
+	return ms[0].(*notch.HistogramVec), ms[1].(*notch.IntGauge), prefix + durationName, prefix + activeName, nil
 }
 
 // method returns the label value of a request method: the method if it's

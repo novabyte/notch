@@ -189,7 +189,11 @@ func (v *familyVisitor) Series(*link.Series) {}
 // the runtime's bucket edges, and that the values follow the runtime.
 func TestGoRuntimeMetrics(t *testing.T) {
 	r := notch.NewRegistry()
-	for _, register := range []func(*notch.Scope) error{RegisterGoRuntimeMetrics, RegisterGo, RegisterGoRuntimeMetrics} {
+	for _, register := range []func(*notch.Scope) error{
+		func(s *notch.Scope) error { return RegisterGoRuntimeMetrics(s) },
+		func(s *notch.Scope) error { return RegisterGo(s) },
+		func(s *notch.Scope) error { return RegisterGoRuntimeMetrics(s) },
+	} {
 		if err := register(r.Scope()); err != nil {
 			t.Fatal(err)
 		}
@@ -308,14 +312,73 @@ func checkGoBounds(t *testing.T, name string, bounds []float64, metric string) {
 // after enough garbage collections to fill the runtime's pause history, as
 // in a long-running process.
 func BenchmarkGoCollector(b *testing.B) {
-	benchmarkGo(b, RegisterGo)
+	benchmarkGo(b, func(s *notch.Scope) error { return RegisterGo(s) })
 }
 
 // BenchmarkGoRuntimeMetrics scrapes RegisterGo's and
 // RegisterGoRuntimeMetrics' metrics, which BenchmarkGoCollector measured
 // before RegisterGo's default became smaller.
 func BenchmarkGoRuntimeMetrics(b *testing.B) {
-	benchmarkGo(b, RegisterGo, RegisterGoRuntimeMetrics)
+	benchmarkGo(b,
+		func(s *notch.Scope) error { return RegisterGo(s) },
+		func(s *notch.Scope) error { return RegisterGoRuntimeMetrics(s) },
+	)
+}
+
+func TestGoSelectiveRuntimeMetrics(t *testing.T) {
+	t.Run("RegisterGoWithSpecificMetric", func(t *testing.T) {
+		r := notch.NewRegistry()
+		if err := RegisterGo(r.Scope(), WithRuntimeMetrics("/sched/latencies:seconds")); err != nil {
+			t.Fatal(err)
+		}
+		fams := scrapedFamilies(scrape(r))
+		if _, ok := fams["go_sched_latencies_seconds"]; !ok {
+			t.Error("missing selected go_sched_latencies_seconds")
+		}
+		if _, ok := fams["go_goroutines"]; !ok {
+			t.Error("missing default go_goroutines")
+		}
+		if _, ok := fams["go_gc_heap_allocs_by_size_bytes"]; ok {
+			t.Error("unselected histogram go_gc_heap_allocs_by_size_bytes was registered")
+		}
+	})
+
+	t.Run("RegisterGoRuntimeMetricsWithFilter", func(t *testing.T) {
+		r := notch.NewRegistry()
+		if err := RegisterGoRuntimeMetrics(r.Scope(), WithRuntimeMetricFilter(func(name string) bool {
+			return name == "/gc/heap/allocs-by-size:bytes"
+		})); err != nil {
+			t.Fatal(err)
+		}
+		fams := scrapedFamilies(scrape(r))
+		if len(fams) != 1 {
+			t.Fatalf("got %d families (%v), want only go_gc_heap_allocs_by_size_bytes", len(fams), slices.Sorted(maps.Keys(fams)))
+		}
+		if _, ok := fams["go_gc_heap_allocs_by_size_bytes"]; !ok {
+			t.Fatal("missing go_gc_heap_allocs_by_size_bytes")
+		}
+		// Exact sum dependency must still be populated even though only the histogram was selected.
+		s := scrapeSamples(t, r)
+		if sum := s.value(t, "go_gc_heap_allocs_by_size_bytes_sum"); sum <= 0 {
+			t.Errorf("go_gc_heap_allocs_by_size_bytes_sum = %v, want > 0", sum)
+		}
+	})
+}
+
+func TestRegisterDefaults(t *testing.T) {
+	if err := RegisterDefaults(nil); !errors.Is(err, notch.ErrInvalid) {
+		t.Errorf("RegisterDefaults(nil) = %v, want ErrInvalid", err)
+	}
+	r := notch.NewRegistry()
+	if err := RegisterDefaults(r.Scope()); err != nil {
+		t.Fatalf("RegisterDefaults: %v", err)
+	}
+	fams := scrapedFamilies(scrape(r))
+	for _, want := range []string{"go_goroutines", "go_build_info", "notch_scrapes_total"} {
+		if _, ok := fams[want]; !ok {
+			t.Errorf("RegisterDefaults missing %s", want)
+		}
+	}
 }
 
 func benchmarkGo(b *testing.B, registers ...func(*notch.Scope) error) {

@@ -134,3 +134,36 @@ func TestSelfCollectorFamilyLabel(t *testing.T) {
 		t.Errorf("a failed registration left metrics:\n%s", out)
 	}
 }
+
+func TestSelfCollectorNoStart(t *testing.T) {
+	r := notch.NewRegistry()
+	capped := notch.Must(r.Scope().CounterVec("capped_total", "", []string{"k"}, notch.WithMaxSeries(1)))
+	capped.With("a").Inc()
+	capped.With("b").Inc()
+	idle := notch.Must(r.Scope().GaugeVec("idle", "", []string{"k"}, notch.WithIdleTimeout(time.Nanosecond), notch.WithMaxSeries(0)))
+	idle.With("a").Set(0)
+	if err := RegisterSelf(r.Scope()); err != nil {
+		t.Fatal(err)
+	}
+	var noStart = map[string]bool{}
+	link.Collect(t.Context(), r, &noStartVisitor{noStart: noStart}, new(link.Family), new(link.Series))
+	for _, name := range []string{
+		"notch_overflow_lookups_total",
+		"notch_series_expired_total",
+		"notch_scrapes_rejected_total",
+		"notch_callback_panics_total",
+		"notch_invalid_samples_total",
+	} {
+		if !noStart[name] {
+			t.Errorf("%s: NoStart = false, want true", name)
+		}
+	}
+	if noStart["notch_scrapes_total"] {
+		t.Error("notch_scrapes_total: NoStart = true, want false")
+	}
+}
+
+type noStartVisitor struct{ noStart map[string]bool }
+
+func (v *noStartVisitor) Family(f *link.Family) { v.noStart[f.Name] = f.NoStart }
+func (v *noStartVisitor) Series(*link.Series)   {}

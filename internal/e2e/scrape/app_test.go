@@ -270,7 +270,7 @@ func newApp(t *testing.T) *app {
 	}
 	a.refused = "http://" + ln.Addr().String()
 	ln.Close()
-	a.client = &http.Client{Transport: notch.Must(httpmetrics.NewClient(r.Scope())).Wrap(nil), Timeout: 15 * time.Second}
+	a.client = &http.Client{Transport: notch.Must(httpmetrics.NewClient(r.Scope(), httpmetrics.ClientConfig{})).Wrap(nil), Timeout: 15 * time.Second}
 	return a
 }
 
@@ -416,15 +416,17 @@ func (a *app) instrument() http.Handler {
 	mux.HandleFunc("GET /api/slow", func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(300 * time.Millisecond)
 	})
-	server := notch.Must(httpmetrics.NewServer(a.main.Scope(), httpmetrics.WithExemplars(func(r *http.Request) notch.TraceContext {
-		var c notch.TraceContext
-		parts := strings.Split(r.Header.Get("traceparent"), "-")
-		if len(parts) == 4 {
-			_, _ = hex.Decode(c.TraceID[:], []byte(parts[1]))
-			_, _ = hex.Decode(c.SpanID[:], []byte(parts[2]))
-		}
-		return c
-	})))
+	server := notch.Must(httpmetrics.NewServer(a.main.Scope(), httpmetrics.ServerConfig{
+		Exemplars: func(r *http.Request) notch.TraceContext {
+			var c notch.TraceContext
+			parts := strings.Split(r.Header.Get("traceparent"), "-")
+			if len(parts) == 4 {
+				_, _ = hex.Decode(c.TraceID[:], []byte(parts[1]))
+				_, _ = hex.Decode(c.SpanID[:], []byte(parts[2]))
+			}
+			return c
+		},
+	}))
 	h := requestID(server.Wrap(mux))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer a.served.Add(1)
@@ -440,24 +442,25 @@ func (a *app) instrument() http.Handler {
 
 // A request the app sends, and what httpmetrics should record for it.
 type request struct {
-	method, path string
-	timeout      time.Duration
-	trace        bool
-	route        string // "-" for a request to a closed port
-	serverCode   string
-	clientCode   string
-	errorType    string
-	methodLabel  string
+	method, path    string
+	timeout         time.Duration
+	trace           bool
+	route           string // "-" for a request to a closed port
+	serverCode      string
+	serverErrorType string
+	clientCode      string
+	errorType       string
+	methodLabel     string
 }
 
 var requests = []request{
 	{method: "GET", path: "/api/users/42", route: "/api/users/{id}", serverCode: "200", clientCode: "200", trace: true},
 	{method: "POST", path: "/api/items", route: "/api/items", serverCode: "201", clientCode: "201"},
-	{method: "GET", path: "/api/fail", route: "/api/fail", serverCode: "500", clientCode: "500", errorType: "500", trace: true},
+	{method: "GET", path: "/api/fail", route: "/api/fail", serverCode: "500", serverErrorType: "500", clientCode: "500", errorType: "500", trace: true},
 	{method: "GET", path: "/nope", serverCode: "404", clientCode: "404", errorType: "404"},
 	{method: "PURGE", path: "/api/items", serverCode: "405", clientCode: "405", errorType: "405", methodLabel: "_OTHER"},
 	{method: "HEAD", path: "/api/users/7", route: "/api/users/{id}", serverCode: "200", clientCode: "200"},
-	{method: "GET", path: "/api/slow", timeout: 50 * time.Millisecond, route: "/api/slow", serverCode: "200", errorType: "timeout"},
+	{method: "GET", path: "/api/slow", timeout: 50 * time.Millisecond, route: "/api/slow", serverCode: "", serverErrorType: "canceled", errorType: "timeout"},
 	{method: "GET", path: "/refused", route: "-", errorType: "_OTHER"},
 	{method: "GET", path: "/api/users/9", route: "/api/users/{id}", serverCode: "200", clientCode: "200", trace: true},
 }
@@ -513,7 +516,7 @@ func (a *app) step(t *testing.T) {
 			return
 		}
 	}
-	l := labels("http_request_method", method, "http_response_status_code", req.serverCode, "http_route", req.route)
+	l := labels("http_request_method", method, "http_response_status_code", req.serverCode, "http_route", req.route, "error_type", req.serverErrorType)
 	a.exp.add("main", "http_server_request_duration_seconds_count", l, 1)
 	if req.trace {
 		a.exp.exemplars[id] = &expExemplar{metric: "http_server_request_duration_seconds", at: time.Now(), http: true}

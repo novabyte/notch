@@ -5,6 +5,7 @@ package collectors
 
 import (
 	"errors"
+	"math"
 	"os"
 	"syscall"
 	"time"
@@ -15,6 +16,9 @@ import (
 // architecture Go supports, as the Prometheus clients assume. The kernel
 // also reports it, as AT_CLKTCK in /proc/self/auxv.
 const clockTicks = 100
+
+// procSuperMagic is Linux's PROC_SUPER_MAGIC filesystem type for procfs.
+const procSuperMagic = 0x9fa0
 
 // The offsets of the record length and the name in the directory entries
 // syscall.ReadDirent returns.
@@ -39,10 +43,28 @@ type processReader struct {
 }
 
 func newProcessReader() processReader {
-	var st syscall.Stat_t
-	return processReader{
+	r := processReader{
 		pageSize: uint64(os.Getpagesize()),
-		statFds:  syscall.Stat("/proc/self/fd", &st) == nil && st.Size > 0,
+	}
+	var sfs syscall.Statfs_t
+	var st syscall.Stat_t
+	if syscall.Statfs("/proc/self/fd", &sfs) == nil && sfs.Type == procSuperMagic &&
+		statRetry("/proc/self/fd", &st) == nil && st.Size > 0 {
+		// Cross-check against directory count once so a non-count size is never
+		// mistaken for open FDs.
+		if n, err := r.countFdDir("/proc/self/fd"); err == nil && n > 0 {
+			r.statFds = true
+		}
+	}
+	return r
+}
+
+func statRetry(path string, st *syscall.Stat_t) error {
+	for {
+		err := syscall.Stat(path, st)
+		if err != syscall.EINTR {
+			return err
+		}
 	}
 }
 
@@ -61,8 +83,9 @@ func (r *processReader) read(s *processSample, want processFields) (has processF
 		case err == nil:
 			s.openFds = float64(n)
 			has |= processOpenFds
-		case (err == syscall.EMFILE || err == syscall.ENFILE) && has&processMaxFds != 0:
-			// No descriptor is left to count them with.
+		case err == syscall.EMFILE && has&processMaxFds != 0:
+			// This process hit its own RLIMIT_NOFILE; system-wide ENFILE does
+			// not imply this process exhausted process_max_fds.
 			s.openFds = s.maxFds
 			has |= processOpenFds
 		}
@@ -109,8 +132,11 @@ func (r *processReader) openFds() (int, error) {
 		return r.countFdDir("/proc/self/fd")
 	}
 	var st syscall.Stat_t
-	if err := syscall.Stat("/proc/self/fd", &st); err != nil {
+	if err := statRetry("/proc/self/fd", &st); err != nil {
 		return 0, err
+	}
+	if st.Size <= 0 {
+		return r.countFdDir("/proc/self/fd")
 	}
 	return int(st.Size), nil
 }
@@ -176,5 +202,14 @@ func readProcessStart() (time.Time, bool) {
 	if !ok {
 		return time.Time{}, false
 	}
-	return time.Unix(int64(btime), int64(st.starttime)*(1e9/clockTicks)), true
+	return processStartFromTicks(btime, st.starttime)
+}
+
+func processStartFromTicks(btime, starttime uint64) (time.Time, bool) {
+	sec := starttime / clockTicks
+	nsec := (starttime % clockTicks) * (1e9 / clockTicks)
+	if btime > math.MaxInt64 || sec > math.MaxInt64-btime {
+		return time.Time{}, false
+	}
+	return time.Unix(int64(btime+sec), int64(nsec)), true
 }

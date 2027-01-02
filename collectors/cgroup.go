@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"path"
 	"path/filepath"
@@ -82,12 +83,66 @@ type cgroupCollector struct {
 	memoryUsage, memoryWorkingSet   *notch.Gauge
 	oomKills                        *notch.Counter
 	pressure                        []cgroupPressure
+	readErrors                      *notch.CounterVec
+
+	primed  bool
+	initial cgroupInitial
+}
+
+type cgroupInitial struct {
+	cpuStatOK        bool
+	cpuUsage         uint64
+	hasCPUUsage      bool
+	cpuPeriods       uint64
+	hasCPUPeriods    bool
+	cpuThrottledPrds uint64
+	hasCPUThrotPrds  bool
+	cpuThrottled     uint64
+	hasCPUThrottled  bool
+	cpuLimit         float64
+	hasCPULimit      bool
+	cpuLimitErr      bool
+	memoryLimit      float64
+	hasMemoryLimit   bool
+	memoryLimitErr   bool
+	memoryUsage      uint64
+	hasMemoryUsage   bool
+	memoryWorkingSet uint64
+	hasWorkingSet    bool
+	oomKills         uint64
+	hasOOMKills      bool
+	pressureValues   [3]pressure
+	pressureReadOK   [3]bool
 }
 
 // cgroupPressure mirrors a pressure stall information file.
 type cgroupPressure struct {
+	name             string
 	file             string
 	waiting, stalled *notch.FloatCounter
+}
+
+type limitState uint8
+
+const (
+	limitMissing limitState = iota
+	limitOK
+	limitErr
+)
+
+func (c *cgroupCollector) probeLimit(file string, parse func([]byte) (float64, bool)) (float64, limitState) {
+	b, err := c.readErr(file)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0, limitMissing
+		}
+		return 0, limitErr
+	}
+	v, ok := parse(b)
+	if !ok {
+		return 0, limitErr
+	}
+	return v, limitOK
 }
 
 // registerCgroupDir registers the metrics of the cgroup directory dir, and
@@ -100,31 +155,66 @@ func registerCgroupDir(register link.Registrar, dir, root string) (update func()
 		memoryCurrent: filepath.Join(dir, "memory.current"),
 		memoryStat:    filepath.Join(dir, "memory.stat"),
 		memoryEvents:  filepath.Join(dir, "memory.events"),
+		primed:        true,
 	}
 	for _, r := range [...]string{"cpu", "memory", "io"} {
-		c.pressure = append(c.pressure, cgroupPressure{file: filepath.Join(dir, r+".pressure")})
+		c.pressure = append(c.pressure, cgroupPressure{name: r, file: filepath.Join(dir, r+".pressure")})
 	}
+	cpuMin, cpuOK, cpuErr := math.Inf(1), false, false
+	memMin, memOK, memErr := math.Inf(1), false, false
 	for _, d := range cgroupDirs(dir, root) {
 		cpuMax, memoryMax := filepath.Join(d, "cpu.max"), filepath.Join(d, "memory.max")
-		if _, ok := c.readLimit([]string{cpuMax}, parseCPUMax); ok {
+		switch v, st := c.probeLimit(cpuMax, parseCPUMax); st {
+		case limitOK:
 			c.cpuMax = append(c.cpuMax, cpuMax)
+			cpuMin = min(cpuMin, v)
+			cpuOK = true
+		case limitErr:
+			cpuErr = true
 		}
-		if _, ok := c.readLimit([]string{memoryMax}, parseLimit); ok {
+		switch v, st := c.probeLimit(memoryMax, parseLimit); st {
+		case limitOK:
 			c.memoryMax = append(c.memoryMax, memoryMax)
+			memMin = min(memMin, v)
+			memOK = true
+		case limitErr:
+			memErr = true
 		}
 	}
+	// If any existing ancestor limit file was unreadable or unparseable, do not
+	// silently ignore it and report a misleadingly high/unlimited value.
+	if cpuErr {
+		c.cpuMax = nil
+		c.initial.cpuLimitErr = true
+	} else if cpuOK {
+		c.initial.cpuLimit = cpuMin
+		c.initial.hasCPULimit = true
+	}
+	if memErr {
+		c.memoryMax = nil
+		c.initial.memoryLimitErr = true
+	} else if memOK {
+		c.initial.memoryLimit = memMin
+		c.initial.hasMemoryLimit = true
+	}
+
 	p := plan{noStart: true}
 	if b, ok := c.read(c.cpuStat); ok {
-		if _, ok := keyedValue(b, "usage_usec"); ok {
+		c.initial.cpuStatOK = true
+		if v, ok := keyedValue(b, "usage_usec"); ok {
+			c.initial.cpuUsage, c.initial.hasCPUUsage = v, true
 			p.floatCounter(&c.cpuUsage, "cgroup_cpu_usage_seconds_total", "Total CPU time consumed by the cgroup's tasks, in seconds.")
 		}
-		if _, ok := keyedValue(b, "nr_periods"); ok {
+		if v, ok := keyedValue(b, "nr_periods"); ok {
+			c.initial.cpuPeriods, c.initial.hasCPUPeriods = v, true
 			p.counter(&c.cpuPeriods, "cgroup_cpu_periods_total", "Number of enforcement periods of the cgroup's CPU limit that have elapsed.")
 		}
-		if _, ok := keyedValue(b, "nr_throttled"); ok {
+		if v, ok := keyedValue(b, "nr_throttled"); ok {
+			c.initial.cpuThrottledPrds, c.initial.hasCPUThrotPrds = v, true
 			p.counter(&c.cpuThrottledPeriods, "cgroup_cpu_throttled_periods_total", "Number of enforcement periods in which the cgroup's tasks were throttled.")
 		}
-		if _, ok := keyedValue(b, "throttled_usec"); ok {
+		if v, ok := keyedValue(b, "throttled_usec"); ok {
+			c.initial.cpuThrottled, c.initial.hasCPUThrottled = v, true
 			p.floatCounter(&c.cpuThrottled, "cgroup_cpu_throttled_seconds_total", "Total time the cgroup's tasks were throttled, in seconds.")
 		}
 	}
@@ -135,17 +225,21 @@ func registerCgroupDir(register link.Registrar, dir, root string) (update func()
 		p.gauge(&c.memoryLimit, "cgroup_memory_limit_bytes", "Memory limit of the cgroup in bytes, +Inf if unlimited.")
 	}
 	if b, ok := c.read(c.memoryCurrent); ok {
-		if _, ok := parseUint(bytes.TrimSpace(b)); ok {
+		if usage, ok := parseUint(bytes.TrimSpace(b)); ok {
+			c.initial.memoryUsage, c.initial.hasMemoryUsage = usage, true
 			p.gauge(&c.memoryUsage, "cgroup_memory_usage_bytes", "Memory used by the cgroup's tasks in bytes, including the page cache.")
 			if b, ok := c.read(c.memoryStat); ok {
-				if _, ok := keyedValue(b, "inactive_file"); ok {
+				if inactive, ok := keyedValue(b, "inactive_file"); ok {
+					c.initial.memoryWorkingSet = usage - min(inactive, usage)
+					c.initial.hasWorkingSet = true
 					p.gauge(&c.memoryWorkingSet, "cgroup_memory_working_set_bytes", "Memory used by the cgroup's tasks in bytes, without the inactive page cache.")
 				}
 			}
 		}
 	}
 	if b, ok := c.read(c.memoryEvents); ok {
-		if _, ok := keyedValue(b, "oom_kill"); ok {
+		if v, ok := keyedValue(b, "oom_kill"); ok {
+			c.initial.oomKills, c.initial.hasOOMKills = v, true
 			p.counter(&c.oomKills, "cgroup_memory_oom_kills_total", "Number of processes in the cgroup killed by the OOM killer.")
 		}
 	}
@@ -156,6 +250,8 @@ func registerCgroupDir(register link.Registrar, dir, root string) (update func()
 			continue
 		}
 		psi := parsePressure(b)
+		c.initial.pressureValues[i] = psi
+		c.initial.pressureReadOK[i] = true
 		if psi.hasSome {
 			p.floatCounter(&cp.waiting, "cgroup_pressure_"+r.name+"_waiting_seconds_total",
 				"Total time in which some of the cgroup's tasks were stalled on "+r.desc+", in seconds.")
@@ -168,20 +264,23 @@ func registerCgroupDir(register link.Registrar, dir, root string) (update func()
 	if len(p.metrics) == 0 {
 		return nil, fmt.Errorf("notch: cgroup collector: no cgroup v2 file readable in %s: %w", dir, errors.ErrUnsupported)
 	}
+	p.readErrors(&c.readErrors)
 	if err := p.register(register); err != nil {
 		return nil, err
 	}
-	c.pressure = slices.DeleteFunc(c.pressure, func(cp cgroupPressure) bool {
-		return cp.waiting == nil && cp.stalled == nil
-	})
 	return c.update, nil
 }
 
 // read reads the file at path into the collector's buffer.
 func (c *cgroupCollector) read(path string) ([]byte, bool) {
+	b, err := c.readErr(path)
+	return b, err == nil
+}
+
+func (c *cgroupCollector) readErr(path string) ([]byte, error) {
 	var err error
 	c.buf, err = readFile(path, c.buf)
-	return c.buf, err == nil
+	return c.buf, err
 }
 
 // readLimit returns the lowest of the limits that parse reads from files,
@@ -206,19 +305,34 @@ func (c *cgroupCollector) readLimit(files []string, parse func([]byte) (float64,
 }
 
 func (c *cgroupCollector) update() {
+	if c.primed {
+		c.primed = false
+		c.applyInitial()
+		return
+	}
 	if c.cpuUsage != nil || c.cpuPeriods != nil || c.cpuThrottledPeriods != nil || c.cpuThrottled != nil {
 		if b, ok := c.read(c.cpuStat); ok {
 			setMicroseconds(c.cpuUsage, b, "usage_usec")
 			setCount(c.cpuPeriods, b, "nr_periods")
 			setCount(c.cpuThrottledPeriods, b, "nr_throttled")
 			setMicroseconds(c.cpuThrottled, b, "throttled_usec")
+		} else {
+			c.readErrors.With("cgroup", "cpu_stat").Inc()
 		}
 	}
-	if v, ok := c.readLimit(c.cpuMax, parseCPUMax); ok {
-		c.cpuLimit.Set(v)
+	if c.cpuLimit != nil {
+		if v, ok := c.readLimit(c.cpuMax, parseCPUMax); ok {
+			c.cpuLimit.Set(v)
+		} else {
+			c.readErrors.With("cgroup", "cpu_max").Inc()
+		}
 	}
-	if v, ok := c.readLimit(c.memoryMax, parseLimit); ok {
-		c.memoryLimit.Set(v)
+	if c.memoryLimit != nil {
+		if v, ok := c.readLimit(c.memoryMax, parseLimit); ok {
+			c.memoryLimit.Set(v)
+		} else {
+			c.readErrors.With("cgroup", "memory_max").Inc()
+		}
 	}
 	if c.memoryUsage != nil {
 		if b, ok := c.read(c.memoryCurrent); ok {
@@ -228,21 +342,35 @@ func (c *cgroupCollector) update() {
 					if b, ok := c.read(c.memoryStat); ok {
 						if inactive, ok := keyedValue(b, "inactive_file"); ok {
 							c.memoryWorkingSet.Set(float64(usage - min(inactive, usage)))
+						} else {
+							c.readErrors.With("cgroup", "memory_stat").Inc()
 						}
+					} else {
+						c.readErrors.With("cgroup", "memory_stat").Inc()
 					}
 				}
+			} else {
+				c.readErrors.With("cgroup", "memory_current").Inc()
 			}
+		} else {
+			c.readErrors.With("cgroup", "memory_current").Inc()
 		}
 	}
 	if c.oomKills != nil {
 		if b, ok := c.read(c.memoryEvents); ok {
 			setCount(c.oomKills, b, "oom_kill")
+		} else {
+			c.readErrors.With("cgroup", "memory_events").Inc()
 		}
 	}
 	for i := range c.pressure {
 		cp := &c.pressure[i]
+		if cp.waiting == nil && cp.stalled == nil {
+			continue
+		}
 		b, ok := c.read(cp.file)
 		if !ok {
+			c.readErrors.With("cgroup", "pressure_"+cp.name).Inc()
 			continue
 		}
 		psi := parsePressure(b)
@@ -253,6 +381,61 @@ func (c *cgroupCollector) update() {
 			link.SetFloatCounter(cp.stalled, float64(psi.full)/1e6)
 		}
 	}
+}
+
+func (c *cgroupCollector) applyInitial() {
+	init := c.initial
+	if init.cpuLimitErr {
+		c.readErrors.With("cgroup", "cpu_max").Inc()
+	}
+	if init.memoryLimitErr {
+		c.readErrors.With("cgroup", "memory_max").Inc()
+	}
+	if init.cpuStatOK {
+		if c.cpuUsage != nil && init.hasCPUUsage {
+			link.SetFloatCounter(c.cpuUsage, float64(init.cpuUsage)/1e6)
+		}
+		if c.cpuPeriods != nil && init.hasCPUPeriods {
+			link.SetCounter(c.cpuPeriods, init.cpuPeriods)
+		}
+		if c.cpuThrottledPeriods != nil && init.hasCPUThrotPrds {
+			link.SetCounter(c.cpuThrottledPeriods, init.cpuThrottledPrds)
+		}
+		if c.cpuThrottled != nil && init.hasCPUThrottled {
+			link.SetFloatCounter(c.cpuThrottled, float64(init.cpuThrottled)/1e6)
+		}
+	}
+	if c.cpuLimit != nil && init.hasCPULimit {
+		c.cpuLimit.Set(init.cpuLimit)
+	}
+	if c.memoryLimit != nil && init.hasMemoryLimit {
+		c.memoryLimit.Set(init.memoryLimit)
+	}
+	if c.memoryUsage != nil && init.hasMemoryUsage {
+		c.memoryUsage.Set(float64(init.memoryUsage))
+	}
+	if c.memoryWorkingSet != nil && init.hasWorkingSet {
+		c.memoryWorkingSet.Set(float64(init.memoryWorkingSet))
+	}
+	if c.oomKills != nil && init.hasOOMKills {
+		link.SetCounter(c.oomKills, init.oomKills)
+	}
+	for i := range c.pressure {
+		cp := &c.pressure[i]
+		if !init.pressureReadOK[i] {
+			continue
+		}
+		psi := init.pressureValues[i]
+		if cp.waiting != nil && psi.hasSome {
+			link.SetFloatCounter(cp.waiting, float64(psi.some)/1e6)
+		}
+		if cp.stalled != nil && psi.hasFull {
+			link.SetFloatCounter(cp.stalled, float64(psi.full)/1e6)
+		}
+	}
+	c.pressure = slices.DeleteFunc(c.pressure, func(cp cgroupPressure) bool {
+		return cp.waiting == nil && cp.stalled == nil
+	})
 }
 
 func setMicroseconds(c *notch.FloatCounter, data []byte, key string) {
@@ -339,10 +522,20 @@ func parsePressure(data []byte) pressure {
 }
 
 // resolveCgroupDir returns the directory of the cgroup v2 described by
-// /proc/self/cgroup, under the cgroup2 mount of /proc/self/mountinfo that
-// contains it, or under /sys/fs/cgroup if mountinfo lists none, and the
-// directory of that mount.
+// /proc/self/cgroup, under the most specific matching cgroup2 mount of
+// /proc/self/mountinfo, or under /sys/fs/cgroup if mountinfo lists none, and
+// the directory of that mount.
 func resolveCgroupDir(cgroup, mountinfo []byte) (dir, root string, err error) {
+	return resolveCgroupDirWithCheck(cgroup, mountinfo, nil)
+}
+
+type cgroupCandidate struct {
+	dir     string
+	root    string
+	rootLen int
+}
+
+func resolveCgroupDirWithCheck(cgroup, mountinfo []byte, readable func(string) bool) (dir, root string, err error) {
 	p, ok := cgroupV2Path(cgroup)
 	if !ok {
 		return "", "", fmt.Errorf("notch: cgroup collector: no cgroup v2 hierarchy: %w", errors.ErrUnsupported)
@@ -358,12 +551,37 @@ func resolveCgroupDir(cgroup, mountinfo []byte) (dir, root string, err error) {
 	if len(mounts) == 0 {
 		return path.Join("/sys/fs/cgroup", p), "/sys/fs/cgroup", nil
 	}
+	var cands []cgroupCandidate
 	for _, mnt := range mounts {
 		if rel, ok := cutCgroupRoot(p, mnt.root); ok {
-			return path.Join(mnt.point, rel), path.Clean(mnt.point), nil
+			cands = append(cands, cgroupCandidate{
+				dir:     path.Join(mnt.point, rel),
+				root:    path.Clean(mnt.point),
+				rootLen: len(mnt.root),
+			})
 		}
 	}
-	return "", "", fmt.Errorf("notch: cgroup collector: cgroup %s isn't under a cgroup2 mount: %w", p, errors.ErrUnsupported)
+	if len(cands) == 0 {
+		return "", "", fmt.Errorf("notch: cgroup collector: cgroup %s isn't under a cgroup2 mount: %w", p, errors.ErrUnsupported)
+	}
+	// Rank most specific (longest) mount root first, preserving mountinfo order on ties.
+	slices.SortStableFunc(cands, func(a, b cgroupCandidate) int {
+		if a.rootLen > b.rootLen {
+			return -1
+		}
+		if a.rootLen < b.rootLen {
+			return 1
+		}
+		return 0
+	})
+	if readable != nil {
+		for _, cand := range cands {
+			if readable(cand.dir) {
+				return cand.dir, cand.root, nil
+			}
+		}
+	}
+	return cands[0].dir, cands[0].root, nil
 }
 
 // cgroupDirs returns dir and the directories of its ancestors up to root,
@@ -449,13 +667,16 @@ func isOctal(c byte) bool {
 // cutCgroupRoot returns p relative to the root of a mount, if the mount
 // contains it.
 func cutCgroupRoot(p, root string) (string, bool) {
+	if root == "" || root[0] != '/' {
+		return "", false
+	}
 	if root == "/" {
 		return p, true
 	}
 	if p == root {
 		return "/", true
 	}
-	if rel, ok := strings.CutPrefix(p, root); ok && rel[0] == '/' {
+	if rel, ok := strings.CutPrefix(p, root); ok && len(rel) > 0 && rel[0] == '/' {
 		return rel, true
 	}
 	return "", false

@@ -1,0 +1,79 @@
+// Copyright 2026 Chris Molozian, and Notch Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+// Package rpcmetrics instruments RPC servers and clients (such as ConnectRPC
+// and grpc-go) with metrics from a notch.Scope without importing any RPC
+// framework: a latency histogram by system, service, method, status code and
+// error type, and a gauge of active calls in flight.
+//
+// Unlike HTTP middleware alone, RPC interceptors observe gRPC status trailers
+// and Connect streaming end-of-stream errors that travel over HTTP 200. Pair
+// rpcmetrics with your RPC framework's interceptors using Start and End:
+//
+//	reg := notch.NewRegistry()
+//	srv := notch.Must(rpcmetrics.NewServer(reg.Scope(), rpcmetrics.ServerConfig{
+//		System: rpcmetrics.SystemConnect,
+//	}))
+//
+//	// ConnectRPC unary interceptor recipe:
+//	//
+//	// func (i *interceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
+//	// 	return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+//	// 		call := srv.Start(req.Spec().Procedure)
+//	// 		panicked := true
+//	// 		defer func() {
+//	// 			if panicked {
+//	// 				call.EndPanic(ctx)
+//	// 			}
+//	// 		}()
+//	// 		resp, err := next(ctx, req)
+//	// 		panicked = false
+//	// 		if err != nil {
+//	// 			call.End(ctx, connect.CodeOf(err).String())
+//	// 		} else {
+//	// 			call.End(ctx, rpcmetrics.CodeOK)
+//	// 		}
+//	// 		return resp, err
+//	// 	}
+//	// }
+//	//
+//	// grpc-go unary server interceptor recipe:
+//	//
+//	// func unaryInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+//	// 	call := srv.Start(info.FullMethod)
+//	// 	panicked := true
+//	// 	defer func() {
+//	// 		if panicked {
+//	// 			call.EndPanic(ctx)
+//	// 		}
+//	// 	}()
+//	// 	resp, err := handler(ctx, req)
+//	// 	panicked = false
+//	// 	call.End(ctx, rpcmetrics.GRPCStatusCode(uint32(status.Code(err))))
+//	// 	return resp, err
+//	// }
+//
+// The metrics registered are:
+//
+//	Metric                       Labels
+//	rpc_server_duration_seconds  rpc_system, rpc_service, rpc_method, rpc_status_code, error_type
+//	rpc_server_active_requests
+//	rpc_client_duration_seconds  rpc_system, rpc_service, rpc_method, rpc_status_code, error_type
+//	rpc_client_active_requests
+//
+// The histograms count completed calls too: rate(..._count[5m]) is the call
+// rate. Their default buckets are the OpenTelemetry duration buckets from 5ms
+// to 10s, and their unit is seconds (which the otlp package exports as s).
+//
+// Status codes are normalized to canonical lowercase gRPC/Connect names
+// ("ok", "canceled", "unavailable", etc.) or "_OTHER" for unrecognized values.
+// error_type is empty for "ok", "panic" for Call.EndPanic, and the normalized
+// status code for all other errors.
+//
+// Set Procedures in ServerConfig or ClientConfig to restrict rpc_service and
+// rpc_method to a known allowlist of "/pkg.Service/Method" procedures; unknown
+// procedures are recorded as "_OTHER" to bound series cardinality.
+//
+// Recording a call with Start and End does not allocate once the series
+// exists, provided any Exemplars callback does not allocate.
+package rpcmetrics

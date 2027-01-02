@@ -62,7 +62,7 @@ func ExampleThrottle_Wrap() {
 		panic(err)
 	}
 	pool := notch.Must(overload.NewPool(reg.Scope(), "worker", 16))
-	server := notch.Must(httpmetrics.NewServer(reg.Scope()))
+	server := notch.Must(httpmetrics.NewServer(reg.Scope(), httpmetrics.ServerConfig{}))
 	throttle := notch.Must(overload.NewThrottle(reg.Scope(), overload.ThrottleConfig{
 		Heuristics: pool.Heuristics(100 * time.Millisecond),
 		Throughput: overload.HTTPThroughput(),
@@ -130,7 +130,7 @@ func ExampleSaturationHeuristics() {
 			io.WriteString(w, reply)
 		}
 	})
-	server := notch.Must(httpmetrics.NewServer(scope))
+	server := notch.Must(httpmetrics.NewServer(scope, httpmetrics.ServerConfig{}))
 	throttle := notch.Must(overload.NewThrottle(scope, overload.ThrottleConfig{
 		Heuristics: overload.SaturationHeuristics(100*time.Millisecond, "worker_wait_seconds", "worker_requests"),
 		Throughput: overload.HTTPThroughput(),

@@ -1,8 +1,8 @@
 // Copyright 2026 Chris Molozian, and Notch Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package link gives the collectors, httpmetrics, otlp and overload
-// packages the parts of package notch they need that aren't exported. Package notch sets the
+// Package link gives the collectors, httpmetrics, notchtest, otlp, overload
+// and rpcmetrics packages the parts of package notch they need that aren't exported. Package notch sets the
 // functions when it's initialized. Registries, scopes and handles are
 // passed as any, since this package can't import notch.
 package link

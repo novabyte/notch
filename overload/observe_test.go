@@ -414,7 +414,7 @@ func TestHTTPAndRuntimeSignals(t *testing.T) {
 	if err := collectors.RegisterGoRuntimeMetrics(reg.Scope()); err != nil {
 		t.Fatal(err)
 	}
-	server := notch.Must(httpmetrics.NewServer(reg.Scope()))
+	server := notch.Must(httpmetrics.NewServer(reg.Scope(), httpmetrics.ServerConfig{}))
 	ts := httptest.NewServer(server.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(time.Millisecond)
 	})))

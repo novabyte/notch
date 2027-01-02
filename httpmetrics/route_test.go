@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/novabyte/notch"
 )
@@ -76,17 +77,7 @@ func TestRoute(t *testing.T) {
 	}
 }
 
-func TestClientWithRouteInvalid(t *testing.T) {
-	reg := notch.NewRegistry()
-	if _, err := NewClient(reg.Scope(), WithRoute(contextRoute)); !errors.Is(err, notch.ErrInvalid) {
-		t.Errorf("NewClient with WithRoute: got %v, want ErrInvalid", err)
-	}
-	if _, err := NewClient(reg.Scope(), WithRoute(nil)); !errors.Is(err, notch.ErrInvalid) {
-		t.Errorf("NewClient with WithRoute(nil): got %v, want ErrInvalid", err)
-	}
-}
-
-// TestServerRouteFallback checks that WithRoute's function gives the
+// TestServerRouteFallback checks that Route's function gives the
 // route of a request, CONNECT included, when it returns one, and that the
 // ServeMux pattern does otherwise, and that it's called once per request,
 // with the request the handler got.
@@ -107,13 +98,15 @@ func TestServerRouteFallback(t *testing.T) {
 			reg := notch.NewRegistry()
 			var handled *http.Request
 			calls := 0
-			s := notch.Must(NewServer(reg.Scope(), WithRoute(func(r *http.Request) string {
-				calls++
-				if r != handled {
-					t.Error("route got another request than the handler")
-				}
-				return tc.route
-			})))
+			s := notch.Must(NewServer(reg.Scope(), ServerConfig{
+				Route: func(r *http.Request) string {
+					calls++
+					if r != handled {
+						t.Error("route got another request than the handler")
+					}
+					return tc.route
+				},
+			}))
 			h := s.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handled = r }))
 			req := httptest.NewRequest(tc.method, "/", nil)
 			req.Pattern = tc.pattern
@@ -122,25 +115,124 @@ func TestServerRouteFallback(t *testing.T) {
 				t.Errorf("route called %d times, want 1", calls)
 			}
 			equalLines(t, samples(t, reg, "_count"), []string{
-				fmt.Sprintf(`http_server_request_duration_seconds_count{http_request_method=%q,http_response_status_code="200",http_route=%q} 1`, tc.method, tc.want),
+				fmt.Sprintf(`http_server_request_duration_seconds_count{error_type="",http_request_method=%q,http_response_status_code="200",http_route=%q} 1`, tc.method, tc.want),
 			})
 		})
 	}
 }
 
-// TestServerCallbackPanic checks that a panicking WithRoute or
-// WithExemplars function leaves no request in flight.
+// TestServerProcedures checks bounded RPC procedure matching on ConnectRPC and
+// gRPC handlers mounted under a service prefix or ServeHTTP.
+func TestServerProcedures(t *testing.T) {
+	reg := notch.NewRegistry()
+	s := notch.Must(NewServer(reg.Scope(), ServerConfig{
+		Procedures: []string{
+			"/acme.users.v1.UserService/GetUser",
+			"acme.users.v1.UserService/ListUsers",
+		},
+	}))
+	mux := http.NewServeMux()
+	mux.HandleFunc("/acme.users.v1.UserService/", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	h := s.Wrap(mux)
+	for _, path := range []string{
+		"/acme.users.v1.UserService/GetUser",
+		"/acme.users.v1.UserService/ListUsers",
+		"/acme.users.v1.UserService/RandomScannerPath",
+	} {
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", path, nil))
+	}
+	equalLines(t, samples(t, reg, "_count"), []string{
+		`http_server_request_duration_seconds_count{error_type="",http_request_method="POST",http_response_status_code="200",http_route="/acme.users.v1.UserService/"} 1`,
+		`http_server_request_duration_seconds_count{error_type="",http_request_method="POST",http_response_status_code="200",http_route="/acme.users.v1.UserService/GetUser"} 1`,
+		`http_server_request_duration_seconds_count{error_type="",http_request_method="POST",http_response_status_code="200",http_route="/acme.users.v1.UserService/ListUsers"} 1`,
+	})
+
+	for _, bad := range []string{"", " ", "no-slash", "/trailing/"} {
+		if _, err := NewServer(notch.NewRegistry().Scope(), ServerConfig{Procedures: []string{bad}}); !errors.Is(err, notch.ErrInvalid) {
+			t.Errorf("Procedures[%q]: got %v, want ErrInvalid", bad, err)
+		}
+	}
+}
+
+// TestServerFilter checks that Filter skips recording when it returns false.
+func TestServerFilter(t *testing.T) {
+	reg := notch.NewRegistry()
+	s := notch.Must(NewServer(reg.Scope(), ServerConfig{
+		Filter: func(r *http.Request) bool {
+			return r.URL.Path != "/healthz" && r.URL.Path != "/metrics"
+		},
+	}))
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("GET /users/{id}", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	h := s.Wrap(mux)
+	for _, p := range []string{"/healthz", "/metrics", "/users/42"} {
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", p, nil))
+	}
+	equalLines(t, samples(t, reg, "_count"), []string{
+		`http_server_request_duration_seconds_count{error_type="",http_request_method="GET",http_response_status_code="200",http_route="/users/{id}"} 1`,
+	})
+}
+
+// TestServerRecordPattern checks that RecordPattern preserves ServeMux patterns
+// across request-copying middleware (both with CapturePattern for
+// http.TimeoutHandler and via ResponseWriter unwrapping for context middleware).
+func TestServerRecordPattern(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /users/{id}", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("GET /slow", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(time.Second):
+		}
+	})
+
+	t.Run("TimeoutHandler", func(t *testing.T) {
+		reg := notch.NewRegistry()
+		s := notch.Must(NewServer(reg.Scope(), ServerConfig{CapturePattern: true}))
+		h := s.Wrap(http.TimeoutHandler(RecordPattern(mux), 30*time.Millisecond, "timeout"))
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/users/7", nil))
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/slow", nil))
+		equalLines(t, samples(t, reg, "_count"), []string{
+			`http_server_request_duration_seconds_count{error_type="",http_request_method="GET",http_response_status_code="200",http_route="/users/{id}"} 1`,
+			`http_server_request_duration_seconds_count{error_type="503",http_request_method="GET",http_response_status_code="503",http_route="/slow"} 1`,
+		})
+	})
+
+	t.Run("ContextMiddlewareWithoutCapturePattern", func(t *testing.T) {
+		reg := notch.NewRegistry()
+		s := notch.Must(NewServer(reg.Scope(), ServerConfig{}))
+		ctxMW := func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), routeKey{}, "val")))
+			})
+		}
+		h := s.Wrap(ctxMW(RecordPattern(mux)))
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/users/9", nil))
+		equalLines(t, samples(t, reg, "_count"), []string{
+			`http_server_request_duration_seconds_count{error_type="",http_request_method="GET",http_response_status_code="200",http_route="/users/{id}"} 1`,
+		})
+	})
+}
+
+// TestServerCallbackPanic checks that a panicking Route or
+// Exemplars function leaves no request in flight.
 func TestServerCallbackPanic(t *testing.T) {
 	errBoom := errors.New("boom")
 	for _, tc := range []struct {
 		name string
-		opt  Option
+		cfg  ServerConfig
 	}{
-		{"WithRoute", WithRoute(func(*http.Request) string { panic(errBoom) })},
-		{"WithExemplars", WithExemplars(func(*http.Request) notch.TraceContext { panic(errBoom) })},
+		{"Route", ServerConfig{Route: func(*http.Request) string { panic(errBoom) }}},
+		{"Exemplars", ServerConfig{Exemplars: func(*http.Request) notch.TraceContext { panic(errBoom) }}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := notch.Must(NewServer(notch.NewRegistry().Scope(), tc.opt))
+			s := notch.Must(NewServer(notch.NewRegistry().Scope(), tc.cfg))
 			h := s.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 			func() {
 				defer func() {
@@ -163,11 +255,15 @@ func TestServerCallbackPanic(t *testing.T) {
 func TestServerRouter(t *testing.T) {
 	reg := notch.NewRegistry()
 	calls := 0
-	inner := notch.Must(NewServer(reg.Scope().Tagged(notch.Labels{"handler": "inner"}), WithRoute(func(r *http.Request) string {
-		calls++
-		return contextRoute(r)
-	})))
-	outer := notch.Must(NewServer(reg.Scope().Tagged(notch.Labels{"handler": "outer"}), WithRoute(contextRoute)))
+	inner := notch.Must(NewServer(reg.Scope().Tagged(notch.Labels{"handler": "inner"}), ServerConfig{
+		Route: func(r *http.Request) string {
+			calls++
+			return contextRoute(r)
+		},
+	}))
+	outer := notch.Must(NewServer(reg.Scope().Tagged(notch.Labels{"handler": "outer"}), ServerConfig{
+		Route: contextRoute,
+	}))
 	errBoom := errors.New("boom")
 	router := &testRouter{
 		middleware: inner.Wrap,
@@ -201,25 +297,25 @@ func TestServerRouter(t *testing.T) {
 	equalLines(t, samples(t, reg, "_count", "active"), []string{
 		`http_server_active_requests{handler="inner"} 0`,
 		`http_server_active_requests{handler="outer"} 0`,
-		`http_server_request_duration_seconds_count{handler="inner",http_request_method="GET",http_response_status_code="",http_route="/panic"} 1`,
-		`http_server_request_duration_seconds_count{handler="inner",http_request_method="GET",http_response_status_code="200",http_route="/users/{id}"} 2`,
-		`http_server_request_duration_seconds_count{handler="inner",http_request_method="GET",http_response_status_code="404",http_route=""} 1`,
-		`http_server_request_duration_seconds_count{handler="inner",http_request_method="POST",http_response_status_code="201",http_route="/items"} 1`,
-		`http_server_request_duration_seconds_count{handler="outer",http_request_method="GET",http_response_status_code="",http_route=""} 1`,
-		`http_server_request_duration_seconds_count{handler="outer",http_request_method="GET",http_response_status_code="200",http_route=""} 2`,
-		`http_server_request_duration_seconds_count{handler="outer",http_request_method="GET",http_response_status_code="404",http_route=""} 1`,
-		`http_server_request_duration_seconds_count{handler="outer",http_request_method="POST",http_response_status_code="201",http_route=""} 1`,
+		`http_server_request_duration_seconds_count{error_type="panic",handler="inner",http_request_method="GET",http_response_status_code="",http_route="/panic"} 1`,
+		`http_server_request_duration_seconds_count{error_type="",handler="inner",http_request_method="GET",http_response_status_code="200",http_route="/users/{id}"} 2`,
+		`http_server_request_duration_seconds_count{error_type="",handler="inner",http_request_method="GET",http_response_status_code="404",http_route=""} 1`,
+		`http_server_request_duration_seconds_count{error_type="",handler="inner",http_request_method="POST",http_response_status_code="201",http_route="/items"} 1`,
+		`http_server_request_duration_seconds_count{error_type="panic",handler="outer",http_request_method="GET",http_response_status_code="",http_route=""} 1`,
+		`http_server_request_duration_seconds_count{error_type="",handler="outer",http_request_method="GET",http_response_status_code="200",http_route=""} 2`,
+		`http_server_request_duration_seconds_count{error_type="",handler="outer",http_request_method="GET",http_response_status_code="404",http_route=""} 1`,
+		`http_server_request_duration_seconds_count{error_type="",handler="outer",http_request_method="POST",http_response_status_code="201",http_route=""} 1`,
 	})
 }
 
-// TestServerRouterMounted checks that WithRoute's function gives the
+// TestServerRouterMounted checks that Route's function gives the
 // routes of a router mounted under a ServeMux pattern, behind
 // http.StripPrefix or not, which the copies of the request the router
 // passes on keep, and that the pattern is the route of the requests the
 // router matched no route for.
 func TestServerRouterMounted(t *testing.T) {
 	reg := notch.NewRegistry()
-	s := notch.Must(NewServer(reg.Scope(), WithRoute(contextRoute)))
+	s := notch.Must(NewServer(reg.Scope(), ServerConfig{Route: contextRoute}))
 	handle := func(w http.ResponseWriter, r *http.Request) {}
 	mux := http.NewServeMux()
 	mux.Handle("/api/", &testRouter{middleware: s.Wrap, templates: []string{"/api/users/{id}"}, handler: handle})
@@ -228,8 +324,8 @@ func TestServerRouterMounted(t *testing.T) {
 		mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", target, nil))
 	}
 	equalLines(t, samples(t, reg, "_count"), []string{
-		`http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="200",http_route="/api/users/{id}"} 1`,
-		`http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="200",http_route="/users/{id}"} 1`,
-		`http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="404",http_route="/api/"} 1`,
+		`http_server_request_duration_seconds_count{error_type="",http_request_method="GET",http_response_status_code="200",http_route="/api/users/{id}"} 1`,
+		`http_server_request_duration_seconds_count{error_type="",http_request_method="GET",http_response_status_code="200",http_route="/users/{id}"} 1`,
+		`http_server_request_duration_seconds_count{error_type="",http_request_method="GET",http_response_status_code="404",http_route="/api/"} 1`,
 	})
 }

@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package notchtest reads the metrics of a notch.Registry in tests of the
-// code that records them. It reads them as a scraper does, from the text
-// format Registry.AppendText writes, so each call scrapes the registry and
-// runs its OnCollect functions, and it needs no other API of package
-// notch.
+// code that records them. Samples, Value, Families and Exemplars collect
+// directly from the registry (running its OnCollect functions and collectors)
+// with full fidelity for UTF-8 names, units, start times, native histograms
+// and exemplars; Compare compares text-format output with normalized label
+// order.
 //
 //	reg := notch.NewRegistry()
 //	srv := newServer(reg.Scope()) // the code under test
@@ -27,12 +28,11 @@
 // of its families add every series up in one, and its registry's scrapes
 // are empty, so notchtest finds no samples in it.
 //
-// Names are those of the text format: a counter's sample has the
-// counter's name, and a histogram's samples are its _bucket samples, with
-// their le labels, its _sum and its _count. In a registry created with
-// notch.WithUTF8Names, AppendText escapes names that aren't classic with
-// underscores, so the samples and output of a.b_total are named a_b_total.
-// The family, sample and label names given to Samples, Value and Compare
-// may be either: a.b_total finds a_b_total. Values are float64s, so counts
-// are exact up to 2^53.
+// For Samples and Value, sample names match the registered family names
+// exactly (without underscore escaping collisions in registries created with
+// notch.WithUTF8Names): a counter's sample has the counter's name, and a
+// histogram's samples are its _bucket samples (with le labels), its _sum and
+// its _count. Values are float64s, so counts are exact up to 2^53. Use
+// Families and Exemplars to inspect family metadata, native histogram buckets,
+// start times and trace exemplars directly.
 package notchtest

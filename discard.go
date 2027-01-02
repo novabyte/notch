@@ -12,7 +12,7 @@ import (
 // for code that takes a *Scope when the program wants no metrics, as
 // io.Discard is a writer whose output goes nowhere:
 //
-//	server, err := httpmetrics.NewServer(notch.NewDiscard())
+//	server, err := httpmetrics.NewServer(notch.NewDiscard(), httpmetrics.ServerConfig{})
 //
 // The scope is the root scope of a registry of its own, which is never
 // scraped or exported. Updates on metrics created on it, or on scopes

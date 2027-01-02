@@ -67,11 +67,9 @@ jobs:
                 restore-keys: 'go-test-${{ runner.os }}-${{ matrix.go }}-${{ steps.go.outputs.version }}-'
         -   name: 'Tests'
             run: |
-                if [ "${{ runner.os }}" = "Windows" ]; then
-                    go test ./...
-                else
-                    go test -race $(go list ./... | grep -v '/overload/internal/sim$')
-                fi
+                set -eo pipefail
+                pkgs=$(go list ./... | grep -v '/overload/internal/sim$')
+                go test -race $pkgs
         -   name: 'Allocation tests'
             if: "runner.os != 'Windows'"
             run: 'go test -run Allocations ./...'
@@ -166,6 +164,18 @@ jobs:
                 if [ -n "$unformatted" ]; then
                     echo "Run gofmt -w on:"
                     echo "$unformatted"
+                    exit 1
+                fi
+        -   name: 'Check zero external dependencies (notch)'
+            run: |
+                if grep -q '^require' go.mod; then
+                    echo "Root go.mod must not require third-party dependencies."
+                    exit 1
+                fi
+                deps=$(go list -mod=readonly -deps -test -f '{{if not .Standard}}{{.ImportPath}}{{end}}' ./... | grep -v '^github\.com/novabyte/notch' || true)
+                if [ -n "$deps" ]; then
+                    echo "Unexpected third-party dependencies in root module:"
+                    echo "$deps"
                     exit 1
                 fi
         -   name: 'Check go.mod (notch)'

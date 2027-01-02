@@ -36,6 +36,58 @@ var goExactSums = map[string]string{
 // mirrors the others.
 var goDefaultMetrics = []string{"/gc/gogc:percent", "/gc/gomemlimit:bytes", "/sched/gomaxprocs:threads"}
 
+// A GoOption configures which runtime/metrics entries RegisterGo or
+// RegisterGoRuntimeMetrics exports.
+type GoOption func(*goConfig)
+
+type goConfig struct {
+	names   []string
+	filters []func(string) bool
+}
+
+// WithRuntimeMetrics selects specific runtime/metrics names (for example
+// "/sched/latencies:seconds") to export. Passed to RegisterGo, it adds those
+// runtime metrics alongside the default Go metrics without enabling all ~60
+// runtime families. Passed to RegisterGoRuntimeMetrics, it restricts
+// registration to only the selected runtime metrics (combined with any
+// WithRuntimeMetricFilter options).
+func WithRuntimeMetrics(names ...string) GoOption {
+	list := slices.Clone(names)
+	return func(c *goConfig) {
+		c.names = append(c.names, list...)
+	}
+}
+
+// WithRuntimeMetricFilter selects runtime/metrics entries for which match
+// returns true (called with the runtime/metrics name such as
+// "/sched/latencies:seconds"). Passed to RegisterGo, matching entries are
+// added alongside the default Go metrics. Passed to RegisterGoRuntimeMetrics,
+// it restricts registration to matching entries (combined with any
+// WithRuntimeMetrics options).
+func WithRuntimeMetricFilter(match func(name string) bool) GoOption {
+	return func(c *goConfig) {
+		if match != nil {
+			c.filters = append(c.filters, match)
+		}
+	}
+}
+
+func (cfg *goConfig) hasSelection() bool {
+	return len(cfg.names) > 0 || len(cfg.filters) > 0
+}
+
+func (cfg *goConfig) matches(name string) bool {
+	if slices.Contains(cfg.names, name) {
+		return true
+	}
+	for _, fn := range cfg.filters {
+		if fn(name) {
+			return true
+		}
+	}
+	return false
+}
+
 // RegisterGo registers metrics about the Go runtime in s, the ones the
 // Prometheus Go client registers by default (since its v1.20), with its
 // names and types, and its help texts except those of the gauges of
@@ -75,26 +127,34 @@ var goDefaultMetrics = []string{"/gc/gogc:percent", "/gc/gomemlimit:bytes", "/sc
 // covers its pauses (each stop-the-world pause on its own, where the
 // summary adds up those of a cycle).
 //
-// The other runtime metrics, histograms included, are opt-in, with
+// Additional runtime/metrics entries (such as "/sched/latencies:seconds" for
+// package overload) can be added selectively with WithRuntimeMetrics or
+// WithRuntimeMetricFilter, or all of them can be registered with
 // RegisterGoRuntimeMetrics.
 //
 // The values are read when the collector is registered, then on each
 // scrape with a single runtime/metrics.Read call, ReadGCStats and
 // ThreadCreateProfile, none of which allocates. Registering the collector
 // again in the same scope does nothing.
-func RegisterGo(s *notch.Scope) error {
-	return addGoCollector(s, "go", false)
+func RegisterGo(s *notch.Scope, opts ...GoOption) error {
+	var cfg goConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return addGoCollector(s, "go", false, cfg)
 }
 
 // RegisterGoRuntimeMetrics registers in s the metrics of the
 // runtime/metrics package that RegisterGo leaves out, which the Prometheus
 // Go client exports with its MetricsAll option: every runtime metric but
-// the GODEBUG and deprecated ones and RegisterGo's three. It adds about 60
-// families, 7 of them histograms, and about 250 samples, where RegisterGo
-// has under 30 of each (as of Go 1.26), so register it only where they're
-// needed, for example to look into the scheduler's latencies or the
-// garbage collector's CPU time. Register it with RegisterGo, in the same
-// scope: the two register different metrics.
+// the GODEBUG and deprecated ones and RegisterGo's three. Without options it
+// adds about 60 families, 7 of them histograms, and about 250 samples (as of
+// Go 1.26). Pass WithRuntimeMetrics or WithRuntimeMetricFilter to register
+// only the runtime metrics needed (for example "/sched/latencies:seconds" for
+// package overload). Register it with RegisterGo, in the same scope: the two
+// register different metrics.
 //
 // The metrics are named like the Prometheus Go client names them: go_,
 // then the metric's path and unit with the characters invalid in a name
@@ -102,8 +162,9 @@ func RegisterGo(s *notch.Scope) error {
 // /gc/cycles/total:gc-cycles is go_gc_cycles_total_gc_cycles_total, which
 // Prometheus' default OTLP translation renames; see the package
 // documentation). Cumulative values are counters, other values gauges and
-// distributions histograms, with the metric's description as help (to
-// which the client adds " Sourced from " and the metric's name).
+// cumulative distributions histograms, with the metric's description as help
+// (to which the client adds " Sourced from " and the metric's name).
+// Non-cumulative distributions are skipped.
 //
 // A runtime histogram has many fine buckets; its bounds are thinned to the
 // first 30 of the runtime's bucket edges that are each at least twice the
@@ -123,15 +184,21 @@ func RegisterGo(s *notch.Scope) error {
 // The values are read when the collector is registered, then on each
 // scrape with a single runtime/metrics.Read call, which doesn't allocate.
 // Registering the collector again in the same scope does nothing.
-func RegisterGoRuntimeMetrics(s *notch.Scope) error {
-	return addGoCollector(s, "goruntime", true)
+func RegisterGoRuntimeMetrics(s *notch.Scope, opts ...GoOption) error {
+	var cfg goConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return addGoCollector(s, "goruntime", true, cfg)
 }
 
 // addGoCollector adds the Go collector name to s: RegisterGo's metrics,
 // or with runtimeMetrics RegisterGoRuntimeMetrics'.
-func addGoCollector(s *notch.Scope, name string, runtimeMetrics bool) error {
+func addGoCollector(s *notch.Scope, name string, runtimeMetrics bool, cfg goConfig) error {
 	_, err := link.AddCollector(s, name, nil, func(register link.Registrar) (func(), error) {
-		c, err := newGoCollector(register, runtimeMetrics)
+		c, err := newGoCollector(register, runtimeMetrics, cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -150,6 +217,7 @@ type goCollector struct {
 	threads    *notch.Gauge
 	lastGC     *notch.Gauge
 	gcStats    debug.GCStats
+	primed     bool
 }
 
 // goTarget is the metric a runtime sample updates. At most one field is
@@ -173,17 +241,36 @@ type goHistogram struct {
 	counts []uint64
 }
 
-func newGoCollector(register link.Registrar, runtimeMetrics bool) (*goCollector, error) {
+func newGoCollector(register link.Registrar, runtimeMetrics bool, cfg goConfig) (*goCollector, error) {
 	c := &goCollector{}
 	var descs []rtmetrics.Description
+	hasHist := false
+	hasSelection := cfg.hasSelection()
 	for _, d := range rtmetrics.All() {
 		switch {
 		case strings.HasPrefix(d.Name, "/godebug/"), strings.HasPrefix(d.Description, "Deprecated"):
 			continue
 		case d.Kind != rtmetrics.KindUint64 && d.Kind != rtmetrics.KindFloat64 && d.Kind != rtmetrics.KindFloat64Histogram:
 			continue
-		case slices.Contains(goDefaultMetrics, d.Name) == runtimeMetrics:
+		case d.Kind == rtmetrics.KindFloat64Histogram && !d.Cumulative:
+			// Prometheus/Notch histograms are cumulative distributions.
 			continue
+		}
+		isDefault := slices.Contains(goDefaultMetrics, d.Name)
+		if runtimeMetrics {
+			if isDefault {
+				continue
+			}
+			if hasSelection && !cfg.matches(d.Name) {
+				continue
+			}
+		} else {
+			if !isDefault && (!hasSelection || !cfg.matches(d.Name)) {
+				continue
+			}
+		}
+		if d.Kind == rtmetrics.KindFloat64Histogram {
+			hasHist = true
 		}
 		descs = append(descs, d)
 		c.samples = append(c.samples, rtmetrics.Sample{Name: d.Name})
@@ -192,10 +279,23 @@ func newGoCollector(register link.Registrar, runtimeMetrics bool) (*goCollector,
 	if !runtimeMetrics {
 		c.memStats, c.samples = newGoMemStats(&p, c.samples)
 	}
+	// Ensure exact sum dependencies for selected histograms are included in
+	// c.samples even when a filter selected only the histogram itself.
+	for _, d := range descs {
+		if d.Kind != rtmetrics.KindFloat64Histogram {
+			continue
+		}
+		if exact, ok := goExactSums[d.Name]; ok && sampleIndex(c.samples, exact) < 0 {
+			c.samples = append(c.samples, rtmetrics.Sample{Name: exact})
+		}
+	}
 	c.targets = make([]goTarget, len(c.samples))
 	// Histogram bounds come from the runtime's buckets, which only a read
-	// reveals.
-	rtmetrics.Read(c.samples)
+	// reveals. Retain the read sample so the immediate first update reuses it.
+	if hasHist && len(c.samples) > 0 {
+		rtmetrics.Read(c.samples)
+		c.primed = true
+	}
 
 	for i, d := range descs {
 		hist := d.Kind == rtmetrics.KindFloat64Histogram
@@ -321,6 +421,8 @@ func goBounds(edges []float64) []float64 {
 // if the other one is infinite.
 func midpoint(lo, hi float64) float64 {
 	switch {
+	case math.IsNaN(lo) || math.IsNaN(hi):
+		return 0
 	case math.IsInf(lo, -1) && math.IsInf(hi, 1):
 		return 0
 	case math.IsInf(lo, -1):
@@ -332,7 +434,11 @@ func midpoint(lo, hi float64) float64 {
 }
 
 func (c *goCollector) update() {
-	rtmetrics.Read(c.samples)
+	if c.primed {
+		c.primed = false
+	} else if len(c.samples) > 0 {
+		rtmetrics.Read(c.samples)
+	}
 	for i := range c.samples {
 		v := c.samples[i].Value
 		t := &c.targets[i]
@@ -376,15 +482,19 @@ func (g *goHistogram) update(rh *rtmetrics.Float64Histogram, samples []rtmetrics
 	}
 	clear(g.counts)
 	var sum float64
-	for i, n := range rh.Counts {
-		g.counts[g.bucket[i]] += n
-		if n > 0 {
-			sum += float64(n) * g.mid[i]
-		}
-	}
 	if g.sum >= 0 {
+		for i, n := range rh.Counts {
+			g.counts[g.bucket[i]] += n
+		}
 		if v := samples[g.sum].Value; v.Kind() == rtmetrics.KindUint64 {
 			sum = float64(v.Uint64())
+		}
+	} else {
+		for i, n := range rh.Counts {
+			g.counts[g.bucket[i]] += n
+			if n > 0 {
+				sum += float64(n) * g.mid[i]
+			}
 		}
 	}
 	link.LoadHistogram(g.h, g.counts, sum)

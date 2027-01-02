@@ -21,7 +21,7 @@ func FuzzSamples(f *testing.F) {
 		f.Add("x", x)
 	}
 	f.Fuzz(func(t *testing.T, v string, x float64) {
-		reg := notch.NewRegistry()
+		reg := notch.NewRegistry(notch.WithMaxLabelValueLength(0))
 		notch.Must(reg.Scope().GaugeVec("g", "G.", []string{"v"})).With(v).Set(x)
 		samples, err := Samples(reg)
 		if err != nil {
@@ -64,4 +64,36 @@ func FuzzEscape(f *testing.F) {
 
 func sameValue(a, b float64) bool {
 	return a == b || math.IsNaN(a) && math.IsNaN(b)
+}
+
+// FuzzParseSample checks that parseSample and normalizeSampleLine handle
+// arbitrary malformed lines without panicking, and that valid parsed samples
+// round-trip through Sample.String().
+func FuzzParseSample(f *testing.F) {
+	for _, s := range []string{
+		"",
+		"a 1",
+		`a{b="c",d="e"} 1.5`,
+		`a{b="1",b="2"} 1`,
+		`a{b="\\\"\n"} +Inf`,
+		`a{b="c`,
+		`a{="x"} 1`,
+		"a NaN",
+	} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, line string) {
+		_, _ = normalizeSampleLine(line)
+		s, err := parseSample(line)
+		if err != nil {
+			return
+		}
+		roundTrip, err := parseSample(s.String())
+		if err != nil {
+			t.Fatalf("parseSample(%q) succeeded (%+v) but reparsing %q failed: %v", line, s, s.String(), err)
+		}
+		if roundTrip.Name != s.Name || !sameValue(roundTrip.Value, s.Value) || len(roundTrip.Labels) != len(s.Labels) {
+			t.Fatalf("round-trip mismatch: %+v vs %+v", s, roundTrip)
+		}
+	})
 }

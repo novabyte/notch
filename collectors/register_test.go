@@ -47,6 +47,7 @@ func TestRegisterNilScope(t *testing.T) {
 		{"RegisterDB", func() error { return registerDB(nil, db) }},
 		{"RegisterDB with a nil pool", func() error { return registerDB(nil, nil) }},
 		{"RegisterSelf", func() error { return RegisterSelf(nil) }},
+		{"RegisterDefaults", func() error { return RegisterDefaults(nil) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := tc.register(); !errors.Is(err, notch.ErrInvalid) {

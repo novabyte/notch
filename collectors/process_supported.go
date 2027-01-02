@@ -6,6 +6,9 @@
 package collectors
 
 import (
+	"errors"
+	"fmt"
+	"runtime"
 	"time"
 
 	"github.com/novabyte/notch"
@@ -47,17 +50,21 @@ type processSample struct {
 // system implements, reads. A value isn't registered if it can't be read
 // when the collector is.
 type processCollector struct {
-	r   processReader
-	has processFields
+	r       processReader
+	has     processFields
+	initial processSample
+	primed  bool
 
 	cpu                      *notch.FloatCounter
 	virtual, resident        *notch.Gauge
 	openFds, maxFds, virtMax *notch.Gauge
+	readErrors               *notch.CounterVec
 }
 
 func registerProcess(register link.Registrar) (update func(), err error) {
 	c := &processCollector{r: newProcessReader()}
-	c.has = c.r.read(new(processSample), processAll)
+	c.has = c.r.read(&c.initial, processAll)
+	c.primed = true
 	// The counters start when the process did.
 	start, fromSystem := processStartTime()
 	p := plan{start: start}
@@ -81,6 +88,10 @@ func registerProcess(register link.Registrar) (update func(), err error) {
 	if c.has&processVirtMax != 0 {
 		p.gauge(&c.virtMax, "process_virtual_memory_max_bytes", helpProcessVirtMax)
 	}
+	if len(p.metrics) == 0 {
+		return nil, fmt.Errorf("notch: process collector on %s: no process metrics readable: %w", runtime.GOOS, errors.ErrUnsupported)
+	}
+	p.readErrors(&c.readErrors)
 	if err := p.register(register); err != nil {
 		return nil, err
 	}
@@ -92,7 +103,23 @@ func registerProcess(register link.Registrar) (update func(), err error) {
 
 func (c *processCollector) update() {
 	var s processSample
-	got := c.r.read(&s, c.has) & c.has
+	var got processFields
+	if c.primed {
+		c.primed = false
+		s = c.initial
+		got = c.has
+	} else {
+		got = c.r.read(&s, c.has) & c.has
+	}
+	if c.has&(processCPU|processMemory) != 0 && got&(processCPU|processMemory) == 0 {
+		c.readErrors.With("process", "stat").Inc()
+	}
+	if c.has&processOpenFds != 0 && got&processOpenFds == 0 {
+		c.readErrors.With("process", "fds").Inc()
+	}
+	if c.has&(processMaxFds|processVirtMax) != 0 && got&(processMaxFds|processVirtMax) != c.has&(processMaxFds|processVirtMax) {
+		c.readErrors.With("process", "rlimits").Inc()
+	}
 	if got&processCPU != 0 {
 		link.SetFloatCounter(c.cpu, s.cpu)
 	}

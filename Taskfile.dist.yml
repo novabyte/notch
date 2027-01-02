@@ -12,7 +12,10 @@ tasks:
 
     test:
         cmds:
-        - go test -race $(go list ./... | grep -v '/overload/internal/sim$')
+        - |
+            set -eo pipefail
+            pkgs=$(go list ./... | grep -v '/overload/internal/sim$')
+            go test -race $pkgs
         - go test -run Allocations ./...
         - go test ./overload/internal/sim/
         desc: 'Run the tests with the race detector, then the allocation tests and the overload simulation without it.'
@@ -34,7 +37,7 @@ tasks:
             FUZZTIME: '{{.FUZZTIME | default "1m"}}'
         cmds:
         - |
-            for pkg in . ./collectors ./notchtest ./otlp ./overload; do
+            for pkg in . ./collectors ./httpmetrics ./notchtest ./otlp ./overload; do
                 targets=$(go test -list '^Fuzz' "$pkg") || exit 1
                 for target in $targets; do
                     case $target in
@@ -63,6 +66,17 @@ tasks:
         - GOOS=windows "{{.STATICCHECK}}" ./...
         - cd internal/e2e && GOOS=linux "{{.STATICCHECK}}" ./...
         - 'test -z "$(gofmt -l .)" || { echo "Run gofmt -w on:"; gofmt -l .; exit 1; }'
+        - |
+            if grep -q '^require' go.mod; then
+                echo "Root go.mod must not require third-party dependencies."
+                exit 1
+            fi
+            deps=$(go list -mod=readonly -deps -test -f '{{if not .Standard}}{{.ImportPath}}{{end}}' ./... | grep -v '^github\.com/novabyte/notch' || true)
+            if [ -n "$deps" ]; then
+                echo "Unexpected third-party dependencies in root module:"
+                echo "$deps"
+                exit 1
+            fi
         - go mod tidy -diff
         - go -C internal/e2e mod tidy -diff
         - go -C internal/tools mod tidy -diff

@@ -310,8 +310,15 @@ func TestCgroupCollector(t *testing.T) {
 		}
 	}
 	collectorWriteFiles(t, dir, map[string]string{"memory.current": "garbage\n"})
-	if got := scrapeSamples(t, r).value(t, "cgroup_memory_usage_bytes"); got != 104857600 {
+	vals = scrapeSamples(t, r)
+	if got := vals.value(t, "cgroup_memory_usage_bytes"); got != 104857600 {
 		t.Errorf("after garbage, cgroup_memory_usage_bytes = %v, want the last value", got)
+	}
+	if got := vals.value(t, `notch_collector_read_errors_total{collector="cgroup",source="memory_current"}`); got != 1 {
+		t.Errorf("memory_current read errors = %v, want 1", got)
+	}
+	if got := vals.value(t, `notch_collector_read_errors_total{collector="cgroup",source="pressure_memory"}`); got < 1 {
+		t.Errorf("pressure_memory read errors = %v, want >= 1", got)
 	}
 }
 
@@ -382,6 +389,57 @@ func TestCgroupCollectorAncestors(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(2, math.Inf(1))
+}
+
+func TestCgroupMountSpecificityAndEmptyRoot(t *testing.T) {
+	mountinfo := "26 22 0:23 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n" +
+		"27 22 0:24 /docker/abc /mnt/specific rw - cgroup2 cgroup2 rw\n" +
+		"28 22 0:25  /mnt/bad rw - cgroup2 cgroup2 rw\n"
+	dir, root, err := resolveCgroupDir([]byte("0::/docker/abc/sub\n"), []byte(mountinfo))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dir != "/mnt/specific/sub" || root != "/mnt/specific" {
+		t.Errorf("got (%q, %q), want (/mnt/specific/sub, /mnt/specific)", dir, root)
+	}
+	if _, ok := cutCgroupRoot("/a", ""); ok {
+		t.Error("cutCgroupRoot accepted empty root")
+	}
+	if _, ok := cutCgroupRoot("/a", "relative"); ok {
+		t.Error("cutCgroupRoot accepted relative root")
+	}
+}
+
+func TestCgroupUnreadableAncestorLimitAndProbeRetention(t *testing.T) {
+	root := t.TempDir()
+	slice := filepath.Join(root, "app.slice")
+	leaf := filepath.Join(slice, "app.service")
+	if err := os.MkdirAll(leaf, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt ancestor memory.max must NOT be silently dropped to report leaf's "max" (+Inf).
+	collectorWriteFiles(t, slice, map[string]string{"memory.max": "corrupt\n"})
+	collectorWriteFiles(t, leaf, map[string]string{"memory.max": "max\n", "memory.current": "4096\n"})
+	r := notch.NewRegistry()
+	if _, err := link.AddCollector(r.Scope(), "cgroup", nil, func(register link.Registrar) (func(), error) {
+		return registerCgroupDir(register, leaf, root)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Remove memory.current before the first scrape; probe retention must have populated 4096 during registration.
+	if err := os.Remove(filepath.Join(leaf, "memory.current")); err != nil {
+		t.Fatal(err)
+	}
+	vals := scrapeSamples(t, r)
+	if _, ok := vals["cgroup_memory_limit_bytes"]; ok {
+		t.Error("cgroup_memory_limit_bytes registered despite corrupt ancestor limit")
+	}
+	if got := vals.value(t, `notch_collector_read_errors_total{collector="cgroup",source="memory_max"}`); got != 1 {
+		t.Errorf("memory_max read errors = %v, want 1", got)
+	}
+	if got := vals.value(t, "cgroup_memory_usage_bytes"); got != 4096 {
+		t.Errorf("cgroup_memory_usage_bytes = %v, want 4096 retained from initial probe", got)
+	}
 }
 
 func TestCgroupCollectorEmptyDir(t *testing.T) {

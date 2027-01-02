@@ -4,6 +4,17 @@
 name: 'E2E'
 
 on:
+    pull_request:
+        paths:
+        - 'internal/e2e/**'
+        - 'internal/wire/**'
+        - 'internal/link/**'
+        - 'otlp/**'
+        - 'httpmetrics/**'
+        - 'collectors/**'
+        - '*.go'
+        - 'go.mod'
+        - '.github/workflows/e2e.yml'
     push:
         branches:
         - 'main'
@@ -15,8 +26,8 @@ permissions:
     contents: 'read'
 
 concurrency:
-    group: '${{ github.workflow }}-${{ github.run_id }}'
-    cancel-in-progress: false
+    group: "${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}"
+    cancel-in-progress: "${{ github.event_name == 'pull_request' }}"
 
 jobs:
     e2e:

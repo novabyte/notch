@@ -33,17 +33,21 @@ import (
 // notch.ErrConflict, since both would write the same series.
 //
 // The stats are read when the collector is registered, then on each
-// scrape. The counters count from when db was opened, which isn't known,
-// so like the cgroup's they have no start time: no _created samples,
-// created timestamps or OpenMetrics 2.0 and OTLP start times. Until remove
-// is called, the registry keeps db reachable for as long as it's reachable
-// itself, and keeps reading it after db.Close: a closed pool shows no open
-// connections, and its counters keep their totals. remove stops reading
-// db, deletes its series and lets the registry forget it, after which db
-// can be registered in the scope again, or another pool in its place.
-// Calling remove again does nothing, and it doesn't wait for scrapes: one
-// that started before it returned may still read db once. On error,
-// remove is nil.
+// scrape. Passing a nil scope or nil db returns an error wrapping
+// notch.ErrInvalid. The counters count from when db was opened, which isn't
+// known, so like the cgroup's they have no start time: no _created samples,
+// created timestamps or OpenMetrics 2.0 and OTLP start times. Note that
+// sql.DBStats.WaitDuration is a cumulative int64 time.Duration that overflows
+// after roughly 292 years of combined goroutine wait time (negative values are
+// clamped to 0). Until remove is called, the registry keeps db reachable for
+// as long as it's reachable itself, and keeps reading it after db.Close: a
+// closed pool shows 0 open/in-use/idle connections while its counters keep
+// their final totals, so call remove when retiring a pool (for example,
+// before or right after db.Close). remove stops reading db, deletes its series
+// and lets the registry forget it, after which db can be registered in the
+// scope again, or another pool in its place. Calling remove again does
+// nothing, and it doesn't wait for scrapes: one that started before it
+// returned may still read db once. On error, remove is nil.
 func RegisterDB(s *notch.Scope, db *sql.DB) (remove func(), err error) {
 	if db == nil {
 		return nil, fmt.Errorf("%w: nil *sql.DB", notch.ErrInvalid)

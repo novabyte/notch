@@ -29,15 +29,20 @@ func printCounts(reg *notch.Registry) {
 
 func ExampleServer() {
 	reg := notch.NewRegistry()
-	server := notch.Must(httpmetrics.NewServer(reg.Scope()))
+	server := notch.Must(httpmetrics.NewServer(reg.Scope(), httpmetrics.ServerConfig{}))
 
+	// Public API mux wrapped by httpmetrics. Serve /metrics on a separate
+	// internal/admin mux so scrapes aren't exposed publicly or counted as
+	// active API requests.
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /users/{id}", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "user "+r.PathValue("id"))
 	})
-	mux.Handle("GET /metrics", reg.Handler())
-	h := server.Wrap(mux)
+	admin := http.NewServeMux()
+	admin.Handle("GET /metrics", reg.Handler())
+	_ = admin
 
+	h := server.Wrap(mux)
 	for _, target := range []string{"/users/1", "/users/2", "/groups/1"} {
 		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", target, nil))
 	}
@@ -45,19 +50,21 @@ func ExampleServer() {
 	printCounts(reg)
 	// Output:
 	// http_server_active_requests 0
-	// http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="200",http_route="/users/{id}"} 2
-	// http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="404",http_route=""} 1
+	// http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="200",http_route="/users/{id}",error_type=""} 2
+	// http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="404",http_route="",error_type=""} 1
 }
 
 type routeKey struct{}
 
-func ExampleWithRoute() {
+func ExampleServerConfig_route() {
 	reg := notch.NewRegistry()
-	server := notch.Must(httpmetrics.NewServer(reg.Scope(), httpmetrics.WithRoute(func(r *http.Request) string {
-		// With chi: return chi.RouteContext(r.Context()).RoutePattern()
-		route, _ := r.Context().Value(routeKey{}).(string)
-		return route
-	})))
+	server := notch.Must(httpmetrics.NewServer(reg.Scope(), httpmetrics.ServerConfig{
+		Route: func(r *http.Request) string {
+			// With chi: return chi.RouteContext(r.Context()).RoutePattern()
+			route, _ := r.Context().Value(routeKey{}).(string)
+			return route
+		},
+	}))
 
 	// router stands for a router other than http.ServeMux: it passes each
 	// request to its middleware, here server.Wrap, with the route template
@@ -81,27 +88,28 @@ func ExampleWithRoute() {
 	printCounts(reg)
 	// Output:
 	// http_server_active_requests 0
-	// http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="200",http_route="/users/{id}"} 2
-	// http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="404",http_route=""} 1
+	// http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="200",http_route="/users/{id}",error_type=""} 2
+	// http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="404",http_route="",error_type=""} 1
 }
 
 // Native buckets, which Prometheus scrapes in its protobuf format, add
 // exponential buckets about 9% wide wherever latencies land, next to the
 // classic buckets that the text format and OpenMetrics write.
-func ExampleWithHistogramOptions() {
+func ExampleServerConfig_histogramOptions() {
 	reg := notch.NewRegistry()
-	native := httpmetrics.WithHistogramOptions(notch.WithNativeBuckets())
-	server := notch.Must(httpmetrics.NewServer(reg.Scope(), native))
+	server := notch.Must(httpmetrics.NewServer(reg.Scope(), httpmetrics.ServerConfig{
+		HistogramOptions: []notch.Option{notch.WithNativeBuckets()},
+	}))
 	h := server.Wrap(http.NotFoundHandler())
 	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
 	printCounts(reg)
 
 	// The options are part of the histogram's identity.
-	_, err := httpmetrics.NewServer(reg.Scope())
+	_, err := httpmetrics.NewServer(reg.Scope(), httpmetrics.ServerConfig{})
 	fmt.Println(errors.Is(err, notch.ErrConflict))
 	// Output:
 	// http_server_active_requests 0
-	// http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="404",http_route=""} 1
+	// http_server_request_duration_seconds_count{http_request_method="GET",http_response_status_code="404",http_route="",error_type=""} 1
 	// true
 }
 
@@ -115,7 +123,10 @@ func ExampleClient() {
 
 	reg := notch.NewRegistry()
 	// A Tagged scope per remote service tells their requests apart.
-	payments := notch.Must(httpmetrics.NewClient(reg.Scope().Tagged(notch.Labels{"client": "payments"})))
+	payments := notch.Must(httpmetrics.NewClient(
+		reg.Scope().Tagged(notch.Labels{"client": "payments"}),
+		httpmetrics.ClientConfig{},
+	))
 	client := &http.Client{Transport: payments.Wrap(srv.Client().Transport)}
 
 	for _, method := range []string{"GET", "GET", "DELETE"} {

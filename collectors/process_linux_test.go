@@ -247,3 +247,24 @@ func TestProcessCollectorRlimits(t *testing.T) {
 		}
 	}
 }
+
+func TestProcessStartFromTicks(t *testing.T) {
+	// Valid ticks (including uptime > 292 years where ticks*1e7 would overflow int64).
+	largeTicks := uint64(math.MaxInt64/10_000_000) + 12345
+	got, ok := processStartFromTicks(1_700_000_000, largeTicks)
+	if !ok {
+		t.Fatal("largeTicks unexpectedly rejected")
+	}
+	wantSec := int64(1_700_000_000 + largeTicks/clockTicks)
+	wantNsec := int64((largeTicks % clockTicks) * (1e9 / clockTicks))
+	if got.Unix() != wantSec || int64(got.Nanosecond()) != wantNsec {
+		t.Errorf("got (%d, %d), want (%d, %d)", got.Unix(), got.Nanosecond(), wantSec, wantNsec)
+	}
+	// Overflowing uint64 btime or btime+sec must return false rather than wrap negative.
+	if _, ok := processStartFromTicks(math.MaxUint64, 100); ok {
+		t.Error("MaxUint64 btime accepted")
+	}
+	if _, ok := processStartFromTicks(math.MaxInt64, 200); ok {
+		t.Error("overflowing btime+sec accepted")
+	}
+}

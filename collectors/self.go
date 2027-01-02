@@ -48,13 +48,15 @@ func RegisterSelf(s *notch.Scope) error {
 		c := &selfCollector{reg: link.RegistryOf(s)}
 		var p plan
 		p.gaugeVec(&c.series, "notch_series", "Series of each family with variable labels, without the overflow series.", "family")
+		p.noStart = true
 		p.counterVec(&c.overflows, "notch_overflow_lookups_total", "Lookups of label values that got the overflow series of a full family.", "family")
 		p.counterVec(&c.expired, "notch_series_expired_total", "Series idle expiry removed from a family.", "family")
-		p.counter(&c.scrapes, "notch_scrapes_total", "Scrapes of the registry in every format.")
-		p.floatCounter(&c.scrapeTime, "notch_scrape_duration_seconds_total", "Time spent in scrapes of the registry, without writing the response.")
 		p.counter(&c.scrapesRejected, "notch_scrapes_rejected_total", "HTTP scrape requests rejected because the in-flight scrape limit was reached.")
 		p.counter(&c.callbackPanics, "notch_callback_panics_total", "Panics recovered from scrape callbacks.")
 		p.counter(&c.invalidSamples, "notch_invalid_samples_total", "Counter callback samples omitted because they were negative or NaN.")
+		p.noStart = false
+		p.counter(&c.scrapes, "notch_scrapes_total", "Scrapes of the registry in every format.")
+		p.floatCounter(&c.scrapeTime, "notch_scrape_duration_seconds_total", "Time spent in scrapes of the registry, without writing the response.")
 		if err := p.register(register); err != nil {
 			return nil, err
 		}

@@ -30,7 +30,10 @@ func cgroupDir() (dir, root string, err error) {
 	if err != nil {
 		return "", "", fmt.Errorf("notch: cgroup collector: %w", err)
 	}
-	// Without mountinfo, resolveCgroupDir falls back to /sys/fs/cgroup.
+	// Without mountinfo, resolveCgroupDirWithCheck falls back to /sys/fs/cgroup.
 	mountinfo, _ := os.ReadFile("/proc/self/mountinfo")
-	return resolveCgroupDir(cgroup, mountinfo)
+	return resolveCgroupDirWithCheck(cgroup, mountinfo, func(dir string) bool {
+		info, err := os.Stat(dir)
+		return err == nil && info.IsDir()
+	})
 }

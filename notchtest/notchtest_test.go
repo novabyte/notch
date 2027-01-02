@@ -169,17 +169,28 @@ func TestCompare(t *testing.T) {
 	want := `notchtest: metrics differ (-want +got):
 + # HELP requests_total Requests handled.
 + # TYPE requests_total counter
-+ requests_total{service="api",code="200"} 3
-+ requests_total{service="api",code="500"} 1
++ requests_total{code="200",service="api"} 3
++ requests_total{code="500",service="api"} 1
   # HELP temperature Degrees.
   # TYPE temperature gauge
   temperature 21.5
 - # HELP requests_total Requests handled.
 - # TYPE requests_total counter
-- requests_total{service="api",code="200"} 4
+- requests_total{code="200",service="api"} 4
 `
 	if err == nil || err.Error() != want {
 		t.Errorf("got error:\n%v\nwant:\n%s", err, want)
+	}
+
+	// Sample.String() label order (sorted alphabetically) matches Compare.
+	err = Compare(reg, `
+		# HELP requests_total Requests handled.
+		# TYPE requests_total counter
+		requests_total{code="200",service="api"} 3
+		requests_total{code="500",service="api"} 1
+	`, "requests_total")
+	if err != nil {
+		t.Errorf("Compare with Sample.String() label order: %v", err)
 	}
 
 	out := reg.AppendText(nil)
@@ -208,39 +219,72 @@ func TestUTF8Names(t *testing.T) {
 		want   float64
 	}{
 		{"http.requests_total", notch.Labels{"service.name": "api", "http.method": "GET"}, 2},
-		{"http_requests_total", notch.Labels{"service_name": "api", "http.method": "GET"}, 2},
 		{"rpc.duration_count", nil, 1},
-		{"rpc_duration_bucket", notch.Labels{"le": "1"}, 1},
+		{"rpc.duration_bucket", notch.Labels{"le": "1"}, 1},
 	} {
 		if got, err := Value(reg, tc.name, tc.labels); err != nil || got != tc.want {
 			t.Errorf("Value(%s, %v) = %v, %v, want %v", tc.name, tc.labels, got, err, tc.want)
 		}
 	}
-	// Label names that escape alike can't both be a sample's.
-	labels := notch.Labels{"service.name": "api", "service_name": "api", "http.method": "GET"}
-	if got, err := Value(reg, "http.requests_total", labels); err == nil {
-		t.Errorf("Value(http.requests_total, %v) = %v, want an error", labels, got)
+	// Escaped metric/label names do not falsely match raw UTF-8 names.
+	if got, err := Value(reg, "http_requests_total", notch.Labels{"service_name": "api", "http_method": "GET"}); err == nil {
+		t.Errorf("Value with escaped metric name = %v, want error", got)
+	}
+	if got, err := Value(reg, "http.requests_total", notch.Labels{"service_name": "api", "http.method": "GET"}); err == nil {
+		t.Errorf("Value with escaped label name = %v, want error", got)
 	}
 
-	want := `
-		# HELP http_requests_total Requests.
-		# TYPE http_requests_total counter
-		http_requests_total{service_name="api",http_method="GET"} 2
-	`
-	for _, family := range []string{"http.requests_total", "http_requests_total"} {
-		got, err := Samples(reg, family)
-		if err != nil || len(got) != 1 || got[0].String() != `http_requests_total{http_method="GET",service_name="api"} 2` {
-			t.Errorf("Samples(%s) = %v, %v", family, got, err)
-		}
-		if err := Compare(reg, want, family); err != nil {
-			t.Errorf("Compare(%s): %v", family, err)
-		}
-		if err := Compare(reg, "", family); err == nil || !strings.Contains(err.Error(), "metrics differ") {
-			t.Errorf("Compare(%s) with nothing wanted: %v, want a diff", family, err)
-		}
+	got, err := Samples(reg, "http.requests_total")
+	if err != nil || len(got) != 1 || got[0].String() != `http.requests_total{http.method="GET",service.name="api"} 2` {
+		t.Errorf("Samples(http.requests_total) = %v, %v", got, err)
 	}
 	if _, err := Samples(reg, "rpc.duration", "classic"); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestFamiliesAndExemplars(t *testing.T) {
+	reg := notch.NewRegistry()
+	h := notch.Must(reg.Scope().Histogram(
+		"latency_seconds",
+		"Latency.",
+		[]float64{0.1, 1},
+		notch.WithUnit("seconds"),
+		notch.WithNativeBuckets(),
+		notch.WithExemplars(),
+	))
+	var tc notch.TraceContext
+	tc.TraceID[0] = 0x11
+	tc.SpanID[0] = 0x22
+	h.ObserveWithExemplar(0.05, tc)
+	h.Observe(0.5)
+
+	fams, err := Families(reg, "latency_seconds")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fams) != 1 {
+		t.Fatalf("len(fams) = %d, want 1", len(fams))
+	}
+	f := fams[0]
+	if f.Name != "latency_seconds" || f.Unit != "seconds" || f.Kind != "histogram" || !f.Native {
+		t.Fatalf("unexpected family metadata: %+v", f)
+	}
+	if len(f.Series) != 1 || f.Series[0].Count != 2 || f.Series[0].Native == nil || len(f.Series[0].Native.Positive) == 0 {
+		t.Fatalf("unexpected histogram series: %+v", f.Series)
+	}
+	exs, err := Exemplars(reg, "latency_seconds")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(exs) != 1 || exs[0].TraceID != tc.TraceID || exs[0].SpanID != tc.SpanID || exs[0].Bucket != 0 {
+		t.Errorf("Exemplars = %+v", exs)
+	}
+	if _, err := Families(nil); !errors.Is(err, notch.ErrInvalid) {
+		t.Errorf("Families(nil): %v, want ErrInvalid", err)
+	}
+	if _, err := Exemplars(nil, "x"); !errors.Is(err, notch.ErrInvalid) {
+		t.Errorf("Exemplars(nil): %v, want ErrInvalid", err)
 	}
 }
 
@@ -288,7 +332,7 @@ func TestParseSample(t *testing.T) {
 	}
 	for _, line := range []string{
 		"", " 1", "a", "a  1", "a 1 2", "a x", "a{ 1", `a{b} 1`, `a{b="c} 1`, `a{b="c"d="e"} 1`,
-		`a{="c"} 1`, `a{b="\x"} 1`, `a{b="c\`, `a{b="c"}1`, `a{b c="d"} 1`,
+		`a{="c"} 1`, `a{b="\x"} 1`, `a{b="c\`, `a{b="c"}1`, `a{b c="d"} 1`, `a{b="1",b="2"} 1`,
 	} {
 		if got, err := parseSample(line); err == nil {
 			t.Errorf("parseSample(%q) = %v, want an error", line, got)

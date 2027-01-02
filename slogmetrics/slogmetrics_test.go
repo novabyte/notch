@@ -294,6 +294,14 @@ func TestHandleAllocations(t *testing.T) {
 	}
 }
 
+func TestWithCounterOptions(t *testing.T) {
+	t.Parallel()
+	reg := notch.NewRegistry()
+	h := notch.Must(slogmetrics.NewHandler(reg.Scope(), nop{}, slogmetrics.WithCounterOptions(notch.WithoutStripes()), nil))
+	slog.New(h).Error("boom")
+	equalLines(t, samples(t, reg), counted(0, 0, 0, 1))
+}
+
 func BenchmarkHandle(b *testing.B) {
 	reg := notch.NewRegistry()
 	h := notch.Must(slogmetrics.NewHandler(reg.Scope(), nop{}))
