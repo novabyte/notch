@@ -45,6 +45,6 @@ func ExampleServer() {
 	// Output:
 	// rpc_server_active_requests 0
 	// rpc_server_duration_seconds_count{rpc_system="connect_rpc",rpc_service="_OTHER",rpc_method="_OTHER",rpc_status_code="unimplemented",error_type="unimplemented"} 1
-	// rpc_server_duration_seconds_count{rpc_system="connect_rpc",rpc_service="acme.users.v1.UserService",rpc_method="GetUser",rpc_status_code="not_found",error_type="not_found"} 1
+	// rpc_server_duration_seconds_count{rpc_system="connect_rpc",rpc_service="acme.users.v1.UserService",rpc_method="GetUser",rpc_status_code="not_found",error_type=""} 1
 	// rpc_server_duration_seconds_count{rpc_system="connect_rpc",rpc_service="acme.users.v1.UserService",rpc_method="GetUser",rpc_status_code="ok",error_type=""} 1
 }

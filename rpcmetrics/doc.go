@@ -87,10 +87,16 @@
 //
 // Status codes are normalized to canonical lowercase gRPC/Connect names
 // ("ok", "canceled", "unavailable", etc.) or "_OTHER" for unrecognized values.
-// error_type is empty for "ok", "panic" for Call.EndPanic, and the normalized
-// status code for all other errors. Malformed procedure names that do not
-// match "/pkg.Service/Method" or "pkg.Service/Method" are recorded with
-// rpc_service="_OTHER" and rpc_method="_OTHER".
+// On servers, error_type is "panic" for Call.EndPanic, the normalized status
+// code for server faults ("unknown", "deadline_exceeded", "unimplemented",
+// "internal", "unavailable", "data_loss", or unrecognized "_OTHER"), and
+// empty otherwise so client errors (such as "invalid_argument" or
+// "not_found") remain counted as goodput by overload.RPCThroughput while
+// rpc_status_code records every code.
+// On clients, error_type is empty for "ok", "panic" for Call.EndPanic, and
+// the normalized status code for all other errors. Malformed procedure names
+// that do not match "/pkg.Service/Method" or "pkg.Service/Method" are
+// recorded with rpc_service="_OTHER" and rpc_method="_OTHER".
 //
 // Recording a call with Start and End does not allocate once the series
 // exists, provided any Exemplars callback does not allocate.

@@ -64,6 +64,10 @@ func TestServerAndClient(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 		c2.End(t.Context(), "NOT_FOUND")
 
+		c2err := srv.Start("acme.users.v1.UserService/GetUser")
+		time.Sleep(100 * time.Millisecond)
+		c2err.End(t.Context(), "UNAVAILABLE")
+
 		c3 := srv.Start("/acme.users.v1.UserService/DeleteUser")
 		time.Sleep(100 * time.Millisecond)
 		c3.EndPanic(t.Context())
@@ -86,8 +90,14 @@ func TestServerAndClient(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 		cc.End(t.Context(), "Unavailable")
 
+		ccNotFound := cli.Start("/acme.users.v1.UserService/GetUser")
+		time.Sleep(100 * time.Millisecond)
+		ccNotFound.End(t.Context(), "NOT_FOUND")
+
 		equalLines(t, samples(t, reg, "_count", "_sum", "active"), []string{
 			`rpc_client_active_requests{peer="users"} 0`,
+			`rpc_client_duration_seconds_sum{error_type="not_found",peer="users",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="not_found",rpc_system="grpc"} 0.1`,
+			`rpc_client_duration_seconds_count{error_type="not_found",peer="users",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="not_found",rpc_system="grpc"} 1`,
 			`rpc_client_duration_seconds_sum{error_type="unavailable",peer="users",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="unavailable",rpc_system="grpc"} 0.1`,
 			`rpc_client_duration_seconds_count{error_type="unavailable",peer="users",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="unavailable",rpc_system="grpc"} 1`,
 			`rpc_server_active_requests 0`,
@@ -95,10 +105,12 @@ func TestServerAndClient(t *testing.T) {
 			`rpc_server_duration_seconds_count{error_type="",rpc_method="_OTHER",rpc_service="_OTHER",rpc_status_code="ok",rpc_system="connect_rpc"} 1`,
 			`rpc_server_duration_seconds_sum{error_type="panic",rpc_method="DeleteUser",rpc_service="acme.users.v1.UserService",rpc_status_code="internal",rpc_system="connect_rpc"} 0.1`,
 			`rpc_server_duration_seconds_count{error_type="panic",rpc_method="DeleteUser",rpc_service="acme.users.v1.UserService",rpc_status_code="internal",rpc_system="connect_rpc"} 1`,
-			`rpc_server_duration_seconds_sum{error_type="not_found",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="not_found",rpc_system="connect_rpc"} 0.1`,
-			`rpc_server_duration_seconds_count{error_type="not_found",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="not_found",rpc_system="connect_rpc"} 1`,
+			`rpc_server_duration_seconds_sum{error_type="",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="not_found",rpc_system="connect_rpc"} 0.1`,
+			`rpc_server_duration_seconds_count{error_type="",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="not_found",rpc_system="connect_rpc"} 1`,
 			`rpc_server_duration_seconds_sum{error_type="",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="ok",rpc_system="connect_rpc"} 0.1`,
 			`rpc_server_duration_seconds_count{error_type="",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="ok",rpc_system="connect_rpc"} 1`,
+			`rpc_server_duration_seconds_sum{error_type="unavailable",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="unavailable",rpc_system="connect_rpc"} 0.1`,
+			`rpc_server_duration_seconds_count{error_type="unavailable",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="unavailable",rpc_system="connect_rpc"} 1`,
 		})
 	})
 }
@@ -275,5 +287,21 @@ func TestAllocations(t *testing.T) {
 		call.End(ctx, CodeOK)
 	}); n != 0 {
 		t.Errorf("discard server Start+End: %v allocs/op, want 0", n)
+	}
+}
+
+func TestServerOtherStatusIsServerFault(t *testing.T) {
+	reg := notch.NewRegistry()
+	srv := notch.Must(NewServer(reg.Scope(), Config{System: SystemConnect, Buckets: []float64{1}}))
+	call := srv.Start("/pkg.Svc/Call")
+	call.End(t.Context(), "custom_bogus_code")
+	if got, err := notchtest.Value(reg, "rpc_server_duration_seconds_count", notch.Labels{
+		"rpc_system":      SystemConnect,
+		"rpc_service":     "pkg.Svc",
+		"rpc_method":      "Call",
+		"rpc_status_code": other,
+		"error_type":      other,
+	}); err != nil || got != 1 {
+		t.Errorf("server _OTHER count with error_type=%q = (%v, %v), want (1, nil)", other, got, err)
 	}
 }

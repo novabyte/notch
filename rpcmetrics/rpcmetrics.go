@@ -115,8 +115,10 @@ type Config struct {
 	Buckets []float64
 
 	// HistogramOptions passes extra options to the latency histogram (such as
-	// notch.WithNativeBuckets or notch.WithMaxSeries). The "seconds" unit and
-	// exemplar flag are owned by rpcmetrics.
+	// notch.WithNativeBuckets or notch.WithMaxSeries). rpcmetrics always owns
+	// the "seconds" unit and appends notch.WithExemplars() when Exemplars is
+	// non-nil (do not pass notch.WithExemplars() in HistogramOptions when
+	// Exemplars is nil).
 	HistogramOptions []notch.Option
 
 	// Exemplars extracts a TraceContext from the call's context to attach as
@@ -130,6 +132,7 @@ type common struct {
 	duration *notch.HistogramVec
 	active   *notch.IntGauge
 	system   string
+	server   bool
 	trace    func(context.Context) notch.TraceContext
 }
 
@@ -213,6 +216,7 @@ func register(scope *notch.Scope, side string, cfg Config) (common, error) {
 		duration: ms[0].(*notch.HistogramVec),
 		active:   ms[1].(*notch.IntGauge),
 		system:   cfg.System,
+		server:   side == "server",
 		trace:    cfg.Exemplars,
 	}, nil
 }
@@ -263,7 +267,9 @@ func splitProcedure(procedure string) (service, method string, ok bool) {
 
 // A Call tracks one in-flight RPC call started by Server.Start or Client.Start.
 // It is a value type so callers can keep it on the stack with zero allocations.
-// End and EndPanic are idempotent; calling them on a zero Call is a no-op.
+// End and EndPanic are idempotent on a single non-copied Call and safe on a
+// zero Call; do not copy a started Call or end it concurrently from multiple
+// goroutines.
 type Call struct {
 	owner   *common
 	service string
@@ -272,14 +278,36 @@ type Call struct {
 	done    bool
 }
 
+// isServerFault reports whether a normalized RPC status code represents a
+// server-side failure (aligned with HTTP 5xx error_type semantics and
+// overload.RPCThroughput).
+func isServerFault(status string) bool {
+	switch status {
+	case codeUnknown, codeDeadlineExceeded, codeUnimplemented, codeInternal, codeUnavailable, codeDataLoss, other:
+		return true
+	}
+	return false
+}
+
 // End finishes the call, decrements the active calls gauge, and records its
-// duration with the normalized status code. An empty code or CodeOK records an
-// empty error_type; any other code records error_type equal to the normalized
-// status code.
+// duration with the normalized status code. On a Server call, error_type is
+// set only for server-fault codes (unknown, deadline_exceeded, unimplemented,
+// internal, unavailable, data_loss, or unrecognized _OTHER codes) and empty
+// otherwise so client errors (such as invalid_argument or not_found) stay
+// counted as healthy goodput by overload.RPCThroughput while rpc_status_code
+// still records every code. On a Client call, any non-OK code records
+// error_type equal to the normalized status code.
 func (c *Call) End(ctx context.Context, code string) {
+	if c == nil || c.done || c.owner == nil {
+		return
+	}
 	status := normalizeCode(code)
 	errType := ""
-	if status != CodeOK {
+	if c.owner.server {
+		if isServerFault(status) {
+			errType = status
+		}
+	} else if status != CodeOK {
 		errType = status
 	}
 	c.finish(ctx, status, errType)

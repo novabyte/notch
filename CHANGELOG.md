@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- **Breaking:** `rpcmetrics` servers now set `error_type` only for server-fault status codes (`unknown`, `deadline_exceeded`, `unimplemented`, `internal`, `unavailable`, `data_loss`, `_OTHER`) and panics (`"panic"`), matching `overload.RPCThroughput` goodput semantics while `rpc_status_code` continues to record every canonical status code.
 - **Breaking:** `collectors.RegisterGoRuntimeMetrics` now validates requested runtime metric names against eligible `runtime/metrics` entries (returning `notch.ErrInvalid` on unknown or ineligible names) and returns `notch.ErrConflict` when re-registered in the same scope with a different name set.
 - `otlp` now omits histogram and exponential-histogram `sum` fields when a series has observed negative values, rejects HTTP 2xx export responses exceeding the response size limit, and rejects endpoints with bare `#` fragments or raw whitespace.
 - Cumulative series start times remain frozen at creation across wall-clock steps while gauges and exemplar timestamps track resynced wall time.
