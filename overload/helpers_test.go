@@ -5,35 +5,11 @@ package overload
 
 import (
 	"net/http"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/novabyte/notch"
 	"github.com/novabyte/notch/notchtest"
 )
-
-// clock is a manual clock for tests.
-type clock struct {
-	mu sync.Mutex
-	t  time.Time
-}
-
-func newClock() *clock {
-	return &clock{t: time.Unix(1_700_000_000, 0)}
-}
-
-func (c *clock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.t
-}
-
-func (c *clock) Add(d time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.t = c.t.Add(d)
-}
 
 func value(t *testing.T, reg *notch.Registry, name string, labels notch.Labels) float64 {
 	t.Helper()

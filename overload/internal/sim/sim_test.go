@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/novabyte/notch/internal/race"
@@ -29,10 +30,14 @@ func run(t *testing.T, cfg Config) []Result {
 	if race.Enabled {
 		t.Skip("a simulation runs on one goroutine")
 	}
-	rs, err := Run(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	var rs []Result
+	synctest.Test(t, func(t *testing.T) {
+		var err error
+		rs, err = Run(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
 	return rs
 }
 
@@ -695,10 +700,14 @@ func TestSimLivenessProperty(t *testing.T) {
 			},
 		}
 
-		rs, err := Run(cfg)
-		if err != nil {
-			t.Fatalf("seed %d (%s): Run failed: %v", seed, flavor, err)
-		}
+		var rs []Result
+		synctest.Test(t, func(t *testing.T) {
+			var err error
+			rs, err = Run(cfg)
+			if err != nil {
+				t.Fatalf("seed %d (%s): Run failed: %v", seed, flavor, err)
+			}
+		})
 		steady := rs[len(rs)-1]
 		if steady.Shed > 0 || steady.Blown > 0 || !math.IsInf(steady.Limit, 1) ||
 			steadyNonOpen > 0 || steadyBlown > 0 ||

@@ -239,9 +239,6 @@ type ThrottleConfig struct {
 	// Report, outside the throttle's step lock.
 	OnStep func(Report)
 
-	// Now returns the current time; nil is time.Now.
-	Now func() time.Time
-
 	// Logger logs panic recoveries from Step (rate-limited). If nil,
 	// slog.Default() is used.
 	Logger *slog.Logger
@@ -295,7 +292,6 @@ func RPCThroughput() Signal {
 // fair shares, and request priorities.
 type Throttle struct {
 	cfg      ThrottleConfig
-	now      func() time.Time
 	obs      *observer
 	tput     *node
 	lim      *bucket
@@ -471,7 +467,6 @@ func NewThrottle(scope *notch.Scope, cfg ThrottleConfig) (*Throttle, error) {
 	}
 	th := &Throttle{
 		cfg:      cfg,
-		now:      cfg.Now,
 		verdicts: make([]verdict, len(cfg.Heuristics)),
 		clients:  newClients(cfg.MaxClients, times(idleIntervals, cfg.Interval)),
 	}
@@ -479,14 +474,10 @@ func NewThrottle(scope *notch.Scope, cfg ThrottleConfig) (*Throttle, error) {
 	th.fuse.policy = cfg.Fuse
 	th.staleAfter = times(cfg.Fuse.Window, cfg.Interval)
 	th.openAfter = int64(times(openIntervals, cfg.Interval))
-	if th.now == nil {
-		th.now = time.Now
-	}
-	start := th.now()
-	deterministic := cfg.Now != nil
-	th.lim = newBucket(start, deterministic)
+	start := time.Now()
+	th.lim = newBucket(start)
 	if cfg.StalePolicy == StaleFallbackLimit {
-		th.fallback = newBucket(start, deterministic)
+		th.fallback = newBucket(start)
 		th.fallback.set(start, cfg.FallbackLimit, cfg.Burst)
 	}
 	th.lastShed.Store(-int64(cfg.Interval))
@@ -731,7 +722,7 @@ func (th *Throttle) SetMode(m Mode) {
 	prev := Mode(th.mode.Swap(uint32(m)))
 	if m == ModeOff && prev != ModeOff {
 		th.stepMu.Lock()
-		th.open(th.safeNow())
+		th.open(time.Now())
 		th.stepMu.Unlock()
 	}
 }
@@ -842,23 +833,18 @@ func (th *Throttle) decide(req Request, trackInFlight bool) Decision {
 	}
 
 	var reason Reason
-	if p == Low {
-		if d := subClamped(t, th.lastShed.Load()); d >= 0 && d < int64(th.cfg.Interval) {
-			reason = ReasonPriority
-		}
-	}
-	if reason == 0 {
-		if c, dt, ok := th.clients.allow(req.Key, t); !ok {
-			reason = ReasonShare
-		} else if th.lim.allow(t) {
-			th.admitted[pi].inc()
-			return Decision{Admitted: true}
-		} else {
-			th.clients.refund(c, dt, t)
-			reason = ReasonLimit
-			if p == Normal {
-				th.recordNormalShed(t)
-			}
+	if p == Low && t-th.lastShed.Load() < int64(th.cfg.Interval) {
+		reason = ReasonPriority
+	} else if c, dt, ok := th.clients.allow(req.Key, t); !ok {
+		reason = ReasonShare
+	} else if th.lim.allow(t) {
+		th.admitted[pi].inc()
+		return Decision{Admitted: true}
+	} else {
+		th.clients.refund(c, dt, t)
+		reason = ReasonLimit
+		if p == Normal {
+			th.recordNormalShed(t)
 		}
 	}
 
@@ -910,29 +896,9 @@ func (th *Throttle) recordNormalShed(t int64) {
 	}
 }
 
-// elapsed returns the time since the bucket's base, in nanoseconds. On the
-// default clock it reads only the monotonic clock, which costs less than the
-// wall clock time.Now reads too.
+// elapsed returns monotonic nanoseconds since the bucket's base.
 func (th *Throttle) elapsed() int64 {
-	if th.cfg.Now == nil {
-		return int64(time.Since(th.lim.base))
-	}
-	return th.lim.since(th.safeNow())
-}
-
-// safeNow calls th.now() safely, falling back to the last stepped time on
-// custom clocks (or time.Now on the system clock) if Now panics.
-func (th *Throttle) safeNow() (t time.Time) {
-	defer func() {
-		if recover() != nil {
-			if th.cfg.Now != nil {
-				t = th.lim.base.Add(time.Duration(th.lim.stepped.Load()))
-			} else {
-				t = time.Now()
-			}
-		}
-	}()
-	return th.now()
+	return int64(time.Since(th.lim.base))
 }
 
 // Limit returns the requests per second the throttle admits, +Inf while it
@@ -960,7 +926,7 @@ func (th *Throttle) Run(ctx context.Context) {
 	defer func() {
 		th.stepMu.Lock()
 		defer th.stepMu.Unlock()
-		th.open(th.safeNow())
+		th.open(time.Now())
 	}()
 	if ctx.Err() != nil {
 		return
@@ -985,7 +951,7 @@ func (th *Throttle) Close() {
 	th.closeOnce.Do(func() {
 		th.mode.Store(uint32(ModeOff))
 		th.stepMu.Lock()
-		th.open(th.safeNow())
+		th.open(time.Now())
 		th.stepMu.Unlock()
 		for _, remove := range th.remove {
 			remove()
@@ -1022,7 +988,7 @@ func (th *Throttle) stepContext(parent context.Context) (r Report) {
 					onStepPanic = v
 					th.stepMu.Lock()
 					defer th.stepMu.Unlock()
-					r, logOnStep, onStepStack = th.recoveredLocked(th.safeNow(), v)
+					r, logOnStep, onStepStack = th.recoveredLocked(time.Now())
 				}
 			}()
 			onStep(r)
@@ -1035,61 +1001,33 @@ func (th *Throttle) stepContext(parent context.Context) (r Report) {
 }
 
 func (th *Throttle) stepLocked(parent context.Context) (r Report, onStep func(Report), panicVal any, panicStack []byte, shouldLog bool) {
-	start := time.Now()
+	now := time.Now()
 	th.stepMu.Lock()
 	defer th.stepMu.Unlock()
-	var now time.Time
 	completedStep := false
 	defer func() {
 		if v := recover(); v != nil {
 			panicVal = v
-			if now.IsZero() {
-				now = th.safeNow()
-			}
-			r, shouldLog, panicStack = th.recoveredLocked(now, v)
+			r, shouldLog, panicStack = th.recoveredLocked(time.Now())
 			completedStep = true
 		}
 		if completedStep {
-			th.lim.stepped.Store(th.lim.since(th.safeNow()))
+			th.lim.stepped.Store(th.elapsed())
 		}
 	}()
 
-	now = th.now()
 	if th.Mode() == ModeOff {
 		th.open(now)
 		th.lastStepUnix.Store(now.UnixNano())
 		completedStep = true
 		return th.skipped(now), th.cfg.OnStep, nil, nil, false
 	}
-	if th.stepped {
-		if now.Before(th.last) {
-			// A non-monotonic custom clock stepped backwards: re-anchor
-			// timers and buckets so overload state cannot wedge waiting for
-			// the clock to catch up to the prior future timestamp.
-			th.fuse.clamp(now)
-			clear(th.verdicts)
-			th.last = now
-			t := th.lim.since(now)
-			th.lastShed.Store(subClamped(t, int64(th.cfg.Interval)+1))
-			if !th.lim.open.Load() {
-				th.setLimit(now, th.Limit())
-			}
-			if th.fallback != nil {
-				th.fallback.set(now, th.cfg.FallbackLimit, th.cfg.Burst)
-			}
-			th.clients.step(th.cfg.Interval.Seconds(), th.Limit(), t)
-			th.lim.stepped.Store(t)
-		} else if now.Sub(th.last) < th.cfg.Interval/2 {
-			return th.skipped(now), th.cfg.OnStep, nil, nil, false
-		}
+	if th.stepped && now.Sub(th.last) < th.cfg.Interval/2 {
+		return th.skipped(now), th.cfg.OnStep, nil, nil, false
 	}
 
-	readCtx := parent
-	var cancel context.CancelFunc
-	if th.cfg.Now == nil {
-		readCtx, cancel = context.WithTimeout(parent, th.cfg.Interval)
-		defer cancel()
-	}
+	readCtx, cancel := context.WithTimeout(parent, th.cfg.Interval)
+	defer cancel()
 	readings, ok := th.obs.ObserveContext(readCtx, now)
 	if !ok {
 		return th.skipped(now), th.cfg.OnStep, nil, nil, false
@@ -1324,25 +1262,16 @@ func (th *Throttle) stepLocked(parent context.Context) (r Report, onStep func(Re
 		limit = old
 	}
 	limit = min(max(limit, th.cfg.MinLimit), th.cfg.MaxLimit)
-	tNow := th.lim.since(now)
 	if limit != old {
 		th.setLimit(now, limit)
-	} else {
-		th.lim.clamp(tNow)
-	}
-	if th.fallback != nil {
-		th.fallback.clamp(tNow)
-	}
-	if oldShed := th.lastShed.Load(); oldShed > tNow {
-		th.lastShed.CompareAndSwap(oldShed, subClamped(tNow, int64(th.cfg.Interval)+1))
 	}
 	th.capacityBits.Store(math.Float64bits(th.capacity))
 	th.lastStepUnix.Store(now.UnixNano())
 	r.Limit = limit
 	if !first && dt > 0 {
-		r.Share = th.clients.step(dt, limit, tNow)
+		r.Share = th.clients.step(dt, limit, th.lim.since(now))
 	}
-	th.stepTime.Observe(time.Since(start).Seconds())
+	th.stepTime.Observe(time.Since(now).Seconds())
 	completedStep = true
 	return r, th.cfg.OnStep, nil, nil, false
 }
@@ -1395,7 +1324,7 @@ func (th *Throttle) skipped(now time.Time) Report {
 // recoveredLocked stops the throttle's limiting after a step panics,
 // failing fully open regardless of MaxLimit, and returns whether the
 // caller should log the panic after releasing stepMu.
-func (th *Throttle) recoveredLocked(now time.Time, v any) (Report, bool, []byte) {
+func (th *Throttle) recoveredLocked(now time.Time) (Report, bool, []byte) {
 	th.panics.Add(1)
 	th.open(now)
 	th.lim.open.Store(true)

@@ -97,8 +97,8 @@ type Config struct {
 	// Native gives the latency and wait histograms native buckets only, in
 	// place of Buckets.
 	Native bool
-	// Throttle protects the server; nil runs it unprotected. Its Now is
-	// replaced by the virtual clock.
+	// Throttle protects the server; nil runs it unprotected. Run advances
+	// time with time.Sleep, so call it inside testing/synctest.Test.
 	Throttle *overload.ThrottleConfig
 	// Fair passes the throttle each request's client.
 	Fair bool
@@ -135,8 +135,6 @@ type Result struct {
 	// Blows is how many times the throttle's fuse blew during the phase.
 	Blows int
 }
-
-var base = time.Unix(1_700_000_000, 0)
 
 type kind uint8
 
@@ -230,13 +228,11 @@ func Run(cfg Config) ([]Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	var t time.Duration
-	now := func() time.Time { return base.Add(t) }
+	var t, clockAt time.Duration
 	var throttle *overload.Throttle
 	step := time.Duration(math.MaxInt64)
 	if cfg.Throttle != nil {
 		gc := *cfg.Throttle
-		gc.Now = now
 		if throttle, err = overload.NewThrottle(reg.Scope(), gc); err != nil {
 			return nil, err
 		}
@@ -246,6 +242,12 @@ func Run(cfg Config) ([]Result, error) {
 		}
 		step = gc.Interval
 		throttle.Step()
+	}
+	syncClock := func() {
+		if throttle != nil && t > clockAt {
+			time.Sleep(t - clockAt)
+			clockAt = t
+		}
 	}
 
 	// Separate arrival and service RNG streams so different throttle
@@ -385,6 +387,7 @@ func Run(cfg Config) ([]Result, error) {
 	admitRequest := func(p Phase, ps *phaseStats, k kind, req overload.Request, retried bool) {
 		var lease overload.Lease
 		if throttle != nil {
+			syncClock()
 			var dec overload.Decision
 			lease, dec = throttle.Acquire(req)
 			if !dec.Admitted {
@@ -477,6 +480,7 @@ func Run(cfg Config) ([]Result, error) {
 			}
 			admitRequest(p, ps, k, req, false)
 		default:
+			syncClock()
 			nextStep += step
 			rep := throttle.Step()
 			ps := &stats[phaseAt(t)]

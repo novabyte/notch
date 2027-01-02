@@ -32,19 +32,18 @@ type bucketShard struct {
 // atomics. At high rates with non-zero burst, the bucket splits its rate
 // across bucketShards cache-line-padded shards to scale across cores.
 type bucket struct {
-	open          atomic.Bool
-	interval      atomic.Int64
-	tolerance     atomic.Int64
-	nshards       atomic.Int32
-	stepped       atomic.Int64
-	base          time.Time
-	deterministic bool
-	_             [56]byte
-	shards        [bucketShards]bucketShard
+	open      atomic.Bool
+	interval  atomic.Int64
+	tolerance atomic.Int64
+	nshards   atomic.Int32
+	stepped   atomic.Int64
+	base      time.Time
+	_         [64]byte
+	shards    [bucketShards]bucketShard
 }
 
-func newBucket(base time.Time, deterministic bool) *bucket {
-	b := &bucket{base: base, deterministic: deterministic}
+func newBucket(base time.Time) *bucket {
+	b := &bucket{base: base}
 	b.open.Store(true)
 	b.nshards.Store(1)
 	return b
@@ -84,7 +83,7 @@ func (b *bucket) set(now time.Time, limit float64, burst time.Duration) {
 	}
 	t := b.since(now)
 	n := int32(1)
-	if !b.deterministic && burst > 0 && limit >= bucketShardMinRate && limit*burst.Seconds() >= float64(bucketShards) {
+	if burst > 0 && limit >= bucketShardMinRate && limit*burst.Seconds() >= float64(bucketShards) {
 		n = bucketShards
 	}
 	iv := intervalOf(limit / float64(n))
@@ -93,9 +92,14 @@ func (b *bucket) set(now time.Time, limit float64, burst time.Duration) {
 	oldN := b.nshards.Load()
 	empty := addClamped(addClamped(t, iv), tol)
 
+	baseTAT := b.shards[0].tat.Load()
 	for i := range int(n) {
-		if wasOpen || int32(i) >= oldN {
+		if wasOpen {
 			b.shards[i].tat.Store(empty)
+			continue
+		}
+		if int32(i) >= oldN {
+			b.shards[i].tat.Store(min(baseTAT, empty))
 			continue
 		}
 		for {
@@ -110,27 +114,6 @@ func (b *bucket) set(now time.Time, limit float64, burst time.Duration) {
 	b.nshards.Store(n)
 	if wasOpen {
 		b.open.Store(false)
-	}
-}
-
-// clamp lowers any shard TAT exceeding t + iv + tol back to the empty-bucket
-// boundary so a non-monotonic clock jump between steps cannot leave the bucket
-// wedged waiting for a future TAT. On monotonic clocks this is a load-only no-op.
-func (b *bucket) clamp(t int64) {
-	if b.open.Load() {
-		return
-	}
-	iv := b.interval.Load()
-	tol := b.tolerance.Load()
-	empty := addClamped(addClamped(t, iv), tol)
-	n := int(b.nshards.Load())
-	for i := range n {
-		for {
-			tat := b.shards[i].tat.Load()
-			if tat <= empty || b.shards[i].tat.CompareAndSwap(tat, empty) {
-				break
-			}
-		}
 	}
 }
 

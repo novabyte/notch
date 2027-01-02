@@ -210,14 +210,12 @@ func BenchmarkStep(b *testing.B) {
 	} {
 		b.Run(c.name, func(b *testing.B) {
 			reg, observe := benchServer(b, c.opts, false)
-			now := time.Now()
 			th := notch.Must(NewThrottle(reg.Scope(), ThrottleConfig{
 				Heuristics: []Heuristic{
 					{Name: "http_p99", Signal: Quantile("http_server_request_duration_seconds", 0.99).MinSamples(15), Threshold: 1},
 					{Name: "sched_p99", Signal: Quantile("go_sched_latencies_seconds", 0.99).MinSamples(100), Threshold: 0.5},
 				},
 				Throughput: HTTPThroughput(),
-				Now:        func() time.Time { return now },
 			}))
 			b.Cleanup(th.Close)
 			observe()
@@ -225,7 +223,9 @@ func BenchmarkStep(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				observe()
-				now = now.Add(250 * time.Millisecond)
+				th.stepMu.Lock()
+				th.last = th.last.Add(-250 * time.Millisecond)
+				th.stepMu.Unlock()
 				if th.Step().Skipped {
 					b.Fatal("a step one Interval after the last was skipped")
 				}

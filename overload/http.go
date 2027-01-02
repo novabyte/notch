@@ -364,7 +364,7 @@ func (th *Throttle) safeClassify(classify func(*http.Request) Request, r *http.R
 		if v := recover(); v != nil {
 			panicked = true
 			req = Request{Priority: Critical}
-			if th.claimPanicLog(th.safeNow().UnixNano()) {
+			if th.claimPanicLog(time.Now().UnixNano()) {
 				th.logPanic("overload: Classify panicked; admitting request fail-open", v, debug.Stack())
 			}
 		}

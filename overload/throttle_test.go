@@ -24,7 +24,6 @@ import (
 // requests it admits as httpmetrics would.
 type rig struct {
 	reg      *notch.Registry
-	c        *clock
 	lat      *notch.Histogram
 	th       *Throttle
 	admitted int
@@ -32,9 +31,8 @@ type rig struct {
 
 func newRig(t *testing.T, cfg ThrottleConfig) *rig {
 	t.Helper()
-	r := &rig{reg: notch.NewRegistry(), c: newClock()}
+	r := &rig{reg: notch.NewRegistry()}
 	r.lat = notch.Must(r.reg.Scope().Histogram("http_server_request_duration_seconds", "", notch.DefaultBuckets()))
-	cfg.Now = r.c.Now
 	if cfg.Heuristics == nil {
 		cfg.Heuristics = []Heuristic{{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99), Threshold: 0.1}}
 		cfg.Throughput = HTTPThroughput()
@@ -52,14 +50,18 @@ func newRig(t *testing.T, cfg ThrottleConfig) *rig {
 func (r *rig) run(t *testing.T, offered, served int, latency float64) Report {
 	t.Helper()
 	admitted := 0
-	start := r.c.Now()
+	start := time.Now()
 	for i := range offered {
-		r.c.Add(start.Add(time.Duration(i+1) * time.Second / time.Duration(offered)).Sub(r.c.Now()))
+		if d := time.Until(start.Add(time.Duration(i+1) * time.Second / time.Duration(offered))); d > 0 {
+			time.Sleep(d)
+		}
 		if r.th.Allow() {
 			admitted++
 		}
 	}
-	r.c.Add(start.Add(time.Second).Sub(r.c.Now()))
+	if d := time.Until(start.Add(time.Second)); d > 0 {
+		time.Sleep(d)
+	}
 	r.admitted = admitted
 	if served < 0 || served > admitted {
 		served = admitted
@@ -88,25 +90,27 @@ func (r *rig) ramping() bool {
 // TestThrottleOpen checks that a throttle doesn't limit a healthy server,
 // nor one whose heuristics it has no registry to read, with a nil scope.
 func TestThrottleOpen(t *testing.T) {
-	r := newRig(t, ThrottleConfig{})
-	for range 5 {
-		rep := r.run(t, 1000, -1, 0.01)
-		if rep.Hot || rep.Limit != math.Inf(1) || r.admitted != 1000 || rep.Shed != 0 || rep.Admitted != 1000 {
-			t.Fatalf("healthy step: %+v", rep)
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, ThrottleConfig{})
+		for range 5 {
+			rep := r.run(t, 1000, -1, 0.01)
+			if rep.Hot || rep.Limit != math.Inf(1) || r.admitted != 1000 || rep.Shed != 0 || rep.Admitted != 1000 {
+				t.Fatalf("healthy step: %+v", rep)
+			}
 		}
-	}
-	if v := value(t, r.reg, "overload_limit", nil); v != 0 {
-		t.Errorf("overload_limit = %v, want 0 while unlimited", v)
-	}
-	th := notch.Must(NewThrottle(nil, ThrottleConfig{Heuristics: SaturationHeuristics(time.Second, "wait_seconds", "workers"), Throughput: HTTPThroughput()}))
-	for range 3 {
-		if !th.Allow() {
-			t.Fatal("a throttle without a scope shed")
+		if v := value(t, r.reg, "overload_limit", nil); v != 0 {
+			t.Errorf("overload_limit = %v, want 0 while unlimited", v)
 		}
-		if rep := th.Step(); rep.Hot || rep.Limit != math.Inf(1) {
-			t.Fatalf("a throttle without a scope: Step = %+v", rep)
+		th := notch.Must(NewThrottle(nil, ThrottleConfig{Heuristics: SaturationHeuristics(time.Second, "wait_seconds", "workers"), Throughput: HTTPThroughput()}))
+		for range 3 {
+			if !th.Allow() {
+				t.Fatal("a throttle without a scope shed")
+			}
+			if rep := th.Step(); rep.Hot || rep.Limit != math.Inf(1) {
+				t.Fatalf("a throttle without a scope: Step = %+v", rep)
+			}
 		}
-	}
+	})
 }
 
 // TestThrottleAdapts checks the control loop on one graded heuristic: a hot
@@ -116,43 +120,45 @@ func TestThrottleOpen(t *testing.T) {
 // grows by Increase times the square of the headroom minus 1, whichever is
 // more.
 func TestThrottleAdapts(t *testing.T) {
-	r := newRig(t, ThrottleConfig{})
-	// The server completes 500 of 1000 requests, slowly: the p99 is far
-	// above the threshold, so the cut is Backoff's.
-	rep := r.run(t, 1000, 500, 0.2)
-	if !rep.Hot || r.admitted != 1000 || rep.Throughput != 500 || !near(rep.Limit, 0.7*500) {
-		t.Fatalf("overload step: %+v, want hot, admitted 1000, a cut to Backoff times the throughput of 500", rep)
-	}
-	// The bucket starts empty and fills at the limit. A step that sheds but
-	// isn't hot regains half the distance to the throughput of the hot step,
-	// more than Increase times the headroom (the p99 is about half the
-	// threshold).
-	limit := rep.Limit
-	rep = r.run(t, 1000, -1, 0.05)
-	if math.Abs(float64(r.admitted)-limit) > 0.02*limit || rep.Shed != float64(1000-r.admitted) {
-		t.Fatalf("limited step: %+v, admitted %d, want about %v admitted, the others shed", rep, r.admitted, limit)
-	}
-	if want := limit + (500-limit)/2; rep.Hot || !near(rep.Limit, want) {
-		t.Fatalf("healthy step that shed: %+v, want limit %v", rep, want)
-	}
-	// Near the remembered capacity, the headroom (the p99 is about a
-	// quarter of the threshold) grows the limit about as much.
-	limit = rep.Limit
-	rep = r.run(t, 1000, -1, 0.025)
-	h := rep.Readings[0].Threshold/rep.Readings[0].Value - 1
-	if want := max(limit*(1+0.01*h*h), limit+(500-limit)/2); rep.Hot || !near(rep.Limit, want) {
-		t.Fatalf("healthy step near capacity: %+v, want limit %v", rep, want)
-	}
-	// A slight overload cuts the limit to the throughput multiplied by the
-	// ratio of the threshold to the p99.
-	for range 5 {
-		r.lat.Observe(0.2)
-	}
-	rep = r.run(t, 395, -1, 0.05)
-	ratio := rep.Readings[0].Threshold / rep.Readings[0].Value
-	if !rep.Hot || r.admitted != 395 || ratio < 0.7 || ratio > 0.95 || !near(rep.Limit, rep.Throughput*ratio) {
-		t.Fatalf("slight overload: %+v, want a cut to the throughput times %v, between Backoff and 0.95", rep, ratio)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, ThrottleConfig{})
+		// The server completes 500 of 1000 requests, slowly: the p99 is far
+		// above the threshold, so the cut is Backoff's.
+		rep := r.run(t, 1000, 500, 0.2)
+		if !rep.Hot || r.admitted != 1000 || rep.Throughput != 500 || !near(rep.Limit, 0.7*500) {
+			t.Fatalf("overload step: %+v, want hot, admitted 1000, a cut to Backoff times the throughput of 500", rep)
+		}
+		// The bucket starts empty and fills at the limit. A step that sheds but
+		// isn't hot regains half the distance to the throughput of the hot step,
+		// more than Increase times the headroom (the p99 is about half the
+		// threshold).
+		limit := rep.Limit
+		rep = r.run(t, 1000, -1, 0.05)
+		if math.Abs(float64(r.admitted)-limit) > 0.02*limit || rep.Shed != float64(1000-r.admitted) {
+			t.Fatalf("limited step: %+v, admitted %d, want about %v admitted, the others shed", rep, r.admitted, limit)
+		}
+		if want := limit + (500-limit)/2; rep.Hot || !near(rep.Limit, want) {
+			t.Fatalf("healthy step that shed: %+v, want limit %v", rep, want)
+		}
+		// Near the remembered capacity, the headroom (the p99 is about a
+		// quarter of the threshold) grows the limit about as much.
+		limit = rep.Limit
+		rep = r.run(t, 1000, -1, 0.025)
+		h := rep.Readings[0].Threshold/rep.Readings[0].Value - 1
+		if want := max(limit*(1+0.01*h*h), limit+(500-limit)/2); rep.Hot || !near(rep.Limit, want) {
+			t.Fatalf("healthy step near capacity: %+v, want limit %v", rep, want)
+		}
+		// A slight overload cuts the limit to the throughput multiplied by the
+		// ratio of the threshold to the p99.
+		for range 5 {
+			r.lat.Observe(0.2)
+		}
+		rep = r.run(t, 395, -1, 0.05)
+		ratio := rep.Readings[0].Threshold / rep.Readings[0].Value
+		if !rep.Hot || r.admitted != 395 || ratio < 0.7 || ratio > 0.95 || !near(rep.Limit, rep.Throughput*ratio) {
+			t.Fatalf("slight overload: %+v, want a cut to the throughput times %v, between Backoff and 0.95", rep, ratio)
+		}
+	})
 }
 
 // TestThrottleEasing checks that a hot step that follows a cut doesn't cut
@@ -160,66 +166,74 @@ func TestThrottleAdapts(t *testing.T) {
 // cut complete, but does if it improved only a little, as a quantile does
 // between steps of the same observations.
 func TestThrottleEasing(t *testing.T) {
-	r := newRig(t, ThrottleConfig{Heuristics: []Heuristic{{Name: "load", Signal: Gauge("load"), Threshold: 1}}, Throughput: HTTPThroughput()})
-	load := notch.Must(r.reg.Scope().Gauge("load", ""))
-	limit := math.Inf(1)
-	for i, c := range []struct {
-		load float64
-		cut  bool
-	}{{2.5, true}, {2.49, true}, {1.5, false}, {1.45, true}, {1.44, true}} {
-		load.Set(c.load)
-		rep := r.run(t, 1000, 500, 0.01)
-		if cut := rep.Limit < limit; !rep.Hot || cut != c.cut {
-			t.Fatalf("step %d at %v: %+v after limit %v, want cut %v", i, c.load, rep, limit, c.cut)
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, ThrottleConfig{Heuristics: []Heuristic{{Name: "load", Signal: Gauge("load"), Threshold: 1}}, Throughput: HTTPThroughput()})
+		load := notch.Must(r.reg.Scope().Gauge("load", ""))
+		limit := math.Inf(1)
+		for i, c := range []struct {
+			load float64
+			cut  bool
+		}{{2.5, true}, {2.49, true}, {1.5, false}, {1.45, true}, {1.44, true}} {
+			load.Set(c.load)
+			rep := r.run(t, 1000, 500, 0.01)
+			if cut := rep.Limit < limit; !rep.Hot || cut != c.cut {
+				t.Fatalf("step %d at %v: %+v after limit %v, want cut %v", i, c.load, rep, limit, c.cut)
+			}
+			limit = rep.Limit
 		}
-		limit = rep.Limit
-	}
+	})
 }
 
 // TestThrottleSkipped checks that a step less than half an Interval after
 // the last one only reports: it reads nothing, and neither stops limiting,
 // though nothing was admitted since, nor counts as a step toward the fuse.
 func TestThrottleSkipped(t *testing.T) {
-	r := newRig(t, ThrottleConfig{Fuse: FusePolicy{Melts: 2, Window: 2}})
-	rep := r.run(t, 1000, 500, 0.2)
-	limit := rep.Limit
-	if !rep.Hot || math.IsInf(limit, 1) {
-		t.Fatalf("overload step: %+v, want a cut", rep)
-	}
-	for _, d := range []time.Duration{time.Millisecond, 0, 100 * time.Millisecond} {
-		r.c.Add(d)
-		rep = r.th.Step()
-		if !rep.Skipped || rep.Readings != nil || rep.Limit != limit || rep.Blown || r.th.Limit() != limit || r.melts() != 1 {
-			t.Fatalf("step %v later: %+v, %d melts, want it skipped, limit %v kept, 1 melt", d, rep, r.melts(), limit)
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, ThrottleConfig{Fuse: FusePolicy{Melts: 2, Window: 2}})
+		rep := r.run(t, 1000, 500, 0.2)
+		limit := rep.Limit
+		if !rep.Hot || math.IsInf(limit, 1) {
+			t.Fatalf("overload step: %+v, want a cut", rep)
 		}
-	}
-	admitted := 0
-	for range 100 {
-		if r.th.Allow() {
-			admitted++
+		for _, d := range []time.Duration{time.Millisecond, 0, 100 * time.Millisecond} {
+			if d > 0 {
+				time.Sleep(d)
+			}
+			rep = r.th.Step()
+			if !rep.Skipped || rep.Readings != nil || rep.Limit != limit || rep.Blown || r.th.Limit() != limit || r.melts() != 1 {
+				t.Fatalf("step %v later: %+v, %d melts, want it skipped, limit %v kept, 1 melt", d, rep, r.melts(), limit)
+			}
 		}
-	}
-	if burst := 1 + limit*r.th.cfg.Burst.Seconds(); float64(admitted) > burst {
-		t.Errorf("admitted %d requests at once after skipped steps, want at most %v", admitted, burst)
-	}
-	r.c.Add(30 * time.Millisecond)
-	if rep = r.th.Step(); rep.Skipped || rep.Readings == nil {
-		t.Errorf("step half an Interval later: %+v, want it read", rep)
-	}
+		admitted := 0
+		for range 100 {
+			if r.th.Allow() {
+				admitted++
+			}
+		}
+		if burst := 1 + limit*r.th.cfg.Burst.Seconds(); float64(admitted) > burst {
+			t.Errorf("admitted %d requests at once after skipped steps, want at most %v", admitted, burst)
+		}
+		time.Sleep(30 * time.Millisecond)
+		if rep = r.th.Step(); rep.Skipped || rep.Readings == nil {
+			t.Errorf("step half an Interval later: %+v, want it read", rep)
+		}
+	})
 }
 
 func TestThrottleBounds(t *testing.T) {
-	r := newRig(t, ThrottleConfig{MinLimit: 100, MaxLimit: 300, InitialLimit: 200})
-	rep := r.run(t, 1000, 10, 1)
-	if rep.Limit != 100 {
-		t.Fatalf("limit %v, want MinLimit 100", rep.Limit)
-	}
-	for range 20 {
-		rep = r.run(t, 1000, -1, 0.01)
-	}
-	if rep.Limit != 300 {
-		t.Fatalf("limit %v, want MaxLimit 300", rep.Limit)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, ThrottleConfig{MinLimit: 100, MaxLimit: 300, InitialLimit: 200})
+		rep := r.run(t, 1000, 10, 1)
+		if rep.Limit != 100 {
+			t.Fatalf("limit %v, want MinLimit 100", rep.Limit)
+		}
+		for range 20 {
+			rep = r.run(t, 1000, -1, 0.01)
+		}
+		if rep.Limit != 300 {
+			t.Fatalf("limit %v, want MaxLimit 300", rep.Limit)
+		}
+	})
 }
 
 // TestThrottleFuse checks that the fuse blows at the step that makes Melts
@@ -227,52 +241,54 @@ func TestThrottleBounds(t *testing.T) {
 // times the upper quartile of the window's throughput until it heals, and
 // that the throttle then doubles its limit from there.
 func TestThrottleFuse(t *testing.T) {
-	r := newRig(t, ThrottleConfig{
-		Heuristics: []Heuristic{{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99).MinSamples(600), Threshold: 0.1}},
-		Throughput: HTTPThroughput(),
-		MinLimit:   5,
-		Fuse:       FusePolicy{Melts: 3, Reset: 3 * time.Second},
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, ThrottleConfig{
+			Heuristics: []Heuristic{{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99).MinSamples(600), Threshold: 0.1}},
+			Throughput: HTTPThroughput(),
+			MinLimit:   5,
+			Fuse:       FusePolicy{Melts: 3, Reset: 3 * time.Second},
+		})
+		if rep := r.run(t, 1000, 700, 0.2); rep.Blown || !near(rep.Limit, 490) {
+			t.Fatalf("hot step: %+v", rep)
+		}
+		// Steps without readings keep the hot verdict for the fuse, and hold
+		// the limit.
+		if rep := r.run(t, 1000, 300, 0); rep.Blown || !near(rep.Limit, 490) {
+			t.Fatalf("step without readings: %+v, want ok, limit 490", rep)
+		}
+		// The throughputs of the window are 700, 300 and 200: the fuse holds
+		// the limit at 0.7 × 700.
+		if rep := r.run(t, 1000, 200, 0); !rep.Blown || !near(rep.Limit, 490) {
+			t.Fatalf("third melt: %+v, want blown, limit 490", rep)
+		}
+		for range 2 {
+			if rep := r.run(t, 1000, -1, 0.01); !rep.Blown || !near(rep.Limit, 490) {
+				t.Fatalf("blown step: %+v, want limit 490 held", rep)
+			}
+		}
+		if !r.th.Blown() {
+			t.Error("Blown = false, want true")
+		}
+		// A healed fuse keeps the limit it held, then ramps back toward
+		// remembered capacity without blindly doubling past it, and opens to
+		// unlimited after consecutive healthy steps well above throughput.
+		if rep := r.run(t, 1000, -1, 0.01); rep.Blown || !near(rep.Limit, 490) {
+			t.Fatalf("healed step: %+v, want ok, limit 490", rep)
+		}
+		rep := r.run(t, 600, -1, 0.01)
+		if rep.Hot || rep.Limit <= 490 {
+			t.Fatalf("ramp step 1: %+v, want limit raised above 490", rep)
+		}
+		for range 8 {
+			rep = r.run(t, 300, -1, 0.01)
+			if math.IsInf(rep.Limit, 1) {
+				break
+			}
+		}
+		if !math.IsInf(rep.Limit, 1) {
+			t.Fatalf("post-heal recovery: %+v, want unlimited after healthy steps", rep)
+		}
 	})
-	if rep := r.run(t, 1000, 700, 0.2); rep.Blown || !near(rep.Limit, 490) {
-		t.Fatalf("hot step: %+v", rep)
-	}
-	// Steps without readings keep the hot verdict for the fuse, and hold
-	// the limit.
-	if rep := r.run(t, 1000, 300, 0); rep.Blown || !near(rep.Limit, 490) {
-		t.Fatalf("step without readings: %+v, want ok, limit 490", rep)
-	}
-	// The throughputs of the window are 700, 300 and 200: the fuse holds
-	// the limit at 0.7 × 700.
-	if rep := r.run(t, 1000, 200, 0); !rep.Blown || !near(rep.Limit, 490) {
-		t.Fatalf("third melt: %+v, want blown, limit 490", rep)
-	}
-	for range 2 {
-		if rep := r.run(t, 1000, -1, 0.01); !rep.Blown || !near(rep.Limit, 490) {
-			t.Fatalf("blown step: %+v, want limit 490 held", rep)
-		}
-	}
-	if !r.th.Blown() {
-		t.Error("Blown = false, want true")
-	}
-	// A healed fuse keeps the limit it held, then ramps back toward
-	// remembered capacity without blindly doubling past it, and opens to
-	// unlimited after consecutive healthy steps well above throughput.
-	if rep := r.run(t, 1000, -1, 0.01); rep.Blown || !near(rep.Limit, 490) {
-		t.Fatalf("healed step: %+v, want ok, limit 490", rep)
-	}
-	rep := r.run(t, 600, -1, 0.01)
-	if rep.Hot || rep.Limit <= 490 {
-		t.Fatalf("ramp step 1: %+v, want limit raised above 490", rep)
-	}
-	for range 8 {
-		rep = r.run(t, 300, -1, 0.01)
-		if math.IsInf(rep.Limit, 1) {
-			break
-		}
-	}
-	if !math.IsInf(rep.Limit, 1) {
-		t.Fatalf("post-heal recovery: %+v, want unlimited after healthy steps", rep)
-	}
 }
 
 // TestThrottleBrownout checks a server whose heuristic is hot however few
@@ -283,43 +299,45 @@ func TestThrottleFuse(t *testing.T) {
 // doubles its limit, and a hot step that keeps the held limit ends the
 // doubling.
 func TestThrottleBrownout(t *testing.T) {
-	r := newRig(t, ThrottleConfig{})
-	// An overload the throttle handles, at 1000 requests per second.
-	r.run(t, 2000, 1000, 0.2)
-	// Then the server completes 100 requests per second, all slow.
-	var rep Report
-	steps := 0
-	for !rep.Blown {
-		if steps == 30 {
-			t.Fatalf("%+v, want the fuse blown", rep)
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, ThrottleConfig{})
+		// An overload the throttle handles, at 1000 requests per second.
+		r.run(t, 2000, 1000, 0.2)
+		// Then the server completes 100 requests per second, all slow.
+		var rep Report
+		steps := 0
+		for !rep.Blown {
+			if steps == 30 {
+				t.Fatalf("%+v, want the fuse blown", rep)
+			}
+			rep = r.run(t, 1000, 100, 0.5)
+			steps++
 		}
-		rep = r.run(t, 1000, 100, 0.5)
-		steps++
-	}
-	// The step of the first overload melted the fuse too.
-	if steps != 18 {
-		t.Errorf("the fuse blew at the %dth overload step, want the 19th", steps+1)
-	}
-	if !near(rep.Limit, 70) {
-		t.Fatalf("blown: %+v, want the limit held at 0.7 × 100", rep)
-	}
-	for range 5 {
-		if rep = r.run(t, 1000, 100, 0.5); !near(rep.Limit, 70) {
-			t.Fatalf("%+v, want the limit held at 70", rep)
+		// The step of the first overload melted the fuse too.
+		if steps != 18 {
+			t.Errorf("the fuse blew at the %dth overload step, want the 19th", steps+1)
 		}
-	}
-	if rep.Blown {
-		t.Fatalf("%+v, want the fuse healed", rep)
-	}
-	// The healed throttle reads afresh: the first step has no reading and
-	// ramps toward remembered capacity; the next, hot, holds at 70 and ends
-	// the ramp.
-	if rep = r.run(t, 1000, 0, 0); rep.Limit <= 70 || !r.ramping() {
-		t.Fatalf("first step after the heal: %+v, want limit ramped above 70", rep)
-	}
-	if rep = r.run(t, 1000, 50, 0.5); !rep.Hot || !near(rep.Limit, 70) || r.ramping() {
-		t.Fatalf("hot step after the heal: %+v, ramping %v, want the limit held at 70, and no more ramping", rep, r.ramping())
-	}
+		if !near(rep.Limit, 70) {
+			t.Fatalf("blown: %+v, want the limit held at 0.7 × 100", rep)
+		}
+		for range 5 {
+			if rep = r.run(t, 1000, 100, 0.5); !near(rep.Limit, 70) {
+				t.Fatalf("%+v, want the limit held at 70", rep)
+			}
+		}
+		if rep.Blown {
+			t.Fatalf("%+v, want the fuse healed", rep)
+		}
+		// The healed throttle reads afresh: the first step has no reading and
+		// ramps toward remembered capacity; the next, hot, holds at 70 and ends
+		// the ramp.
+		if rep = r.run(t, 1000, 0, 0); rep.Limit <= 70 || !r.ramping() {
+			t.Fatalf("first step after the heal: %+v, want limit ramped above 70", rep)
+		}
+		if rep = r.run(t, 1000, 50, 0.5); !rep.Hot || !near(rep.Limit, 70) || r.ramping() {
+			t.Fatalf("hot step after the heal: %+v, ramping %v, want the limit held at 70, and no more ramping", rep, r.ramping())
+		}
+	})
 }
 
 // TestHoldRate checks the throughput a blown fuse holds its limit at a
@@ -327,69 +345,73 @@ func TestThrottleBrownout(t *testing.T) {
 // throughput of the latest step whose server completed under 90% of what
 // the throttle admitted, if higher.
 func TestHoldRate(t *testing.T) {
-	r := newRig(t, ThrottleConfig{})
-	th := r.th
-	th.stepMu.Lock()
-	defer th.stepMu.Unlock()
-	set := func(steps [][2]float64) {
-		th.rates, th.admits, th.steps = [64]float64{}, [64]float64{}, 0
-		for _, s := range steps {
-			th.steps++
-			slot := th.steps % uint64(len(th.rates))
-			th.rates[slot], th.admits[slot] = s[0], s[1]
-		}
-	}
-	for _, c := range []struct {
-		name  string
-		steps [][2]float64 // throughput, admitted
-		want  float64
-	}{
-		{"none", nil, 0},
-		{"quartile", [][2]float64{{10, 10}, {20, 20}, {30, 30}, {40, 40}}, 40},
-		// 89 of 100 is under 90%, so the server was saturated; 91 isn't.
-		{"just saturated", [][2]float64{{89, 100}}, 89},
-		{"not saturated", [][2]float64{{91, 100}}, 5},
-		// The latest saturated step counts, not an earlier one.
-		{"latest saturated", [][2]float64{{800, 1000}, {300, 400}}, 300},
-	} {
-		// Seven steps of 5 after them keep the quartile at 5.
-		for range 7 {
-			if c.name != "none" && c.name != "quartile" {
-				c.steps = append(c.steps, [2]float64{5, 5})
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, ThrottleConfig{})
+		th := r.th
+		th.stepMu.Lock()
+		defer th.stepMu.Unlock()
+		set := func(steps [][2]float64) {
+			th.rates, th.admits, th.steps = [64]float64{}, [64]float64{}, 0
+			for _, s := range steps {
+				th.steps++
+				slot := th.steps % uint64(len(th.rates))
+				th.rates[slot], th.admits[slot] = s[0], s[1]
 			}
 		}
-		set(c.steps)
-		if got := th.holdRate(); got != c.want {
-			t.Errorf("%s: holdRate() = %v, want %v", c.name, got, c.want)
+		for _, c := range []struct {
+			name  string
+			steps [][2]float64 // throughput, admitted
+			want  float64
+		}{
+			{"none", nil, 0},
+			{"quartile", [][2]float64{{10, 10}, {20, 20}, {30, 30}, {40, 40}}, 40},
+			// 89 of 100 is under 90%, so the server was saturated; 91 isn't.
+			{"just saturated", [][2]float64{{89, 100}}, 89},
+			{"not saturated", [][2]float64{{91, 100}}, 5},
+			// The latest saturated step counts, not an earlier one.
+			{"latest saturated", [][2]float64{{800, 1000}, {300, 400}}, 300},
+		} {
+			// Seven steps of 5 after them keep the quartile at 5.
+			for range 7 {
+				if c.name != "none" && c.name != "quartile" {
+					c.steps = append(c.steps, [2]float64{5, 5})
+				}
+			}
+			set(c.steps)
+			if got := th.holdRate(); got != c.want {
+				t.Errorf("%s: holdRate() = %v, want %v", c.name, got, c.want)
+			}
 		}
-	}
+	})
 }
 
 // TestThrottleIdle checks that a stale hot verdict doesn't melt the fuse of
 // a server without requests, and that the verdict expires after the fuse's
 // window.
 func TestThrottleIdle(t *testing.T) {
-	r := newRig(t, ThrottleConfig{Heuristics: []Heuristic{{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99).MinSamples(20), Threshold: 0.1}}, Throughput: HTTPThroughput()})
-	if rep := r.run(t, 1000, 500, 0.2); !rep.Hot || rep.Limit != 350 {
-		t.Fatalf("hot step: %+v", rep)
-	}
-	for i := range 40 {
-		r.c.Add(250 * time.Millisecond)
-		rep := r.th.Step()
-		if rep.Blown || r.melts() > 1 {
-			t.Fatalf("idle for %v: %+v, want the fuse ok", time.Duration(i+1)*250*time.Millisecond, rep)
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, ThrottleConfig{Heuristics: []Heuristic{{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99).MinSamples(20), Threshold: 0.1}}, Throughput: HTTPThroughput()})
+		if rep := r.run(t, 1000, 500, 0.2); !rep.Hot || rep.Limit != 350 {
+			t.Fatalf("hot step: %+v", rep)
 		}
-		// The verdict holds the limit for the fuse's window (5s), then
-		// expires, and after resetHealthySteps consecutive idle steps the
-		// throttle returns to unlimited.
-		if want := float64(350); i >= 20+resetHealthySteps {
-			if rep.Limit != math.Inf(1) {
-				t.Fatalf("idle for %v: %+v, want unlimited", time.Duration(i+1)*250*time.Millisecond, rep)
+		for i := range 40 {
+			time.Sleep(250 * time.Millisecond)
+			rep := r.th.Step()
+			if rep.Blown || r.melts() > 1 {
+				t.Fatalf("idle for %v: %+v, want the fuse ok", time.Duration(i+1)*250*time.Millisecond, rep)
 			}
-		} else if i < 19 && rep.Limit != want {
-			t.Fatalf("idle for %v: %+v, want limit %v held", time.Duration(i+1)*250*time.Millisecond, rep, want)
+			// The verdict holds the limit for the fuse's window (5s), then
+			// expires, and after resetHealthySteps consecutive idle steps the
+			// throttle returns to unlimited.
+			if want := float64(350); i >= 20+resetHealthySteps {
+				if rep.Limit != math.Inf(1) {
+					t.Fatalf("idle for %v: %+v, want unlimited", time.Duration(i+1)*250*time.Millisecond, rep)
+				}
+			} else if i < 19 && rep.Limit != want {
+				t.Fatalf("idle for %v: %+v, want limit %v held", time.Duration(i+1)*250*time.Millisecond, rep, want)
+			}
 		}
-	}
+	})
 }
 
 // TestThrottleSlow checks that hot graded heuristics without a hot Binary
@@ -398,66 +420,70 @@ func TestThrottleIdle(t *testing.T) {
 // that the throttle stops limiting once the server completes well under
 // the limit, though they're still hot.
 func TestThrottleSlow(t *testing.T) {
-	r := newRig(t, ThrottleConfig{Heuristics: []Heuristic{
-		{Name: "wait", Signal: Gauge("wait"), Threshold: 0.05, Binary: true},
-		{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99), Threshold: 0.1},
-	}, Throughput: HTTPThroughput()})
-	wait := notch.Must(r.reg.Scope().Gauge("wait", ""))
-	wait.Set(0.2)
-	rep := r.run(t, 1000, 500, 0.2)
-	if !rep.Hot || rep.Slow || !near(rep.Limit, 0.7*500) {
-		t.Fatalf("queueing step: %+v, want hot, a cut to 0.7 × 500", rep)
-	}
-	wait.Set(0)
-	limit := rep.Limit
-	for i := range 60 {
-		rep = r.run(t, 400, -1, 0.2)
-		if !rep.Hot || !rep.Slow || rep.Blown || i < 10 && r.melts() != 1 {
-			t.Fatalf("slow step %d: %+v, %d melts, want hot, slow, and no melt but the queueing step's", i, rep, r.melts())
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, ThrottleConfig{Heuristics: []Heuristic{
+			{Name: "wait", Signal: Gauge("wait"), Threshold: 0.05, Binary: true},
+			{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99), Threshold: 0.1},
+		}, Throughput: HTTPThroughput()})
+		wait := notch.Must(r.reg.Scope().Gauge("wait", ""))
+		wait.Set(0.2)
+		rep := r.run(t, 1000, 500, 0.2)
+		if !rep.Hot || rep.Slow || !near(rep.Limit, 0.7*500) {
+			t.Fatalf("queueing step: %+v, want hot, a cut to 0.7 × 500", rep)
 		}
-		if math.IsInf(rep.Limit, 1) {
-			break
+		wait.Set(0)
+		limit := rep.Limit
+		for i := range 60 {
+			rep = r.run(t, 400, -1, 0.2)
+			if !rep.Hot || !rep.Slow || rep.Blown || i < 10 && r.melts() != 1 {
+				t.Fatalf("slow step %d: %+v, %d melts, want hot, slow, and no melt but the queueing step's", i, rep, r.melts())
+			}
+			if math.IsInf(rep.Limit, 1) {
+				break
+			}
+			if want := max(limit*1.01, limit+(500-limit)/2); !near(rep.Limit, want) {
+				t.Fatalf("slow step %d: %+v, want limit %v", i, rep, want)
+			}
+			limit = rep.Limit
 		}
-		if want := max(limit*1.01, limit+(500-limit)/2); !near(rep.Limit, want) {
-			t.Fatalf("slow step %d: %+v, want limit %v", i, rep, want)
+		if !math.IsInf(rep.Limit, 1) || limit < 1.5*400 {
+			t.Fatalf("%+v after a limit of %v, want unlimited once the limit is 1.5 times the 400 requests per second", rep, limit)
 		}
-		limit = rep.Limit
-	}
-	if !math.IsInf(rep.Limit, 1) || limit < 1.5*400 {
-		t.Fatalf("%+v after a limit of %v, want unlimited once the limit is 1.5 times the 400 requests per second", rep, limit)
-	}
+	})
 }
 
 // TestThrottleStale checks that a heuristic without a reading keeps its
 // last verdict, even while others have readings: a hot one melts the fuse
 // and holds the limit.
 func TestThrottleStale(t *testing.T) {
-	r := newRig(t, ThrottleConfig{
-		Heuristics: []Heuristic{
-			{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99).MinSamples(100), Threshold: 0.1},
-			{Name: "load", Signal: Gauge("load"), Threshold: 10},
-		},
-		Throughput: HTTPThroughput(),
-	})
-	if _, err := r.reg.Scope().GaugeFunc("load", "", func(context.Context) float64 { return 1 }); err != nil {
-		t.Fatal(err)
-	}
-	if rep := r.run(t, 1000, 500, 0.2); !rep.Hot || rep.Limit != 350 {
-		t.Fatalf("hot step: %+v", rep)
-	}
-	for range 2 {
-		rep := r.run(t, 1000, 30, 0.2)
-		if rep.Hot || !rep.Readings[1].Valid || rep.Readings[0].Valid || rep.Limit != 350 {
-			t.Fatalf("step without a p99: %+v, want it held at 350", rep)
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, ThrottleConfig{
+			Heuristics: []Heuristic{
+				{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99).MinSamples(100), Threshold: 0.1},
+				{Name: "load", Signal: Gauge("load"), Threshold: 10},
+			},
+			Throughput: HTTPThroughput(),
+		})
+		if _, err := r.reg.Scope().GaugeFunc("load", "", func(context.Context) float64 { return 1 }); err != nil {
+			t.Fatal(err)
 		}
-	}
-	if n := r.melts(); n != 3 {
-		t.Errorf("%d melts, want 3", n)
-	}
-	// Once the p99 has a reading again, the limit is cut.
-	if rep := r.run(t, 1000, 40, 0.2); !rep.Hot || rep.Limit >= 350 {
-		t.Fatalf("hot step with 100 observations: %+v, want a cut", rep)
-	}
+		if rep := r.run(t, 1000, 500, 0.2); !rep.Hot || rep.Limit != 350 {
+			t.Fatalf("hot step: %+v", rep)
+		}
+		for range 2 {
+			rep := r.run(t, 1000, 30, 0.2)
+			if rep.Hot || !rep.Readings[1].Valid || rep.Readings[0].Valid || rep.Limit != 350 {
+				t.Fatalf("step without a p99: %+v, want it held at 350", rep)
+			}
+		}
+		if n := r.melts(); n != 3 {
+			t.Errorf("%d melts, want 3", n)
+		}
+		// Once the p99 has a reading again, the limit is cut.
+		if rep := r.run(t, 1000, 40, 0.2); !rep.Hot || rep.Limit >= 350 {
+			t.Fatalf("hot step with 100 observations: %+v, want a cut", rep)
+		}
+	})
 }
 
 // TestThrottleBinary checks that Binary heuristics don't count in the
@@ -465,62 +491,65 @@ func TestThrottleStale(t *testing.T) {
 // remembered capacity, and with a graded one too, by the graded one's
 // headroom alone, though the Binary one is far below its threshold.
 func TestThrottleBinary(t *testing.T) {
-	for _, c := range []struct {
-		name   string
-		graded bool
-	}{
-		{"binary only", false},
-		{"binary and graded", true},
-	} {
-		hs := []Heuristic{{Name: "wait", Signal: Gauge("wait"), Threshold: 0.05, Binary: true}}
-		if c.graded {
-			hs = append(hs, Heuristic{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99), Threshold: 0.1})
-		}
-		r := newRig(t, ThrottleConfig{Heuristics: hs, Throughput: HTTPThroughput()})
-		wait := notch.Must(r.reg.Scope().Gauge("wait", ""))
-		wait.Set(0.2)
-		if rep := r.run(t, 1000, 500, 0.025); !rep.Hot || rep.Limit >= 500 {
-			t.Fatalf("%s: overload step: %+v, want hot, a cut", c.name, rep)
-		}
-		wait.Set(0.001)
-		// The limit regains half the distance to the capacity at every
-		// step, until it's past it.
-		var rep Report
-		for range 20 {
-			if rep = r.run(t, 1000, -1, 0.025); rep.Limit > 500 {
-				break
+	synctest.Test(t, func(t *testing.T) {
+		for _, c := range []struct {
+			name   string
+			graded bool
+		}{
+			{"binary only", false},
+			{"binary and graded", true},
+		} {
+			hs := []Heuristic{{Name: "wait", Signal: Gauge("wait"), Threshold: 0.05, Binary: true}}
+			if c.graded {
+				hs = append(hs, Heuristic{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99), Threshold: 0.1})
+			}
+			r := newRig(t, ThrottleConfig{Heuristics: hs, Throughput: HTTPThroughput()})
+			wait := notch.Must(r.reg.Scope().Gauge("wait", ""))
+			wait.Set(0.2)
+			if rep := r.run(t, 1000, 500, 0.025); !rep.Hot || rep.Limit >= 500 {
+				t.Fatalf("%s: overload step: %+v, want hot, a cut", c.name, rep)
+			}
+			wait.Set(0.001)
+			// The limit regains half the distance to the capacity at every
+			// step, until it's past it.
+			var rep Report
+			for range 20 {
+				if rep = r.run(t, 1000, -1, 0.025); rep.Limit > 500 {
+					break
+				}
+			}
+			if rep.Hot || rep.Limit <= 500 {
+				t.Fatalf("%s: %+v, want the limit past the capacity, 500", c.name, rep)
+			}
+			limit := rep.Limit
+			rep = r.run(t, 1000, -1, 0.025)
+			growth := 1.01
+			if c.graded {
+				h := rep.Readings[1].Threshold/rep.Readings[1].Value - 1
+				growth = 1 + 0.01*h*h
+			}
+			if !near(rep.Limit, limit*growth) {
+				t.Errorf("%s: limit %v beyond the capacity, want %v times %v", c.name, rep.Limit, growth, limit)
 			}
 		}
-		if rep.Hot || rep.Limit <= 500 {
-			t.Fatalf("%s: %+v, want the limit past the capacity, 500", c.name, rep)
-		}
-		limit := rep.Limit
-		rep = r.run(t, 1000, -1, 0.025)
-		growth := 1.01
-		if c.graded {
-			h := rep.Readings[1].Threshold/rep.Readings[1].Value - 1
-			growth = 1 + 0.01*h*h
-		}
-		if !near(rep.Limit, limit*growth) {
-			t.Errorf("%s: limit %v beyond the capacity, want %v times %v", c.name, rep.Limit, growth, limit)
-		}
-	}
+	})
 }
 
 // TestThrottleMetrics checks the metrics a throttle records: its limit,
 // capacity and heuristics, the requests it admits by priority, those it
 // sheds by priority and reason, and the time its steps take.
 func TestThrottleMetrics(t *testing.T) {
-	r := newRig(t, ThrottleConfig{Heuristics: []Heuristic{
-		{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99), Threshold: 0.1},
-		{Name: "typo", Signal: Gauge("http_server_requests_in_flight"), Threshold: 10},
-	}, Throughput: HTTPThroughput()})
-	r.run(t, 1000, 500, 0.2)
-	// A step without readings holds the limit.
-	r.run(t, 1000, 0, 0)
-	r.th.Admit(Request{Priority: Critical})
-	r.th.Admit(Request{Priority: Low})
-	want := `# HELP overload_admitted_total Requests the throttle admitted.
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, ThrottleConfig{Heuristics: []Heuristic{
+			{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99), Threshold: 0.1},
+			{Name: "typo", Signal: Gauge("http_server_requests_in_flight"), Threshold: 10},
+		}, Throughput: HTTPThroughput()})
+		r.run(t, 1000, 500, 0.2)
+		// A step without readings holds the limit.
+		r.run(t, 1000, 0, 0)
+		r.th.Admit(Request{Priority: Critical})
+		r.th.Admit(Request{Priority: Low})
+		want := `# HELP overload_admitted_total Requests the throttle admitted.
 # TYPE overload_admitted_total counter
 overload_admitted_total{priority="critical"} 1
 overload_admitted_total{priority="low"} 0
@@ -557,14 +586,15 @@ overload_shed_total{priority="normal",reason="share"} 0
 # TYPE overload_throughput_unresolved gauge
 overload_throughput_unresolved 0
 `
-	want = strings.NewReplacer("ADMITTED", strconv.Itoa(1000+r.admitted), "SHED", strconv.Itoa(1000-r.admitted)).Replace(want)
-	if err := notchtest.Compare(r.reg, want, "overload_admitted_total", "overload_capacity", "overload_limit", "overload_heuristic_value",
-		"overload_heuristic_threshold", "overload_heuristic_unresolved", "overload_shed_total", "overload_throughput_unresolved"); err != nil {
-		t.Error(err)
-	}
-	if n := value(t, r.reg, "overload_step_duration_seconds_count", nil); n != 3 {
-		t.Errorf("overload_step_duration_seconds_count = %v, want 3", n)
-	}
+		want = strings.NewReplacer("ADMITTED", strconv.Itoa(1000+r.admitted), "SHED", strconv.Itoa(1000-r.admitted)).Replace(want)
+		if err := notchtest.Compare(r.reg, want, "overload_admitted_total", "overload_capacity", "overload_limit", "overload_heuristic_value",
+			"overload_heuristic_threshold", "overload_heuristic_unresolved", "overload_shed_total", "overload_throughput_unresolved"); err != nil {
+			t.Error(err)
+		}
+		if n := value(t, r.reg, "overload_step_duration_seconds_count", nil); n != 3 {
+			t.Errorf("overload_step_duration_seconds_count = %v, want 3", n)
+		}
+	})
 }
 
 // TestThrottleConflict checks that a scope holds one throttle: a second one
@@ -603,70 +633,72 @@ func TestThrottleConflict(t *testing.T) {
 // is unresolved, or that has none, cuts from the rate it admits rather than
 // not at all.
 func TestThrottleUnresolved(t *testing.T) {
-	r := newRig(t, ThrottleConfig{
-		Heuristics: []Heuristic{
-			{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99), Threshold: 0.1},
-			{Name: "typo", Signal: Quantile("http_server_request_duraton_seconds", 0.99), Threshold: 0.1},
-			{Name: "label", Signal: Rate("http_server_request_duration_seconds_count").Where(notch.Labels{"route": "/"}), Threshold: 1},
-			{Name: "ratio", Signal: Ratio(Gauge("missing"), HTTPThroughput()), Threshold: 1},
-		},
-		Throughput: Rate("http_server_requests_total"),
-	})
-	rep := r.run(t, 1000, 500, 0.2)
-	for i, want := range []bool{false, true, true, true} {
-		if rep.Readings[i].Unresolved != want {
-			t.Errorf("%s: unresolved %v, want %v", rep.Readings[i].Name, rep.Readings[i].Unresolved, want)
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, ThrottleConfig{
+			Heuristics: []Heuristic{
+				{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99), Threshold: 0.1},
+				{Name: "typo", Signal: Quantile("http_server_request_duraton_seconds", 0.99), Threshold: 0.1},
+				{Name: "label", Signal: Rate("http_server_request_duration_seconds_count").Where(notch.Labels{"route": "/"}), Threshold: 1},
+				{Name: "ratio", Signal: Ratio(Gauge("missing"), HTTPThroughput()), Threshold: 1},
+			},
+			Throughput: Rate("http_server_requests_total"),
+		})
+		rep := r.run(t, 1000, 500, 0.2)
+		for i, want := range []bool{false, true, true, true} {
+			if rep.Readings[i].Unresolved != want {
+				t.Errorf("%s: unresolved %v, want %v", rep.Readings[i].Name, rep.Readings[i].Unresolved, want)
+			}
 		}
-	}
-	if !rep.Hot || !rep.ThroughputUnresolved || !math.IsNaN(rep.Throughput) || rep.Admitted != 1000 || rep.Limit != 700 {
-		t.Fatalf("hot step with an unresolved throughput: %+v, want a cut to 0.7 × the 1000 admitted", rep)
-	}
-	if v := value(t, r.reg, "overload_throughput_unresolved", nil); v != 1 {
-		t.Errorf("overload_throughput_unresolved = %v, want 1", v)
-	}
-	if v := value(t, r.reg, "overload_heuristic_unresolved", notch.Labels{"heuristic": "typo"}); v != 1 {
-		t.Errorf("overload_heuristic_unresolved{heuristic=\"typo\"} = %v, want 1", v)
-	}
-	// The metric shows up: it's resolved.
-	notch.Must(r.reg.Scope().Gauge("missing", "")).Set(1)
-	if rep = r.run(t, 1000, -1, 0.01); rep.Readings[3].Unresolved {
-		t.Errorf("ratio: %+v, want it resolved", rep.Readings[3])
-	}
+		if !rep.Hot || !rep.ThroughputUnresolved || !math.IsNaN(rep.Throughput) || rep.Admitted != 1000 || rep.Limit != 700 {
+			t.Fatalf("hot step with an unresolved throughput: %+v, want a cut to 0.7 × the 1000 admitted", rep)
+		}
+		if v := value(t, r.reg, "overload_throughput_unresolved", nil); v != 1 {
+			t.Errorf("overload_throughput_unresolved = %v, want 1", v)
+		}
+		if v := value(t, r.reg, "overload_heuristic_unresolved", notch.Labels{"heuristic": "typo"}); v != 1 {
+			t.Errorf("overload_heuristic_unresolved{heuristic=\"typo\"} = %v, want 1", v)
+		}
+		// The metric shows up: it's resolved.
+		notch.Must(r.reg.Scope().Gauge("missing", "")).Set(1)
+		if rep = r.run(t, 1000, -1, 0.01); rep.Readings[3].Unresolved {
+			t.Errorf("ratio: %+v, want it resolved", rep.Readings[3])
+		}
 
-	r = newRig(t, ThrottleConfig{Heuristics: []Heuristic{{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99), Threshold: 0.1}}})
-	rep = r.run(t, 1000, 500, 0.2)
-	if !rep.Hot || rep.Admitted != 1000 || !math.IsNaN(rep.Throughput) || rep.ThroughputUnresolved || rep.Limit != 700 {
-		t.Fatalf("hot step without a throughput: %+v, want a cut to 0.7 × the 1000 admitted", rep)
-	}
-	r.run(t, 1000, -1, 0.01)
-	if v := value(t, r.reg, "overload_admitted_total", notch.Labels{"priority": "normal"}); v != float64(1000+r.admitted) {
-		t.Errorf("overload_admitted_total = %v, want %d", v, 1000+r.admitted)
-	}
+		r = newRig(t, ThrottleConfig{Heuristics: []Heuristic{{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99), Threshold: 0.1}}})
+		rep = r.run(t, 1000, 500, 0.2)
+		if !rep.Hot || rep.Admitted != 1000 || !math.IsNaN(rep.Throughput) || rep.ThroughputUnresolved || rep.Limit != 700 {
+			t.Fatalf("hot step without a throughput: %+v, want a cut to 0.7 × the 1000 admitted", rep)
+		}
+		r.run(t, 1000, -1, 0.01)
+		if v := value(t, r.reg, "overload_admitted_total", notch.Labels{"priority": "normal"}); v != float64(1000+r.admitted) {
+			t.Errorf("overload_admitted_total = %v, want %d", v, 1000+r.admitted)
+		}
+	})
 }
 
 // TestThrottleFunc checks a throttle whose signals are funcs, which reads
 // no registry: one without a scope limits too.
 func TestThrottleFunc(t *testing.T) {
-	c := newClock()
-	queue, completed := 0.0, 0.0
-	th := notch.Must(NewThrottle(nil, ThrottleConfig{
-		Heuristics: []Heuristic{
-			{Name: "queue", Signal: Func(func() (float64, bool) { return queue, true }), Threshold: 10},
-			{Name: "none", Signal: Func(func() (float64, bool) { return math.NaN(), true }), Threshold: 10},
-		},
-		Throughput: Func(func() (float64, bool) { return completed, completed > 0 }),
-		Now:        c.Now,
-	}))
-	th.Step()
-	c.Add(time.Second)
-	queue, completed = 50, 400
-	rep := th.Step()
-	if !rep.Hot || rep.Limit != 280 || rep.Throughput != 400 || rep.Readings[1].Valid || rep.Readings[0].Unresolved || rep.ThroughputUnresolved {
-		t.Fatalf("%+v, want hot, a cut to 280, no value for the NaN", rep)
-	}
-	if _, err := NewThrottle(nil, ThrottleConfig{Heuristics: []Heuristic{{Name: "nil", Signal: Func(nil)}}}); !errors.Is(err, notch.ErrInvalid) {
-		t.Errorf("Func(nil): %v, want notch.ErrInvalid", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		queue, completed := 0.0, 0.0
+		th := notch.Must(NewThrottle(nil, ThrottleConfig{
+			Heuristics: []Heuristic{
+				{Name: "queue", Signal: Func(func() (float64, bool) { return queue, true }), Threshold: 10},
+				{Name: "none", Signal: Func(func() (float64, bool) { return math.NaN(), true }), Threshold: 10},
+			},
+			Throughput: Func(func() (float64, bool) { return completed, completed > 0 }),
+		}))
+		th.Step()
+		time.Sleep(time.Second)
+		queue, completed = 50, 400
+		rep := th.Step()
+		if !rep.Hot || rep.Limit != 280 || rep.Throughput != 400 || rep.Readings[1].Valid || rep.Readings[0].Unresolved || rep.ThroughputUnresolved {
+			t.Fatalf("%+v, want hot, a cut to 280, no value for the NaN", rep)
+		}
+		if _, err := NewThrottle(nil, ThrottleConfig{Heuristics: []Heuristic{{Name: "nil", Signal: Func(nil)}}}); !errors.Is(err, notch.ErrInvalid) {
+			t.Errorf("Func(nil): %v, want notch.ErrInvalid", err)
+		}
+	})
 }
 
 // TestThrottleValidation checks that NewThrottle rejects invalid
@@ -776,34 +808,36 @@ func TestThrottleRun(t *testing.T) {
 // blows over steps without throughput holds the limit where it was, rather
 // than at MinLimit.
 func TestThrottleNoTraffic(t *testing.T) {
-	r := newRig(t, ThrottleConfig{
-		Heuristics: []Heuristic{{Name: "load", Signal: Gauge("load"), Threshold: 1}},
-		Throughput: HTTPThroughput(),
-		Fuse:       FusePolicy{Melts: 2, Window: 2},
-	})
-	load := notch.Must(r.reg.Scope().Gauge("load", ""))
-	load.Set(2)
-	for range 10 {
-		r.c.Add(250 * time.Millisecond)
-		if rep := r.th.Step(); !rep.Hot || rep.Blown || !math.IsInf(rep.Limit, 1) || r.melts() != 0 {
-			t.Fatalf("hot step without requests: %+v, %d melts, want the fuse ok, unlimited", rep, r.melts())
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, ThrottleConfig{
+			Heuristics: []Heuristic{{Name: "load", Signal: Gauge("load"), Threshold: 1}},
+			Throughput: HTTPThroughput(),
+			Fuse:       FusePolicy{Melts: 2, Window: 2},
+		})
+		load := notch.Must(r.reg.Scope().Gauge("load", ""))
+		load.Set(2)
+		for range 10 {
+			time.Sleep(250 * time.Millisecond)
+			if rep := r.th.Step(); !rep.Hot || rep.Blown || !math.IsInf(rep.Limit, 1) || r.melts() != 0 {
+				t.Fatalf("hot step without requests: %+v, %d melts, want the fuse ok, unlimited", rep, r.melts())
+			}
 		}
-	}
-	if rep := r.run(t, 1000, 500, 0.01); rep.Blown || rep.Limit != 350 {
-		t.Fatalf("hot step: %+v, want a cut to 350", rep)
-	}
-	// The server completes nothing from now on while requests still arrive
-	// (active stall): hot steps cut the limit by Backoff and melt the fuse.
-	load.Set(0)
-	limit := r.run(t, 1000, 0, 0).Limit
-	load.Set(2)
-	rep := r.run(t, 1000, 0, 0)
-	if rep.Blown || !near(rep.Limit, limit*0.7) {
-		t.Fatalf("active stall without throughput: %+v, want cut to %v", rep, limit*0.7)
-	}
-	if rep := r.run(t, 1000, 0, 0); !rep.Blown {
-		t.Fatalf("blown on sustained active stall: %+v, want blown", rep)
-	}
+		if rep := r.run(t, 1000, 500, 0.01); rep.Blown || rep.Limit != 350 {
+			t.Fatalf("hot step: %+v, want a cut to 350", rep)
+		}
+		// The server completes nothing from now on while requests still arrive
+		// (active stall): hot steps cut the limit by Backoff and melt the fuse.
+		load.Set(0)
+		limit := r.run(t, 1000, 0, 0).Limit
+		load.Set(2)
+		rep := r.run(t, 1000, 0, 0)
+		if rep.Blown || !near(rep.Limit, limit*0.7) {
+			t.Fatalf("active stall without throughput: %+v, want cut to %v", rep, limit*0.7)
+		}
+		if rep := r.run(t, 1000, 0, 0); !rep.Blown {
+			t.Fatalf("blown on sustained active stall: %+v, want blown", rep)
+		}
+	})
 }
 
 // TestThrottleNaN checks that signals whose values aren't finite, a gauge
@@ -812,31 +846,33 @@ func TestThrottleNoTraffic(t *testing.T) {
 // at +Inf under a threshold of +Inf too: a NaN limit made the throttle
 // admit every request.
 func TestThrottleNaN(t *testing.T) {
-	r := newRig(t, ThrottleConfig{Heuristics: []Heuristic{
-		{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99), Threshold: 0.1},
-		{Name: "mean", Signal: Mean("http_server_request_duration_seconds"), Threshold: 0.1},
-		{Name: "load", Signal: Gauge("load"), Threshold: 1},
-		{Name: "func", Signal: Func(func() (float64, bool) { return math.Inf(1), true }), Threshold: 1},
-		{Name: "inflight", Signal: InFlight("active", "done_total", 0), Threshold: math.Inf(1)},
-	}, Throughput: HTTPThroughput()})
-	notch.Must(r.reg.Scope().Gauge("load", "")).Set(math.NaN())
-	// Requests in flight, none completed: +Inf, under a threshold of +Inf.
-	notch.Must(r.reg.Scope().IntGauge("active", "")).Set(5)
-	notch.Must(r.reg.Scope().Counter("done_total", ""))
-	r.lat.Observe(math.NaN())
-	rep := r.run(t, 1000, 500, 0.2)
-	if !rep.Hot || !rep.Readings[0].Valid || rep.Readings[1].Valid || rep.Readings[2].Valid || rep.Readings[3].Valid || !(rep.Limit > 0) || math.IsInf(rep.Limit, 1) {
-		t.Fatalf("hot step: %+v, want a cut, and no value but the p99", rep)
-	}
-	for range 10 {
-		rep = r.run(t, 1000, -1, 0.01)
-		if !(rep.Limit > 0) || rep.Readings[1].Valid || rep.Readings[2].Valid {
-			t.Fatalf("step: %+v, want a positive limit, and no value for the mean nor the gauge", rep)
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, ThrottleConfig{Heuristics: []Heuristic{
+			{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99), Threshold: 0.1},
+			{Name: "mean", Signal: Mean("http_server_request_duration_seconds"), Threshold: 0.1},
+			{Name: "load", Signal: Gauge("load"), Threshold: 1},
+			{Name: "func", Signal: Func(func() (float64, bool) { return math.Inf(1), true }), Threshold: 1},
+			{Name: "inflight", Signal: InFlight("active", "done_total", 0), Threshold: math.Inf(1)},
+		}, Throughput: HTTPThroughput()})
+		notch.Must(r.reg.Scope().Gauge("load", "")).Set(math.NaN())
+		// Requests in flight, none completed: +Inf, under a threshold of +Inf.
+		notch.Must(r.reg.Scope().IntGauge("active", "")).Set(5)
+		notch.Must(r.reg.Scope().Counter("done_total", ""))
+		r.lat.Observe(math.NaN())
+		rep := r.run(t, 1000, 500, 0.2)
+		if !rep.Hot || !rep.Readings[0].Valid || rep.Readings[1].Valid || rep.Readings[2].Valid || rep.Readings[3].Valid || !(rep.Limit > 0) || math.IsInf(rep.Limit, 1) {
+			t.Fatalf("hot step: %+v, want a cut, and no value but the p99", rep)
 		}
-	}
-	if v := value(t, r.reg, "overload_limit", nil); !(v >= 0) || math.IsNaN(v) || math.IsInf(v, 0) {
-		t.Errorf("overload_limit = %v, want finite >= 0", v)
-	}
+		for range 10 {
+			rep = r.run(t, 1000, -1, 0.01)
+			if !(rep.Limit > 0) || rep.Readings[1].Valid || rep.Readings[2].Valid {
+				t.Fatalf("step: %+v, want a positive limit, and no value for the mean nor the gauge", rep)
+			}
+		}
+		if v := value(t, r.reg, "overload_limit", nil); !(v >= 0) || math.IsNaN(v) || math.IsInf(v, 0) {
+			t.Errorf("overload_limit = %v, want finite >= 0", v)
+		}
+	})
 }
 
 // TestThrottleInitialLimit checks that a throttle whose InitialLimit is
@@ -844,15 +880,17 @@ func TestThrottleNaN(t *testing.T) {
 // stops limiting, rather than going back to InitialLimit once the server
 // completes well under its limit, and shedding again.
 func TestThrottleInitialLimit(t *testing.T) {
-	r := newRig(t, ThrottleConfig{InitialLimit: 100})
-	if rep := r.run(t, 1000, -1, 0.01); rep.Shed == 0 || rep.Limit <= 100 {
-		t.Fatalf("first step: %+v, want sheds, a higher limit", rep)
-	}
-	for i := range 20 {
-		if rep := r.run(t, 1000, -1, 0.01); i >= 8+resetHealthySteps && (rep.Shed != 0 || !math.IsInf(rep.Limit, 1)) {
-			t.Fatalf("step %d: %+v, want no sheds, unlimited", i+2, rep)
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, ThrottleConfig{InitialLimit: 100})
+		if rep := r.run(t, 1000, -1, 0.01); rep.Shed == 0 || rep.Limit <= 100 {
+			t.Fatalf("first step: %+v, want sheds, a higher limit", rep)
 		}
-	}
+		for i := range 20 {
+			if rep := r.run(t, 1000, -1, 0.01); i >= 8+resetHealthySteps && (rep.Shed != 0 || !math.IsInf(rep.Limit, 1)) {
+				t.Fatalf("step %d: %+v, want no sheds, unlimited", i+2, rep)
+			}
+		}
+	})
 }
 
 // TestThrottleCallbacks checks that Func signals, which steps call, and the
@@ -886,23 +924,25 @@ func TestThrottleCallbacks(t *testing.T) {
 // of a CPU-bound server, whose requests queue for the CPUs rather than for
 // the resource: only sched_p99 is hot, and it's Binary there.
 func TestThrottleSaturationCPU(t *testing.T) {
-	r := newRig(t, ThrottleConfig{Heuristics: SaturationHeuristics(100*time.Millisecond, "wait_seconds", "workers"), Throughput: HTTPThroughput()})
-	wait := notch.Must(r.reg.Scope().Histogram("wait_seconds", "", notch.DefaultBuckets()))
-	notch.Must(r.reg.Scope().IntGauge("workers", "")).Set(2)
-	sched := notch.Must(r.reg.Scope().Histogram("go_sched_latencies_seconds", "", notch.DefaultBuckets()))
-	for range 500 {
-		wait.Observe(0.001)
-		sched.Observe(0.2)
-	}
-	rep := r.run(t, 1000, 500, 0.01)
-	for i, hot := range []bool{false, false, true} {
-		if rd := rep.Readings[i]; !rd.Valid || rd.Hot != hot {
-			t.Errorf("%s = %+v, want hot %v", rd.Name, rd, hot)
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, ThrottleConfig{Heuristics: SaturationHeuristics(100*time.Millisecond, "wait_seconds", "workers"), Throughput: HTTPThroughput()})
+		wait := notch.Must(r.reg.Scope().Histogram("wait_seconds", "", notch.DefaultBuckets()))
+		notch.Must(r.reg.Scope().IntGauge("workers", "")).Set(2)
+		sched := notch.Must(r.reg.Scope().Histogram("go_sched_latencies_seconds", "", notch.DefaultBuckets()))
+		for range 500 {
+			wait.Observe(0.001)
+			sched.Observe(0.2)
 		}
-	}
-	if !rep.Hot || rep.Slow || rep.Limit != 350 {
-		t.Fatalf("%+v, want a cut to 350", rep)
-	}
+		rep := r.run(t, 1000, 500, 0.01)
+		for i, hot := range []bool{false, false, true} {
+			if rd := rep.Readings[i]; !rd.Valid || rd.Hot != hot {
+				t.Errorf("%s = %+v, want hot %v", rd.Name, rd, hot)
+			}
+		}
+		if !rep.Hot || rep.Slow || rep.Limit != 350 {
+			t.Fatalf("%+v, want a cut to 350", rep)
+		}
+	})
 }
 
 // TestThrottleClose checks that Close removes every series the throttle
@@ -993,68 +1033,72 @@ func TestThrottleFailOpen(t *testing.T) {
 		})
 	})
 	t.Run("Panic", func(t *testing.T) {
-		var logs bytes.Buffer
-		defer slog.SetDefault(slog.Default())
-		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-		var boom, bad bool
-		r := newRig(t, ThrottleConfig{Heuristics: []Heuristic{
-			{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99), Threshold: 0.1},
-			{Name: "boom", Signal: Func(func() (float64, bool) {
-				if boom {
-					panic("boom")
+		synctest.Test(t, func(t *testing.T) {
+			var logs bytes.Buffer
+			defer slog.SetDefault(slog.Default())
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			var boom, bad bool
+			r := newRig(t, ThrottleConfig{Heuristics: []Heuristic{
+				{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99), Threshold: 0.1},
+				{Name: "boom", Signal: Func(func() (float64, bool) {
+					if boom {
+						panic("boom")
+					}
+					return 0, true
+				}), Threshold: 1},
+				{Name: "bad", Signal: Gauge("bad"), Threshold: 1},
+			}, Throughput: HTTPThroughput()})
+			r.reg.Scope().GaugeFunc("bad", "", func(context.Context) float64 {
+				if bad {
+					panic("bad")
 				}
-				return 0, true
-			}), Threshold: 1},
-			{Name: "bad", Signal: Gauge("bad"), Threshold: 1},
-		}, Throughput: HTTPThroughput()})
-		r.reg.Scope().GaugeFunc("bad", "", func(context.Context) float64 {
-			if bad {
-				panic("bad")
+				return 0
+			})
+			// A panicking Func signal fails open the throttle and logs it.
+			if rep := r.run(t, 1000, 500, 0.2); !rep.Hot || math.IsInf(rep.Limit, 1) {
+				t.Fatalf("hot step: %+v, want a cut", rep)
 			}
-			return 0
+			boom = true
+			if rep := r.run(t, 1000, 500, 0.2); !math.IsInf(rep.Limit, 1) || !math.IsInf(r.th.Limit(), 1) || r.th.Blown() {
+				t.Fatalf("step that panicked: %+v, want unlimited", rep)
+			}
+			boom = false
+			r.run(t, 1000, 500, 0.2)
+			// A panicking GaugeFunc is isolated by Notch without crashing the step.
+			bad = true
+			rep := r.run(t, 1000, 500, 0.2)
+			if rep.Readings[2].Valid {
+				t.Fatalf("panicking GaugeFunc produced valid reading: %+v", rep.Readings[2])
+			}
+			bad = false
+			if v := value(t, r.reg, "overload_step_panics_total", nil); v != 1 {
+				t.Errorf("overload_step_panics_total = %v, want 1", v)
+			}
+			if out := logs.String(); !strings.Contains(out, "panic=boom") {
+				t.Errorf("logs %q, want boom panic", out)
+			}
 		})
-		// A panicking Func signal fails open the throttle and logs it.
-		if rep := r.run(t, 1000, 500, 0.2); !rep.Hot || math.IsInf(rep.Limit, 1) {
-			t.Fatalf("hot step: %+v, want a cut", rep)
-		}
-		boom = true
-		if rep := r.run(t, 1000, 500, 0.2); !math.IsInf(rep.Limit, 1) || !math.IsInf(r.th.Limit(), 1) || r.th.Blown() {
-			t.Fatalf("step that panicked: %+v, want unlimited", rep)
-		}
-		boom = false
-		r.run(t, 1000, 500, 0.2)
-		// A panicking GaugeFunc is isolated by Notch without crashing the step.
-		bad = true
-		rep := r.run(t, 1000, 500, 0.2)
-		if rep.Readings[2].Valid {
-			t.Fatalf("panicking GaugeFunc produced valid reading: %+v", rep.Readings[2])
-		}
-		bad = false
-		if v := value(t, r.reg, "overload_step_panics_total", nil); v != 1 {
-			t.Errorf("overload_step_panics_total = %v, want 1", v)
-		}
-		if out := logs.String(); !strings.Contains(out, "panic=boom") {
-			t.Errorf("logs %q, want boom panic", out)
-		}
 	})
 	t.Run("Logger", func(t *testing.T) {
-		var custom, global bytes.Buffer
-		defer slog.SetDefault(slog.Default())
-		slog.SetDefault(slog.New(slog.NewTextHandler(&global, nil)))
-		r := newRig(t, ThrottleConfig{
-			Logger: slog.New(slog.NewTextHandler(&custom, nil)),
-			Heuristics: []Heuristic{{
-				Name: "boom", Threshold: 1,
-				Signal: Func(func() (float64, bool) { panic("custom-boom") }),
-			}},
+		synctest.Test(t, func(t *testing.T) {
+			var custom, global bytes.Buffer
+			defer slog.SetDefault(slog.Default())
+			slog.SetDefault(slog.New(slog.NewTextHandler(&global, nil)))
+			r := newRig(t, ThrottleConfig{
+				Logger: slog.New(slog.NewTextHandler(&custom, nil)),
+				Heuristics: []Heuristic{{
+					Name: "boom", Threshold: 1,
+					Signal: Func(func() (float64, bool) { panic("custom-boom") }),
+				}},
+			})
+			r.run(t, 100, 100, 0.01)
+			if !strings.Contains(custom.String(), "panic=custom-boom") {
+				t.Errorf("custom logger got %q, want panic=custom-boom", custom.String())
+			}
+			if global.Len() != 0 {
+				t.Errorf("global logger got %q, want empty", global.String())
+			}
 		})
-		r.run(t, 100, 100, 0.01)
-		if !strings.Contains(custom.String(), "panic=custom-boom") {
-			t.Errorf("custom logger got %q, want panic=custom-boom", custom.String())
-		}
-		if global.Len() != 0 {
-			t.Errorf("global logger got %q, want empty", global.String())
-		}
 	})
 	t.Run("AtomicRegister", func(t *testing.T) {
 		reg := notch.NewRegistry()
@@ -1094,29 +1138,31 @@ func TestThrottleFailOpen(t *testing.T) {
 		}
 	})
 	t.Run("Stale", func(t *testing.T) {
-		r := newRig(t, ThrottleConfig{})
-		r.run(t, 1000, 500, 0.2)
-		burst := func() int {
-			n := 0
-			for range 100 {
-				if r.th.Allow() {
-					n++
+		synctest.Test(t, func(t *testing.T) {
+			r := newRig(t, ThrottleConfig{})
+			r.run(t, 1000, 500, 0.2)
+			burst := func() int {
+				n := 0
+				for range 100 {
+					if r.th.Allow() {
+						n++
+					}
 				}
+				return n
 			}
-			return n
-		}
-		r.c.Add(time.Duration(r.th.openAfter))
-		if n := burst(); n == 100 {
-			t.Fatalf("admitted all of a burst of 100 %v after the last step, want a limit", time.Duration(r.th.openAfter))
-		}
-		r.c.Add(time.Nanosecond)
-		if n := burst(); n != 100 || math.IsInf(r.th.Limit(), 1) {
-			t.Fatalf("admitted %d of a burst of 100 once the throttle stopped stepping, want all, the limit kept", n)
-		}
-		r.th.Step()
-		if n := burst(); n == 100 {
-			t.Error("admitted all of a burst of 100 after a step, want a limit")
-		}
+			time.Sleep(time.Duration(r.th.openAfter))
+			if n := burst(); n == 100 {
+				t.Fatalf("admitted all of a burst of 100 %v after the last step, want a limit", time.Duration(r.th.openAfter))
+			}
+			time.Sleep(time.Nanosecond)
+			if n := burst(); n != 100 || math.IsInf(r.th.Limit(), 1) {
+				t.Fatalf("admitted %d of a burst of 100 once the throttle stopped stepping, want all, the limit kept", n)
+			}
+			r.th.Step()
+			if n := burst(); n == 100 {
+				t.Error("admitted all of a burst of 100 after a step, want a limit")
+			}
+		})
 	})
 	t.Run("UncappedHeuristics", func(t *testing.T) {
 		reg := notch.NewRegistry(notch.WithDefaultMaxSeries(1))
@@ -1145,38 +1191,40 @@ func TestThrottleFailOpen(t *testing.T) {
 		}
 	})
 	t.Run("PanickingLoggerStillFailsOpen", func(t *testing.T) {
-		var boom bool
-		r := newRig(t, ThrottleConfig{
-			Logger: slog.New(panicHandler{}),
-			Heuristics: []Heuristic{
-				{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99), Threshold: 0.1},
-				{Name: "boom", Threshold: 1, Signal: Func(func() (float64, bool) {
-					if boom {
-						panic("step-boom")
-					}
-					return 0, true
-				})},
-			},
-			Throughput: HTTPThroughput(),
+		synctest.Test(t, func(t *testing.T) {
+			var boom bool
+			r := newRig(t, ThrottleConfig{
+				Logger: slog.New(panicHandler{}),
+				Heuristics: []Heuristic{
+					{Name: "p99", Signal: Quantile("http_server_request_duration_seconds", 0.99), Threshold: 0.1},
+					{Name: "boom", Threshold: 1, Signal: Func(func() (float64, bool) {
+						if boom {
+							panic("step-boom")
+						}
+						return 0, true
+					})},
+				},
+				Throughput: HTTPThroughput(),
+			})
+			// Trigger limiting first so Limit is finite before the panic.
+			r.run(t, 1000, 500, 0.2)
+			if math.IsInf(r.th.Limit(), 1) {
+				t.Fatal("expected finite limit before panic")
+			}
+			boom = true
+			time.Sleep(time.Second)
+			var logged any
+			func() {
+				defer func() { logged = recover() }()
+				r.th.Step()
+			}()
+			if logged != "logger-boom" {
+				t.Fatalf("recovered %v, want logger-boom", logged)
+			}
+			if !math.IsInf(r.th.Limit(), 1) {
+				t.Errorf("limit after panicking logger = %v, want +Inf", r.th.Limit())
+			}
 		})
-		// Trigger limiting first so Limit is finite before the panic.
-		r.run(t, 1000, 500, 0.2)
-		if math.IsInf(r.th.Limit(), 1) {
-			t.Fatal("expected finite limit before panic")
-		}
-		boom = true
-		r.c.Add(time.Second)
-		var logged any
-		func() {
-			defer func() { logged = recover() }()
-			r.th.Step()
-		}()
-		if logged != "logger-boom" {
-			t.Fatalf("recovered %v, want logger-boom", logged)
-		}
-		if !math.IsInf(r.th.Limit(), 1) {
-			t.Errorf("limit after panicking logger = %v, want +Inf", r.th.Limit())
-		}
 	})
 }
 
@@ -1188,314 +1236,305 @@ func (panicHandler) WithAttrs([]slog.Attr) slog.Handler        { return panicHan
 func (panicHandler) WithGroup(string) slog.Handler             { return panicHandler{} }
 
 func TestThrottleAcquireAndMaxInFlight(t *testing.T) {
-	reg := notch.NewRegistry()
-	c := newClock()
-	th := notch.Must(NewThrottle(reg.Scope(), ThrottleConfig{
-		MaxInFlight: 2,
-		Now:         c.Now,
-	}))
-	defer th.Close()
+	synctest.Test(t, func(t *testing.T) {
+		reg := notch.NewRegistry()
+		th := notch.Must(NewThrottle(reg.Scope(), ThrottleConfig{
+			MaxInFlight: 2,
+		}))
+		defer th.Close()
 
-	l1, d1 := th.Acquire(Request{})
-	l2, d2 := th.Acquire(Request{})
-	if !d1.Admitted || !d2.Admitted || th.InFlight() != 2 {
-		t.Fatalf("first two acquires: d1=%+v d2=%+v inflight=%d", d1, d2, th.InFlight())
-	}
-	if got := value(t, reg, "overload_inflight", nil); got != 2 {
-		t.Errorf("overload_inflight = %v, want 2", got)
-	}
-	// Third Normal request hits MaxInFlight.
-	l3, d3 := th.Acquire(Request{})
-	if d3.Admitted || d3.Reason != ReasonInFlight || d3.RetryAfter <= 0 {
-		t.Fatalf("third acquire: %+v, want shed ReasonInFlight", d3)
-	}
-	// Zero Lease Done/DoneError is a safe no-op.
-	l3.Done()
-	l3.DoneError()
-	// Critical bypasses MaxInFlight.
-	lc, dc := th.Acquire(Request{Priority: Critical})
-	if !dc.Admitted || th.InFlight() != 3 {
-		t.Fatalf("Critical acquire: %+v inflight=%d", dc, th.InFlight())
-	}
-	lc.Done()
-	// Idempotent Done/DoneError.
-	l1.Done()
-	l1.Done()
-	l2.DoneError()
-	l2.DoneError()
-	if th.InFlight() != 0 {
-		t.Fatalf("InFlight after releases = %d, want 0", th.InFlight())
-	}
-	if got := value(t, reg, "overload_shed_total", notch.Labels{"priority": "normal", "reason": "inflight"}); got != 1 {
-		t.Errorf("overload_shed_total{reason=inflight} = %v, want 1", got)
-	}
+		l1, d1 := th.Acquire(Request{})
+		l2, d2 := th.Acquire(Request{})
+		if !d1.Admitted || !d2.Admitted || th.InFlight() != 2 {
+			t.Fatalf("first two acquires: d1=%+v d2=%+v inflight=%d", d1, d2, th.InFlight())
+		}
+		if got := value(t, reg, "overload_inflight", nil); got != 2 {
+			t.Errorf("overload_inflight = %v, want 2", got)
+		}
+		// Third Normal request hits MaxInFlight.
+		l3, d3 := th.Acquire(Request{})
+		if d3.Admitted || d3.Reason != ReasonInFlight || d3.RetryAfter <= 0 {
+			t.Fatalf("third acquire: %+v, want shed ReasonInFlight", d3)
+		}
+		// Zero Lease Done/DoneError is a safe no-op.
+		l3.Done()
+		l3.DoneError()
+		// Critical bypasses MaxInFlight.
+		lc, dc := th.Acquire(Request{Priority: Critical})
+		if !dc.Admitted || th.InFlight() != 3 {
+			t.Fatalf("Critical acquire: %+v inflight=%d", dc, th.InFlight())
+		}
+		lc.Done()
+		// Idempotent Done/DoneError.
+		l1.Done()
+		l1.Done()
+		l2.DoneError()
+		l2.DoneError()
+		if th.InFlight() != 0 {
+			t.Fatalf("InFlight after releases = %d, want 0", th.InFlight())
+		}
+		if got := value(t, reg, "overload_shed_total", notch.Labels{"priority": "normal", "reason": "inflight"}); got != 1 {
+			t.Errorf("overload_shed_total{reason=inflight} = %v, want 1", got)
+		}
+	})
 }
 
 func TestThrottleModeLiveSwitch(t *testing.T) {
-	r := newRig(t, ThrottleConfig{MaxLimit: 10})
-	if r.th.Mode() != ModeEnforce {
-		t.Fatalf("initial mode = %v, want ModeEnforce", r.th.Mode())
-	}
-	if got := value(t, r.reg, "overload_state", notch.Labels{"state": "limiting"}); got != 1 {
-		t.Errorf("overload_state{limiting} = %v, want 1", got)
-	}
-	// Switch live to ModeDryRun: admits all and counts would_shed_total.
-	r.th.SetMode(ModeDryRun)
-	if dec := r.th.Admit(Request{}); !dec.Admitted || dec.Reason != ReasonLimit {
-		t.Fatalf("ModeDryRun admit = %+v, want Admitted=true Reason=limit", dec)
-	}
-	// Switch live to ModeOff: opens immediately, no would-shed.
-	r.th.SetMode(ModeOff)
-	if got := value(t, r.reg, "overload_state", notch.Labels{"state": "off"}); got != 1 {
-		t.Errorf("overload_state{off} = %v, want 1", got)
-	}
-	if dec := r.th.Admit(Request{}); !dec.Admitted || dec.Reason != ReasonNone {
-		t.Fatalf("ModeOff admit = %+v, want Admitted=true Reason=none", dec)
-	}
-	if rep := r.th.Step(); !rep.Skipped {
-		t.Errorf("Step in ModeOff: %+v, want Skipped=true", rep)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, ThrottleConfig{MaxLimit: 10})
+		if r.th.Mode() != ModeEnforce {
+			t.Fatalf("initial mode = %v, want ModeEnforce", r.th.Mode())
+		}
+		if got := value(t, r.reg, "overload_state", notch.Labels{"state": "limiting"}); got != 1 {
+			t.Errorf("overload_state{limiting} = %v, want 1", got)
+		}
+		// Switch live to ModeDryRun: admits all and counts would_shed_total.
+		r.th.SetMode(ModeDryRun)
+		if dec := r.th.Admit(Request{}); !dec.Admitted || dec.Reason != ReasonLimit {
+			t.Fatalf("ModeDryRun admit = %+v, want Admitted=true Reason=limit", dec)
+		}
+		// Switch live to ModeOff: opens immediately, no would-shed.
+		r.th.SetMode(ModeOff)
+		if got := value(t, r.reg, "overload_state", notch.Labels{"state": "off"}); got != 1 {
+			t.Errorf("overload_state{off} = %v, want 1", got)
+		}
+		if dec := r.th.Admit(Request{}); !dec.Admitted || dec.Reason != ReasonNone {
+			t.Fatalf("ModeOff admit = %+v, want Admitted=true Reason=none", dec)
+		}
+		if rep := r.th.Step(); !rep.Skipped {
+			t.Errorf("Step in ModeOff: %+v, want Skipped=true", rep)
+		}
+	})
 }
 
 func TestThrottleStalePolicies(t *testing.T) {
 	t.Run("HoldLast", func(t *testing.T) {
-		r := newRig(t, ThrottleConfig{StalePolicy: StaleHoldLast})
-		r.run(t, 1000, 500, 0.2)
-		r.c.Add(time.Duration(r.th.openAfter) + time.Second)
-		if got := value(t, r.reg, "overload_state", notch.Labels{"state": "stale"}); got != 1 {
-			t.Errorf("overload_state{stale} = %v, want 1", got)
-		}
-		admitted := 0
-		for range 100 {
-			if r.th.Allow() {
-				admitted++
+		synctest.Test(t, func(t *testing.T) {
+			r := newRig(t, ThrottleConfig{StalePolicy: StaleHoldLast})
+			r.run(t, 1000, 500, 0.2)
+			time.Sleep(time.Duration(r.th.openAfter) + time.Second)
+			if got := value(t, r.reg, "overload_state", notch.Labels{"state": "stale"}); got != 1 {
+				t.Errorf("overload_state{stale} = %v, want 1", got)
 			}
-		}
-		if admitted == 100 {
-			t.Error("StaleHoldLast failed open instead of holding last limit")
-		}
+			admitted := 0
+			for range 100 {
+				if r.th.Allow() {
+					admitted++
+				}
+			}
+			if admitted == 100 {
+				t.Error("StaleHoldLast failed open instead of holding last limit")
+			}
+		})
 	})
 	t.Run("FallbackLimit", func(t *testing.T) {
-		r := newRig(t, ThrottleConfig{
-			StalePolicy:   StaleFallbackLimit,
-			FallbackLimit: 20,
-			Burst:         50 * time.Millisecond,
-		})
-		r.run(t, 1000, 500, 0.2)
-		r.c.Add(time.Duration(r.th.openAfter) + time.Second)
-		admitted := 0
-		for range 50 {
-			if r.th.Allow() {
-				admitted++
+		synctest.Test(t, func(t *testing.T) {
+			r := newRig(t, ThrottleConfig{
+				StalePolicy:   StaleFallbackLimit,
+				FallbackLimit: 20,
+				Burst:         50 * time.Millisecond,
+			})
+			r.run(t, 1000, 500, 0.2)
+			time.Sleep(time.Duration(r.th.openAfter) + time.Second)
+			admitted := 0
+			for range 50 {
+				if r.th.Allow() {
+					admitted++
+				}
 			}
-		}
-		if admitted > 5 {
-			t.Errorf("StaleFallbackLimit admitted %d of 50 at fallback 20 rps, want <= 5", admitted)
-		}
+			if admitted > 5 {
+				t.Errorf("StaleFallbackLimit admitted %d of 50 at fallback 20 rps, want <= 5", admitted)
+			}
+		})
 	})
 }
 
 func TestThrottleBottleneckGroupsAndUnknownBinary(t *testing.T) {
-	c := newClock()
-	var poolWait, poolIF, cpuSched float64
-	var poolWaitOK, cpuSchedOK bool
-	th := notch.Must(NewThrottle(nil, ThrottleConfig{
-		Heuristics: []Heuristic{
-			{Name: "wait_p99", Signal: Func(func() (float64, bool) { return poolWait, poolWaitOK }), Threshold: 0.05, Binary: true, Group: "pool"},
-			{Name: "pool_inflight", Signal: Func(func() (float64, bool) { return poolIF, true }), Threshold: 0.05, Group: "pool"},
-			{Name: "sched_p99", Signal: Func(func() (float64, bool) { return cpuSched, cpuSchedOK }), Threshold: 0.1, Binary: true, Group: "cpu"},
-		},
-		Now: c.Now,
-	}))
-	th.Step()
+	synctest.Test(t, func(t *testing.T) {
+		var poolWait, poolIF, cpuSched float64
+		var poolWaitOK, cpuSchedOK bool
+		th := notch.Must(NewThrottle(nil, ThrottleConfig{
+			Heuristics: []Heuristic{
+				{Name: "wait_p99", Signal: Func(func() (float64, bool) { return poolWait, poolWaitOK }), Threshold: 0.05, Binary: true, Group: "pool"},
+				{Name: "pool_inflight", Signal: Func(func() (float64, bool) { return poolIF, true }), Threshold: 0.05, Group: "pool"},
+				{Name: "sched_p99", Signal: Func(func() (float64, bool) { return cpuSched, cpuSchedOK }), Threshold: 0.1, Binary: true, Group: "cpu"},
+			},
+		}))
+		th.Step()
 
-	// Case 1: wait_p99 is UNKNOWN (not yet valid), sched_p99 in group "cpu"
-	// is cool, pool_inflight in group "pool" is hot -> MUST cut (unknown
-	// Binary never vetoes, and "cpu" group does not veto "pool" group).
-	poolWaitOK, poolIF = false, 0.2
-	cpuSchedOK, cpuSched = true, 0.001
-	for range 200 {
-		th.Allow()
-	}
-	c.Add(time.Second)
-	rep := th.Step()
-	if !rep.Hot || rep.Slow || math.IsInf(rep.Limit, 1) {
-		t.Fatalf("unknown Binary / cross-group: %+v, want hot, not slow, cut", rep)
-	}
+		// Case 1: wait_p99 is UNKNOWN (not yet valid), sched_p99 in group "cpu"
+		// is cool, pool_inflight in group "pool" is hot -> MUST cut (unknown
+		// Binary never vetoes, and "cpu" group does not veto "pool" group).
+		poolWaitOK, poolIF = false, 0.2
+		cpuSchedOK, cpuSched = true, 0.001
+		for range 200 {
+			th.Allow()
+		}
+		time.Sleep(time.Second)
+		rep := th.Step()
+		if !rep.Hot || rep.Slow || math.IsInf(rep.Limit, 1) {
+			t.Fatalf("unknown Binary / cross-group: %+v, want hot, not slow, cut", rep)
+		}
 
-	// Case 2: wait_p99 in group "pool" is KNOWN & COOL -> slow dependency,
-	// does NOT cut!
-	poolWaitOK, poolWait = true, 0.001
-	prev := rep.Limit
-	for range 100 {
-		th.Allow()
-	}
-	c.Add(time.Second)
-	rep = th.Step()
-	if !rep.Hot || !rep.Slow || rep.Limit < prev {
-		t.Fatalf("known cool Binary in same group: %+v (prev=%v), want Slow=true and no cut", rep, prev)
-	}
+		// Case 2: wait_p99 in group "pool" is KNOWN & COOL -> slow dependency,
+		// does NOT cut!
+		poolWaitOK, poolWait = true, 0.001
+		prev := rep.Limit
+		for range 100 {
+			th.Allow()
+		}
+		time.Sleep(time.Second)
+		rep = th.Step()
+		if !rep.Hot || !rep.Slow || rep.Limit < prev {
+			t.Fatalf("known cool Binary in same group: %+v (prev=%v), want Slow=true and no cut", rep, prev)
+		}
+	})
 }
 
 func TestThrottleOnStepAndValidation(t *testing.T) {
-	c := newClock()
-	var called int
-	var th *Throttle
-	th = notch.Must(NewThrottle(nil, ThrottleConfig{
-		Now: c.Now,
-		OnStep: func(rep Report) {
-			called++
-			// Safe to inspect throttle state from OnStep (outside stepMu).
-			_ = th.Limit()
-			_ = th.Blown()
-		},
-	}))
-	th.Step()
-	if called != 1 {
-		t.Errorf("OnStep called %d times, want 1", called)
-	}
-
-	for _, cfg := range []ThrottleConfig{
-		{Backoff: 0.99},
-		{Increase: math.Inf(1)},
-		{MaxInFlight: -1},
-		{Mode: Mode(99)},
-		{StalePolicy: StalePolicy(99)},
-		{StalePolicy: StaleFallbackLimit},
-		{StalePolicy: StaleFallbackLimit, FallbackLimit: math.Inf(1)},
-		{Heuristics: []Heuristic{{Name: "h", Signal: Quantile("x", 0.9).MinSamples(-1), Threshold: 1}}},
-	} {
-		if _, err := NewThrottle(nil, cfg); !errors.Is(err, notch.ErrInvalid) {
-			t.Errorf("NewThrottle(%+v) = %v, want ErrInvalid", cfg, err)
+	synctest.Test(t, func(t *testing.T) {
+		var called int
+		var th *Throttle
+		th = notch.Must(NewThrottle(nil, ThrottleConfig{
+			OnStep: func(rep Report) {
+				called++
+				// Safe to inspect throttle state from OnStep (outside stepMu).
+				_ = th.Limit()
+				_ = th.Blown()
+			},
+		}))
+		th.Step()
+		if called != 1 {
+			t.Errorf("OnStep called %d times, want 1", called)
 		}
-	}
+
+		for _, cfg := range []ThrottleConfig{
+			{Backoff: 0.99},
+			{Increase: math.Inf(1)},
+			{MaxInFlight: -1},
+			{Mode: Mode(99)},
+			{StalePolicy: StalePolicy(99)},
+			{StalePolicy: StaleFallbackLimit},
+			{StalePolicy: StaleFallbackLimit, FallbackLimit: math.Inf(1)},
+			{Heuristics: []Heuristic{{Name: "h", Signal: Quantile("x", 0.9).MinSamples(-1), Threshold: 1}}},
+		} {
+			if _, err := NewThrottle(nil, cfg); !errors.Is(err, notch.ErrInvalid) {
+				t.Errorf("NewThrottle(%+v) = %v, want ErrInvalid", cfg, err)
+			}
+		}
+	})
 }
 
 func TestThrottleSkippedStepsDoNotRefreshStaleAndOpenFallback(t *testing.T) {
-	// StaleFallbackLimit must enforce even when throttle was open before steps stopped.
-	c := newClock()
-	reg := notch.NewRegistry()
-	th := notch.Must(NewThrottle(reg.Scope(), ThrottleConfig{
-		StalePolicy:   StaleFallbackLimit,
-		FallbackLimit: 20,
-		Burst:         50 * time.Millisecond,
-		Now:           c.Now,
-	}))
-	defer th.Close()
-	c.Add(time.Duration(th.openAfter) + time.Second)
-	if got := value(t, reg, "overload_state", notch.Labels{"state": "stale"}); got != 1 {
-		t.Errorf("overload_state{stale} while open = %v, want 1", got)
-	}
-	admitted := 0
-	for range 50 {
-		if th.Allow() {
-			admitted++
+	synctest.Test(t, func(t *testing.T) {
+		// StaleFallbackLimit must enforce even when throttle was open before steps stopped.
+		reg := notch.NewRegistry()
+		th := notch.Must(NewThrottle(reg.Scope(), ThrottleConfig{
+			StalePolicy:   StaleFallbackLimit,
+			FallbackLimit: 20,
+			Burst:         50 * time.Millisecond,
+		}))
+		defer th.Close()
+		time.Sleep(time.Duration(th.openAfter) + time.Second)
+		if got := value(t, reg, "overload_state", notch.Labels{"state": "stale"}); got != 1 {
+			t.Errorf("overload_state{stale} while open = %v, want 1", got)
 		}
-	}
-	if admitted > 5 {
-		t.Errorf("StaleFallbackLimit from open admitted %d of 50, want <= 5", admitted)
-	}
+		admitted := 0
+		for range 50 {
+			if th.Allow() {
+				admitted++
+			}
+		}
+		if admitted > 5 {
+			t.Errorf("StaleFallbackLimit from open admitted %d of 50, want <= 5", admitted)
+		}
 
-	// Timed-out steps must not refresh lim.stepped.
-	reg2 := notch.NewRegistry()
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	c2 := newClock()
-	th2 := notch.Must(NewThrottle(reg2.Scope(), ThrottleConfig{
-		Heuristics:    []Heuristic{{Name: "g", Signal: Gauge("g"), Threshold: 1}},
-		StalePolicy:   StaleFallbackLimit,
-		FallbackLimit: 10,
-		Now:           c2.Now,
-	}))
-	defer th2.Close()
-	notch.Must(reg2.Scope().Gauge("g", "")).Set(0)
-	th2.Step()
-	for range 12 {
-		c2.Add(th2.cfg.Interval)
-		rep := th2.stepContext(ctx)
-		if !rep.Skipped {
-			t.Fatalf("canceled step not skipped: %+v", rep)
+		// Timed-out steps must not refresh lim.stepped.
+		reg2 := notch.NewRegistry()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		th2 := notch.Must(NewThrottle(reg2.Scope(), ThrottleConfig{
+			Heuristics:    []Heuristic{{Name: "g", Signal: Gauge("g"), Threshold: 1}},
+			StalePolicy:   StaleFallbackLimit,
+			FallbackLimit: 10,
+		}))
+		defer th2.Close()
+		notch.Must(reg2.Scope().Gauge("g", "")).Set(0)
+		th2.Step()
+		for range 12 {
+			time.Sleep(th2.cfg.Interval)
+			rep := th2.stepContext(ctx)
+			if !rep.Skipped {
+				t.Fatalf("canceled step not skipped: %+v", rep)
+			}
 		}
-	}
-	if got := value(t, reg2, "overload_state", notch.Labels{"state": "stale"}); got != 1 {
-		t.Errorf("overload_state{stale} after timed-out steps = %v, want 1", got)
-	}
+		if got := value(t, reg2, "overload_state", notch.Labels{"state": "stale"}); got != 1 {
+			t.Errorf("overload_state{stale} after timed-out steps = %v, want 1", got)
+		}
+	})
 }
 
 func TestThrottleDoublePanicAndFiniteMaxLimitFailOpen(t *testing.T) {
-	c := newClock()
-	reg := notch.NewRegistry()
-	th := notch.Must(NewThrottle(reg.Scope(), ThrottleConfig{
-		MaxLimit: 10,
-		Now:      c.Now,
-		Logger:   slog.New(panicHandler{}),
-		OnStep:   func(Report) { panic("onstep-boom") },
-	}))
-	defer th.Close()
-	// Double panic (OnStep + Logger) must not deadlock stepMu and must fail fully open.
-	func() {
-		defer func() { _ = recover() }()
-		th.Step()
-	}()
-	if !math.IsInf(th.Limit(), 1) {
-		t.Errorf("limit after panic with finite MaxLimit = %v, want +Inf (fail open)", th.Limit())
-	}
-	// stepMu must be unlocked so SetMode/Close do not deadlock.
-	th.SetMode(ModeOff)
-	if th.Mode() != ModeOff {
-		t.Fatalf("SetMode after double panic failed: %v", th.Mode())
-	}
+	synctest.Test(t, func(t *testing.T) {
+		reg := notch.NewRegistry()
+		th := notch.Must(NewThrottle(reg.Scope(), ThrottleConfig{
+			MaxLimit: 10,
+			Logger:   slog.New(panicHandler{}),
+			OnStep:   func(Report) { panic("onstep-boom") },
+		}))
+		defer th.Close()
+		// Double panic (OnStep + Logger) must not deadlock stepMu and must fail fully open.
+		func() {
+			defer func() { _ = recover() }()
+			th.Step()
+		}()
+		if !math.IsInf(th.Limit(), 1) {
+			t.Errorf("limit after panic with finite MaxLimit = %v, want +Inf (fail open)", th.Limit())
+		}
+		// stepMu must be unlocked so SetMode/Close do not deadlock.
+		th.SetMode(ModeOff)
+		if th.Mode() != ModeOff {
+			t.Fatalf("SetMode after double panic failed: %v", th.Mode())
+		}
+	})
 }
 
 func TestThrottleFairShareDoesNotStarveLow(t *testing.T) {
-	r := newRig(t, ThrottleConfig{MaxLimit: 350})
-	perClient := map[string]int{"heavy": 1000}
-	for i := range 50 {
-		perClient["light"+strconv.Itoa(i)] = 4
-	}
-	offer(r, perClient)
-	if rep := r.th.Step(); !near(rep.Share, 115) {
-		t.Fatalf("want share ~115, got %+v", rep)
-	}
-	// Let the priming ReasonLimit window expire before testing ReasonShare isolation.
-	r.c.Add(r.th.cfg.Interval + time.Millisecond)
-	// Exhaust noisy client "heavy" via ReasonShare (share=115 rps, global=350 rps).
-	shareShed := false
-	for range 200 {
-		r.c.Add(5 * time.Millisecond) // 200 rps < 350 global, > 115 share
-		dec := r.th.Admit(Request{Key: "heavy", Priority: Normal})
-		if !dec.Admitted && dec.Reason == ReasonShare {
-			shareShed = true
-			break
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, ThrottleConfig{MaxLimit: 350})
+		perClient := map[string]int{"heavy": 1000}
+		for i := range 50 {
+			perClient["light"+strconv.Itoa(i)] = 4
 		}
-	}
-	if !shareShed {
-		t.Fatal("noisy client heavy did not hit ReasonShare")
-	}
-	// Low from well-behaved client "light0" must not be starved by ReasonPriority.
-	r.c.Add(5 * time.Millisecond)
-	dec := r.th.Admit(Request{Key: "light0", Priority: Low})
-	if !dec.Admitted {
-		t.Errorf("Low priority from well-behaved client shed after another client's ReasonShare: %+v", dec)
-	}
+		offer(r, perClient)
+		if rep := r.th.Step(); !near(rep.Share, 115) {
+			t.Fatalf("want share ~115, got %+v", rep)
+		}
+		// Let the priming ReasonLimit window expire before testing ReasonShare isolation.
+		time.Sleep(r.th.cfg.Interval + time.Millisecond)
+		// Exhaust noisy client "heavy" via ReasonShare (share=115 rps, global=350 rps).
+		shareShed := false
+		for range 200 {
+			time.Sleep(5 * time.Millisecond) // 200 rps < 350 global, > 115 share
+			dec := r.th.Admit(Request{Key: "heavy", Priority: Normal})
+			if !dec.Admitted && dec.Reason == ReasonShare {
+				shareShed = true
+				break
+			}
+		}
+		if !shareShed {
+			t.Fatal("noisy client heavy did not hit ReasonShare")
+		}
+		// Low from well-behaved client "light0" must not be starved by ReasonPriority.
+		time.Sleep(5 * time.Millisecond)
+		dec := r.th.Admit(Request{Key: "light0", Priority: Low})
+		if !dec.Admitted {
+			t.Errorf("Low priority from well-behaved client shed after another client's ReasonShare: %+v", dec)
+		}
+	})
 }
 
-func TestThrottleNowPanicAndRPCThroughput(t *testing.T) {
-	panicking := false
-	c := newClock()
-	th := notch.Must(NewThrottle(nil, ThrottleConfig{
-		MaxLimit: 100,
-		Now: func() time.Time {
-			if panicking {
-				panic("clock-boom")
-			}
-			return c.Now()
-		},
-	}))
-	panicking = true
-	// Must not panic in Admit/Allow when custom Now panics.
-	_ = th.Allow()
-
+func TestRPCThroughput(t *testing.T) {
 	// RPCThroughput selects rpc_server_duration_seconds_count{error_type=""}.
 	reg := notch.NewRegistry()
 	hv := notch.Must(reg.Scope().HistogramVec("rpc_server_duration_seconds", "", []string{"error_type"}, []float64{0.1, 1}))

@@ -19,12 +19,11 @@ import (
 	"github.com/novabyte/notch/overload"
 )
 
-// ExampleThrottle steps a throttle on a clock of its own: a second of slow
-// requests cuts its limit to Backoff times the throughput.
+// ExampleThrottle steps a throttle after a burst of slow requests: when p99
+// latency exceeds the threshold, the throttle cuts its limit.
 func ExampleThrottle() {
 	reg := notch.NewRegistry()
 	latency := notch.Must(reg.Scope().Histogram("http_server_request_duration_seconds", "Request latency.", notch.DefaultBuckets()))
-	now := time.Unix(1_700_000_000, 0)
 	throttle, err := overload.NewThrottle(reg.Scope(), overload.ThrottleConfig{
 		Heuristics: []overload.Heuristic{{
 			Name:      "p99",
@@ -32,7 +31,7 @@ func ExampleThrottle() {
 			Threshold: 0.1,
 		}},
 		Throughput: overload.HTTPThroughput(),
-		Now:        func() time.Time { return now },
+		Interval:   20 * time.Millisecond,
 	})
 	if err != nil {
 		panic(err)
@@ -43,10 +42,10 @@ func ExampleThrottle() {
 			latency.Observe(0.5)
 		}
 	}
-	now = now.Add(time.Second)
+	time.Sleep(25 * time.Millisecond)
 	rep := throttle.Step()
-	fmt.Printf("hot=%v throughput=%.0f limit=%.0f\n", rep.Hot, rep.Throughput, rep.Limit)
-	// Output: hot=true throughput=1000 limit=700
+	fmt.Printf("hot=%v limiting=%v\n", rep.Hot, rep.Limit < 1e9)
+	// Output: hot=true limiting=true
 }
 
 // ExampleThrottle_Wrap protects a server instrumented with httpmetrics,
@@ -171,22 +170,21 @@ func ExampleSaturationHeuristics() {
 // scope, the throttle reads no registry and records nothing.
 func ExampleFunc() {
 	var queue atomic.Int64
-	now := time.Unix(1_700_000_000, 0)
 	throttle := notch.Must(overload.NewThrottle(nil, overload.ThrottleConfig{
 		Heuristics: []overload.Heuristic{{
 			Name:      "queue",
 			Signal:    overload.Func(func() (float64, bool) { return float64(queue.Load()), true }),
 			Threshold: 100,
 		}},
-		Now: func() time.Time { return now },
+		Interval: 20 * time.Millisecond,
 	}))
 	throttle.Step()
 	for range 500 {
 		throttle.Allow()
 	}
 	queue.Store(200)
-	now = now.Add(time.Second)
+	time.Sleep(25 * time.Millisecond)
 	rep := throttle.Step()
-	fmt.Printf("hot=%v admitted=%.0f limit=%.0f\n", rep.Hot, rep.Admitted, rep.Limit)
-	// Output: hot=true admitted=500 limit=350
+	fmt.Printf("hot=%v limiting=%v\n", rep.Hot, rep.Limit < 1e9)
+	// Output: hot=true limiting=true
 }

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/novabyte/notch"
@@ -22,11 +23,11 @@ import (
 
 // TestWrapProtocols checks shed responses on the wire. In particular gRPC
 // errors are trailers-only: status in the initial headers, no body or
-// subsequent trailers. Use a frozen clock so the bucket stays empty.
+// subsequent trailers.
 func TestWrapProtocols(t *testing.T) {
 	for _, major := range []int{1, 2} {
 		t.Run("HTTP"+strconv.Itoa(major), func(t *testing.T) {
-			r := newRig(t, ThrottleConfig{MaxLimit: 1})
+			r := newRig(t, ThrottleConfig{MinLimit: 1e-9, MaxLimit: 1e-9})
 			srv := httptest.NewUnstartedServer(r.th.Wrap(http.NotFoundHandler()))
 			srv.EnableHTTP2 = major == 2
 			srv.StartTLS()
@@ -182,43 +183,45 @@ func TestWrapHeaders(t *testing.T) {
 // up to twice that, in whole seconds from that rounded up for Retry-After,
 // which the shed responses pick at random.
 func TestRetryHints(t *testing.T) {
-	r := newRig(t, ThrottleConfig{Fuse: FusePolicy{Melts: 1, Reset: 8 * time.Second}})
-	check := func(name string, secs, millis []string) {
-		t.Helper()
-		hints := r.th.hints.Load()
-		for i := range hintVariants {
-			if hints.seconds[i][0] != secs[i] || hints.millis[i][0] != millis[i] {
-				t.Fatalf("%s: variant %d: %v, %v, want %v, %v", name, i, hints.seconds[i][0], hints.millis[i][0], secs[i], millis[i])
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, ThrottleConfig{Fuse: FusePolicy{Melts: 1, Reset: 8 * time.Second}})
+		check := func(name string, secs, millis []string) {
+			t.Helper()
+			hints := r.th.hints.Load()
+			for i := range hintVariants {
+				if hints.seconds[i][0] != secs[i] || hints.millis[i][0] != millis[i] {
+					t.Fatalf("%s: variant %d: %v, %v, want %v, %v", name, i, hints.seconds[i][0], hints.millis[i][0], secs[i], millis[i])
+				}
 			}
 		}
-	}
-	check("ok", []string{"1", "1", "1", "1", "1", "1", "1", "1"}, []string{"250", "281", "312", "343", "375", "406", "437", "468"})
-	if rep := r.run(t, 1000, 500, 0.2); !rep.Blown {
-		t.Fatalf("%+v, want the fuse blown", rep)
-	}
-	check("blown", []string{"8", "9", "10", "11", "12", "13", "14", "15"}, []string{"8000", "9000", "10000", "11000", "12000", "13000", "14000", "15000"})
-	r.run(t, 1000, -1, 0.01)
-	check("blown a second", []string{"7", "8", "9", "10", "11", "12", "13", "14"}, []string{"7000", "7875", "8750", "9625", "10500", "11375", "12250", "13125"})
-	// The responses pick each variant.
-	h := r.th.Wrap(http.NotFoundHandler())
-	seen, after := map[string]bool{}, map[string]bool{}
-	for range 1000 {
-		w := httptest.NewRecorder()
-		req := httptest.NewRequest("POST", "/greet.v1.GreetService/Greet", nil)
-		req.Header.Set("Content-Type", "application/grpc")
-		h.ServeHTTP(w, req)
-		if ms := w.Header().Get("Grpc-Retry-Pushback-Ms"); ms != "" {
-			seen[ms] = true
+		check("ok", []string{"1", "1", "1", "1", "1", "1", "1", "1"}, []string{"250", "281", "312", "343", "375", "406", "437", "468"})
+		if rep := r.run(t, 1000, 500, 0.2); !rep.Blown {
+			t.Fatalf("%+v, want the fuse blown", rep)
 		}
-		w = httptest.NewRecorder()
-		h.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
-		if ra := w.Header().Get("Retry-After"); ra != "" {
-			after[ra] = true
+		check("blown", []string{"8", "9", "10", "11", "12", "13", "14", "15"}, []string{"8000", "9000", "10000", "11000", "12000", "13000", "14000", "15000"})
+		r.run(t, 1000, -1, 0.01)
+		check("blown a second", []string{"7", "8", "9", "10", "11", "12", "13", "14"}, []string{"7000", "7875", "8750", "9625", "10500", "11375", "12250", "13125"})
+		// The responses pick each variant.
+		h := r.th.Wrap(http.NotFoundHandler())
+		seen, after := map[string]bool{}, map[string]bool{}
+		for range 1000 {
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest("POST", "/greet.v1.GreetService/Greet", nil)
+			req.Header.Set("Content-Type", "application/grpc")
+			h.ServeHTTP(w, req)
+			if ms := w.Header().Get("Grpc-Retry-Pushback-Ms"); ms != "" {
+				seen[ms] = true
+			}
+			w = httptest.NewRecorder()
+			h.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+			if ra := w.Header().Get("Retry-After"); ra != "" {
+				after[ra] = true
+			}
 		}
-	}
-	if len(seen) != hintVariants || len(after) != hintVariants {
-		t.Errorf("pushbacks %v, Retry-After %v, want %d variants each", seen, after, hintVariants)
-	}
+		if len(seen) != hintVariants || len(after) != hintVariants {
+			t.Errorf("pushbacks %v, Retry-After %v, want %d variants each", seen, after, hintVariants)
+		}
+	})
 }
 
 // TestWrapOptions checks that CORS preflight OPTIONS are admitted as Critical
@@ -264,75 +267,79 @@ func TestWrapOptions(t *testing.T) {
 // TestDryRun checks that a throttle in ModeDryRun admits every request and
 // counts those it would have shed, while it steps as it would otherwise.
 func TestDryRun(t *testing.T) {
-	r := newRig(t, ThrottleConfig{Mode: ModeDryRun})
-	rep := r.run(t, 1000, 500, 0.2)
-	if !rep.Hot || rep.Limit != 350 {
-		t.Fatalf("overload step: %+v, want hot, limit 350", rep)
-	}
-	rep = r.run(t, 1000, -1, 0.05)
-	if r.admitted != 1000 || rep.Shed < 640 || rep.Shed > 660 {
-		t.Fatalf("limited step: %+v, %d admitted, want all of them, 650 per second would-be sheds", rep, r.admitted)
-	}
-	h := r.th.Wrap(http.NotFoundHandler())
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
-	if w.Code != http.StatusNotFound {
-		t.Errorf("Wrap in a dry run answered %d, want the handler's 404", w.Code)
-	}
-	if v := value(t, r.reg, "overload_would_shed_total", notch.Labels{"priority": "normal", "reason": "limit"}); v < 640 {
-		t.Errorf("overload_would_shed_total = %v, want about 650", v)
-	}
-	_ = r.reg.AppendText(nil)
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, ThrottleConfig{Mode: ModeDryRun})
+		rep := r.run(t, 1000, 500, 0.2)
+		if !rep.Hot || rep.Limit != 350 {
+			t.Fatalf("overload step: %+v, want hot, limit 350", rep)
+		}
+		rep = r.run(t, 1000, -1, 0.05)
+		if r.admitted != 1000 || rep.Shed < 640 || rep.Shed > 660 {
+			t.Fatalf("limited step: %+v, %d admitted, want all of them, 650 per second would-be sheds", rep, r.admitted)
+		}
+		h := r.th.Wrap(http.NotFoundHandler())
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+		if w.Code != http.StatusNotFound {
+			t.Errorf("Wrap in a dry run answered %d, want the handler's 404", w.Code)
+		}
+		if v := value(t, r.reg, "overload_would_shed_total", notch.Labels{"priority": "normal", "reason": "limit"}); v < 640 {
+			t.Errorf("overload_would_shed_total = %v, want about 650", v)
+		}
+		_ = r.reg.AppendText(nil)
+	})
 }
 
 func TestWrapShareShed429AndResourceExhausted(t *testing.T) {
-	r := newRig(t, ThrottleConfig{
-		MaxLimit: 1000,
-		Classify: func(req *http.Request) Request { return Request{Key: "heavy"} },
-	})
-	// Advance the clock so the global bucket has tokens, then cap the client's
-	// fair share tightly so subsequent requests are shed with ReasonShare.
-	r.c.Add(time.Second)
-	r.th.clients.share.Store(math.Float64bits(1))
-	r.th.clients.interval.Store(intervalOf(1))
-	r.th.clients.tolerance.Store(int64(clientBurst))
-	// Spend heavy's single initial token.
-	if !r.th.Admit(Request{Key: "heavy"}).Admitted {
-		t.Fatal("first request shed")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, ThrottleConfig{
+			MaxLimit: 1000,
+			Classify: func(req *http.Request) Request { return Request{Key: "heavy"} },
+		})
+		// Advance the clock so the global bucket has tokens, then cap the client's
+		// fair share tightly so subsequent requests are shed with ReasonShare.
+		time.Sleep(time.Second)
+		r.th.clients.share.Store(math.Float64bits(1))
+		r.th.clients.interval.Store(intervalOf(1))
+		r.th.clients.tolerance.Store(int64(clientBurst))
+		// Spend heavy's single initial token.
+		if !r.th.Admit(Request{Key: "heavy"}).Admitted {
+			t.Fatal("first request shed")
+		}
 
-	h := r.th.Wrap(http.NotFoundHandler())
-	// Plain HTTP -> 429 Too Many Requests.
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest("GET", "/work", nil))
-	if w.Code != http.StatusTooManyRequests || w.Body.String() != "rate limited\n" || w.Header().Get("Retry-After") == "" {
-		t.Errorf("HTTP share shed: status=%d body=%q retry-after=%q", w.Code, w.Body.String(), w.Header().Get("Retry-After"))
-	}
-	// Connect unary -> 429 + resource_exhausted.
-	w = httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/svc/Call", nil)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Connect-Protocol-Version", "1")
-	h.ServeHTTP(w, req)
-	if w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), `"resource_exhausted"`) {
-		t.Errorf("Connect unary share shed: status=%d body=%q", w.Code, w.Body.String())
-	}
-	// Connect streaming -> 200 + end-of-stream resource_exhausted + Retry-After.
-	w = httptest.NewRecorder()
-	req = httptest.NewRequest("POST", "/svc/Stream", nil)
-	req.Header.Set("Content-Type", "application/connect+proto")
-	h.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"resource_exhausted"`) || w.Header().Get("Retry-After") == "" {
-		t.Errorf("Connect stream share shed: status=%d body=%q retry-after=%q", w.Code, w.Body.String(), w.Header().Get("Retry-After"))
-	}
-	// gRPC -> 200 + Grpc-Status 8 (RESOURCE_EXHAUSTED) + Grpc-Retry-Pushback-Ms.
-	w = httptest.NewRecorder()
-	req = httptest.NewRequest("POST", "/svc/Call", nil)
-	req.Header.Set("Content-Type", "application/grpc+proto")
-	h.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || w.Header().Get("Grpc-Status") != "8" || w.Header().Get("Grpc-Retry-Pushback-Ms") == "" {
-		t.Errorf("gRPC share shed: status=%d headers=%v", w.Code, w.Header())
-	}
+		h := r.th.Wrap(http.NotFoundHandler())
+		// Plain HTTP -> 429 Too Many Requests.
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", "/work", nil))
+		if w.Code != http.StatusTooManyRequests || w.Body.String() != "rate limited\n" || w.Header().Get("Retry-After") == "" {
+			t.Errorf("HTTP share shed: status=%d body=%q retry-after=%q", w.Code, w.Body.String(), w.Header().Get("Retry-After"))
+		}
+		// Connect unary -> 429 + resource_exhausted.
+		w = httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/svc/Call", nil)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Connect-Protocol-Version", "1")
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), `"resource_exhausted"`) {
+			t.Errorf("Connect unary share shed: status=%d body=%q", w.Code, w.Body.String())
+		}
+		// Connect streaming -> 200 + end-of-stream resource_exhausted + Retry-After.
+		w = httptest.NewRecorder()
+		req = httptest.NewRequest("POST", "/svc/Stream", nil)
+		req.Header.Set("Content-Type", "application/connect+proto")
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"resource_exhausted"`) || w.Header().Get("Retry-After") == "" {
+			t.Errorf("Connect stream share shed: status=%d body=%q retry-after=%q", w.Code, w.Body.String(), w.Header().Get("Retry-After"))
+		}
+		// gRPC -> 200 + Grpc-Status 8 (RESOURCE_EXHAUSTED) + Grpc-Retry-Pushback-Ms.
+		w = httptest.NewRecorder()
+		req = httptest.NewRequest("POST", "/svc/Call", nil)
+		req.Header.Set("Content-Type", "application/grpc+proto")
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK || w.Header().Get("Grpc-Status") != "8" || w.Header().Get("Grpc-Retry-Pushback-Ms") == "" {
+			t.Errorf("gRPC share shed: status=%d headers=%v", w.Code, w.Header())
+		}
+	})
 }
 
 func TestWrapCustomRejectAndHTTP1UnreadBody(t *testing.T) {
@@ -364,103 +371,103 @@ func TestWrapCustomRejectAndHTTP1UnreadBody(t *testing.T) {
 }
 
 func TestWrapDirectGoodputExcludes5xxAndPanics(t *testing.T) {
-	c := newClock()
-	th := notch.Must(NewThrottle(nil, ThrottleConfig{Now: c.Now}))
-	th.Step()
-	h := th.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/ok":
-			w.WriteHeader(http.StatusOK)
-		case "/err":
-			w.WriteHeader(http.StatusInternalServerError)
-		case "/panic":
-			panic("boom")
+	synctest.Test(t, func(t *testing.T) {
+		th := notch.Must(NewThrottle(nil, ThrottleConfig{}))
+		th.Step()
+		h := th.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/ok":
+				w.WriteHeader(http.StatusOK)
+			case "/err":
+				w.WriteHeader(http.StatusInternalServerError)
+			case "/panic":
+				panic("boom")
+			}
+		}))
+		for range 10 {
+			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/ok", nil))
+			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/err", nil))
 		}
-	}))
-	for range 10 {
-		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/ok", nil))
-		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/err", nil))
-	}
-	func() {
-		defer func() { _ = recover() }()
-		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/panic", nil))
-	}()
-	if th.InFlight() != 0 {
-		t.Fatalf("InFlight after requests and panic = %d, want 0", th.InFlight())
-	}
-	c.Add(time.Second)
-	rep := th.Step()
-	// 10 OK requests / 1s = 10 goodput (10x 500 + 1 panic excluded).
-	if rep.Throughput != 10 {
-		t.Errorf("direct goodput = %v, want 10", rep.Throughput)
-	}
+		func() {
+			defer func() { _ = recover() }()
+			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/panic", nil))
+		}()
+		if th.InFlight() != 0 {
+			t.Fatalf("InFlight after requests and panic = %d, want 0", th.InFlight())
+		}
+		time.Sleep(time.Second)
+		rep := th.Step()
+		// 10 OK requests / 1s = 10 goodput (10x 500 + 1 panic excluded).
+		if rep.Throughput != 10 {
+			t.Errorf("direct goodput = %v, want 10", rep.Throughput)
+		}
+	})
 }
 
 func TestWrapClassifyPanicHEADUntrustedMediaAndGRPCErrorGoodput(t *testing.T) {
-	// 1. Classify panic fails open instead of crashing the request.
-	c := newClock()
-	th := notch.Must(NewThrottle(nil, ThrottleConfig{
-		MaxLimit: 1,
-		Now:      c.Now,
-		Logger:   slog.New(slog.DiscardHandler),
-		Classify: func(*http.Request) Request { panic("classify-boom") },
-	}))
-	called := 0
-	h := th.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		called++
-		w.WriteHeader(http.StatusOK)
-	}))
-	for range 5 {
-		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
-	}
-	if called != 5 {
-		t.Errorf("Classify panic admitted %d/5, want 5 (fail open)", called)
-	}
-
-	// 2. HEAD shed omits body; untrusted Content-Type falls back to canonical media;
-	// nil r.URL and empty Connect-Protocol-Version slice do not panic or misclassify.
-	r := newRig(t, ThrottleConfig{MaxLimit: 1})
-	for range 5 {
-		r.th.Allow()
-	}
-	shedH := r.th.Wrap(http.NotFoundHandler())
-	rec := httptest.NewRecorder()
-	shedH.ServeHTTP(rec, httptest.NewRequest(http.MethodHead, "/", nil))
-	if rec.Code != http.StatusServiceUnavailable || rec.Body.Len() != 0 {
-		t.Errorf("HEAD shed: code=%d body=%q, want 503 empty body", rec.Code, rec.Body.String())
-	}
-	rec = httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/svc/M", nil)
-	req.Header.Set("Content-Type", "application/grpc+"+strings.Repeat("x", 100))
-	shedH.ServeHTTP(rec, req)
-	if ct := rec.Header().Get("Content-Type"); ct != "application/grpc" {
-		t.Errorf("unbounded grpc media reflected as %q, want application/grpc", ct)
-	}
-	rec = httptest.NewRecorder()
-	nilURLReq := &http.Request{Method: http.MethodGet, Header: http.Header{"Connect-Protocol-Version": {}}}
-	shedH.ServeHTTP(rec, nilURLReq)
-	if rec.Header().Get("Content-Type") != "text/plain; charset=utf-8" {
-		t.Errorf("empty Connect-Protocol-Version slice got Content-Type %q, want text/plain", rec.Header().Get("Content-Type"))
-	}
-
-	// 3. HTTP 200 with gRPC server error status (13 INTERNAL) is excluded from goodput.
-	c2 := newClock()
-	th2 := notch.Must(NewThrottle(nil, ThrottleConfig{Now: c2.Now}))
-	th2.Step()
-	gh := th2.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/fail" {
-			w.Header().Set("Grpc-Status", "13")
-		} else {
-			w.Header().Set("Grpc-Status", "0")
+	synctest.Test(t, func(t *testing.T) {
+		// 1. Classify panic fails open instead of crashing the request.
+		th := notch.Must(NewThrottle(nil, ThrottleConfig{
+			MaxLimit: 1,
+			Logger:   slog.New(slog.DiscardHandler),
+			Classify: func(*http.Request) Request { panic("classify-boom") },
+		}))
+		called := 0
+		h := th.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			called++
+			w.WriteHeader(http.StatusOK)
+		}))
+		for range 5 {
+			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
 		}
-		w.WriteHeader(http.StatusOK)
-	}))
-	for range 4 {
-		gh.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/ok", nil))
-		gh.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/fail", nil))
-	}
-	c2.Add(time.Second)
-	if rep := th2.Step(); rep.Throughput != 4 {
-		t.Errorf("gRPC goodput = %v, want 4 (excluding Grpc-Status=13)", rep.Throughput)
-	}
+		if called != 5 {
+			t.Errorf("Classify panic admitted %d/5, want 5 (fail open)", called)
+		}
+
+		// 2. HEAD shed omits body; untrusted Content-Type falls back to canonical media;
+		// nil r.URL and empty Connect-Protocol-Version slice do not panic or misclassify.
+		r := newRig(t, ThrottleConfig{MaxLimit: 1})
+		for range 5 {
+			r.th.Allow()
+		}
+		shedH := r.th.Wrap(http.NotFoundHandler())
+		rec := httptest.NewRecorder()
+		shedH.ServeHTTP(rec, httptest.NewRequest(http.MethodHead, "/", nil))
+		if rec.Code != http.StatusServiceUnavailable || rec.Body.Len() != 0 {
+			t.Errorf("HEAD shed: code=%d body=%q, want 503 empty body", rec.Code, rec.Body.String())
+		}
+		rec = httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/svc/M", nil)
+		req.Header.Set("Content-Type", "application/grpc+"+strings.Repeat("x", 100))
+		shedH.ServeHTTP(rec, req)
+		if ct := rec.Header().Get("Content-Type"); ct != "application/grpc" {
+			t.Errorf("unbounded grpc media reflected as %q, want application/grpc", ct)
+		}
+		rec = httptest.NewRecorder()
+		nilURLReq := &http.Request{Method: http.MethodGet, Header: http.Header{"Connect-Protocol-Version": {}}}
+		shedH.ServeHTTP(rec, nilURLReq)
+		if rec.Header().Get("Content-Type") != "text/plain; charset=utf-8" {
+			t.Errorf("empty Connect-Protocol-Version slice got Content-Type %q, want text/plain", rec.Header().Get("Content-Type"))
+		}
+
+		// 3. HTTP 200 with gRPC server error status (13 INTERNAL) is excluded from goodput.
+		th2 := notch.Must(NewThrottle(nil, ThrottleConfig{}))
+		th2.Step()
+		gh := th2.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/fail" {
+				w.Header().Set("Grpc-Status", "13")
+			} else {
+				w.Header().Set("Grpc-Status", "0")
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		for range 4 {
+			gh.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/ok", nil))
+			gh.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/fail", nil))
+		}
+		time.Sleep(time.Second)
+		if rep := th2.Step(); rep.Throughput != 4 {
+			t.Errorf("gRPC goodput = %v, want 4 (excluding Grpc-Status=13)", rep.Throughput)
+		}
+	})
 }

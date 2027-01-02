@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/novabyte/notch"
@@ -24,90 +25,95 @@ func TestAdmitAllocations(t *testing.T) {
 	if race.Enabled {
 		t.Skip("the race detector allocates")
 	}
-	check := func(name string, fn func()) {
-		t.Helper()
-		if n := testing.AllocsPerRun(1000, fn); n != 0 {
-			t.Errorf("%s: %v allocations, want 0", name, n)
+	synctest.Test(t, func(t *testing.T) {
+		check := func(name string, fn func()) {
+			t.Helper()
+			if n := testing.AllocsPerRun(1000, fn); n != 0 {
+				t.Errorf("%s: %v allocations, want 0", name, n)
+			}
 		}
-	}
-	r := newRig(t, ThrottleConfig{})
-	check("Allow unlimited", func() { r.th.Allow() })
-	check("Acquire unlimited", func() {
-		lease, _ := r.th.Acquire(Request{})
-		lease.Done()
-	})
-	r.run(t, 1000, 500, 0.2)
-	check("Allow limited", func() {
-		r.c.Add(time.Millisecond)
-		r.th.Allow()
-	})
-	check("Allow shed", func() { r.th.Allow() })
-	check("Acquire shed", func() {
-		lease, _ := r.th.Acquire(Request{})
-		lease.Done()
-	})
-
-	r = newRig(t, ThrottleConfig{MaxLimit: 1e9, Classify: func(req *http.Request) Request {
-		return Request{Key: req.Header.Get("X-Client"), Priority: Low}
-	}})
-	perClient := map[string]int{"a": 10, "b": 1000}
-	offer(r, perClient)
-	r.th.Step()
-	r.th.stepMu.Lock()
-	r.th.setLimit(r.c.Now(), 100)
-	r.th.stepMu.Unlock()
-	offer(r, perClient)
-	if rep := r.th.Step(); math.IsInf(rep.Share, 1) {
-		t.Fatalf("%+v, want a capped share", rep)
-	}
-	check("Admit with a key", func() { r.th.Admit(Request{Key: "b"}) })
-	check("Admit anonymous", func() { r.th.Admit(Request{}) })
-	check("Admit Low", func() { r.th.Admit(Request{Priority: Low}) })
-	check("Admit Critical", func() { r.th.Admit(Request{Priority: Critical}) })
-	check("Admit refunded", func() {
-		r.c.Add(time.Millisecond)
-		for range 20 {
-			r.th.Admit(Request{Key: "a"})
-		}
-	})
-	h := r.th.Wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	w := &statusWriter{h: http.Header{}}
-	// Use an open throttle to verify Wrap admitted path allocates 0.
-	openRig := newRig(t, ThrottleConfig{})
-	openH := openRig.th.Wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	req, _ := http.NewRequest("GET", "/", nil)
-	check("Wrap admitted", func() { openH.ServeHTTP(w, req) })
-	// Verify Wrap shed path allocates 0 across every protocol, Classify, and OPTIONS.
-	for _, tc := range []struct {
-		name   string
-		method string
-		target string
-		ct     string
-		hdr    map[string]string
-	}{
-		{"Wrap shed HTTP", "GET", "/", "", nil},
-		{"Wrap shed ConnectUnary", "POST", "/svc/M", "application/json", map[string]string{"Connect-Protocol-Version": "1"}},
-		{"Wrap shed ConnectStream", "POST", "/svc/M", "application/connect+proto", nil},
-		{"Wrap shed gRPC", "POST", "/svc/M", "application/grpc+proto", nil},
-		{"Wrap shed gRPC-Web", "POST", "/svc/M", "application/grpc-web+proto", nil},
-		{"Wrap shed gRPC mixed case", "POST", "/svc/M", "APPLICATION/GRPC+PROTO", nil},
-		{"Wrap shed OPTIONS", "OPTIONS", "/", "", map[string]string{"Origin": "https://example.com", "Access-Control-Request-Method": "POST"}},
-	} {
-		rq, _ := http.NewRequest(tc.method, tc.target, nil)
-		rq.Header.Set("X-Client", "b")
-		if tc.ct != "" {
-			rq.Header.Set("Content-Type", tc.ct)
-		}
-		for k, v := range tc.hdr {
-			rq.Header.Set(k, v)
-		}
-		check(tc.name, func() {
-			clear(w.h)
-			h.ServeHTTP(w, rq)
+		r := newRig(t, ThrottleConfig{})
+		check("Allow unlimited", func() { r.th.Allow() })
+		check("Acquire unlimited", func() {
+			lease, _ := r.th.Acquire(Request{})
+			lease.Done()
 		})
-	}
-	r.c.Add(time.Duration(r.th.openAfter) + time.Nanosecond)
-	check("Admit without steps", func() { r.th.Admit(Request{Key: "b"}) })
+		r.run(t, 1000, 500, 0.2)
+		r.th.stepMu.Lock()
+		r.th.setLimit(time.Now(), 1e9)
+		r.th.stepMu.Unlock()
+		time.Sleep(time.Millisecond)
+		check("Allow limited", func() { r.th.Allow() })
+		r.th.stepMu.Lock()
+		r.th.setLimit(time.Now(), 1)
+		r.th.stepMu.Unlock()
+		check("Allow shed", func() { r.th.Allow() })
+		check("Acquire shed", func() {
+			lease, _ := r.th.Acquire(Request{})
+			lease.Done()
+		})
+
+		r = newRig(t, ThrottleConfig{MaxLimit: 1e9, Classify: func(req *http.Request) Request {
+			return Request{Key: req.Header.Get("X-Client"), Priority: Low}
+		}})
+		perClient := map[string]int{"a": 10, "b": 1000}
+		offer(r, perClient)
+		r.th.Step()
+		r.th.stepMu.Lock()
+		r.th.setLimit(time.Now(), 100)
+		r.th.stepMu.Unlock()
+		offer(r, perClient)
+		if rep := r.th.Step(); math.IsInf(rep.Share, 1) {
+			t.Fatalf("%+v, want a capped share", rep)
+		}
+		check("Admit with a key", func() { r.th.Admit(Request{Key: "b"}) })
+		check("Admit anonymous", func() { r.th.Admit(Request{}) })
+		check("Admit Low", func() { r.th.Admit(Request{Priority: Low}) })
+		check("Admit Critical", func() { r.th.Admit(Request{Priority: Critical}) })
+		check("Admit refunded", func() {
+			for range 20 {
+				r.th.Admit(Request{Key: "a"})
+			}
+		})
+		h := r.th.Wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		w := &statusWriter{h: http.Header{}}
+		// Use an open throttle to verify Wrap admitted path allocates 0.
+		openRig := newRig(t, ThrottleConfig{})
+		openH := openRig.th.Wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		req, _ := http.NewRequest("GET", "/", nil)
+		check("Wrap admitted", func() { openH.ServeHTTP(w, req) })
+		// Verify Wrap shed path allocates 0 across every protocol, Classify, and OPTIONS.
+		for _, tc := range []struct {
+			name   string
+			method string
+			target string
+			ct     string
+			hdr    map[string]string
+		}{
+			{"Wrap shed HTTP", "GET", "/", "", nil},
+			{"Wrap shed ConnectUnary", "POST", "/svc/M", "application/json", map[string]string{"Connect-Protocol-Version": "1"}},
+			{"Wrap shed ConnectStream", "POST", "/svc/M", "application/connect+proto", nil},
+			{"Wrap shed gRPC", "POST", "/svc/M", "application/grpc+proto", nil},
+			{"Wrap shed gRPC-Web", "POST", "/svc/M", "application/grpc-web+proto", nil},
+			{"Wrap shed gRPC mixed case", "POST", "/svc/M", "APPLICATION/GRPC+PROTO", nil},
+			{"Wrap shed OPTIONS", "OPTIONS", "/", "", map[string]string{"Origin": "https://example.com", "Access-Control-Request-Method": "POST"}},
+		} {
+			rq, _ := http.NewRequest(tc.method, tc.target, nil)
+			rq.Header.Set("X-Client", "b")
+			if tc.ct != "" {
+				rq.Header.Set("Content-Type", tc.ct)
+			}
+			for k, v := range tc.hdr {
+				rq.Header.Set(k, v)
+			}
+			check(tc.name, func() {
+				clear(w.h)
+				h.ServeHTTP(w, rq)
+			})
+		}
+		time.Sleep(time.Duration(r.th.openAfter) + time.Nanosecond)
+		check("Admit without steps", func() { r.th.Admit(Request{Key: "b"}) })
+	})
 }
 
 // TestObserveAllocations checks that an observation of a server's
