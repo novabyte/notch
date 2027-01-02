@@ -83,6 +83,13 @@ func (o *registryReader) read(ctx context.Context) bool {
 		o.series.LabelValues = nil
 		o.family = link.Family{}
 		o.active = o.active[:0]
+		for _, s := range o.sels {
+			if cap(s.series) > 64 && s.seriesLen <= cap(s.series)/8 {
+				next := make([]seriesData, s.seriesLen, max(16, s.seriesLen*2))
+				copy(next, s.series[:s.seriesLen])
+				s.series = next
+			}
+		}
 	}()
 	link.CollectNamed(ctx, o.reg, o.want, o, &o.family, &o.series)
 	return ctx.Err() == nil
@@ -228,6 +235,10 @@ func (s *selector) bind(f *link.Family, num *[]byte) bool {
 	for _, p := range s.where {
 		i := labelIndex(f.LabelNames, p.name)
 		if i < 0 {
+			if p.value == "" && p.name != "le" {
+				s.labels = append(s.labels, -1)
+				continue
+			}
 			if r != roleBucket || p.name != "le" {
 				return false
 			}

@@ -1370,3 +1370,143 @@ func TestThrottleOnStepAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestThrottleSkippedStepsDoNotRefreshStaleAndOpenFallback(t *testing.T) {
+	// StaleFallbackLimit must enforce even when throttle was open before steps stopped.
+	c := newClock()
+	reg := notch.NewRegistry()
+	th := notch.Must(NewThrottle(reg.Scope(), ThrottleConfig{
+		StalePolicy:   StaleFallbackLimit,
+		FallbackLimit: 20,
+		Burst:         50 * time.Millisecond,
+		Now:           c.Now,
+	}))
+	defer th.Close()
+	c.Add(time.Duration(th.openAfter) + time.Second)
+	if got := value(t, reg, "overload_state", notch.Labels{"state": "stale"}); got != 1 {
+		t.Errorf("overload_state{stale} while open = %v, want 1", got)
+	}
+	admitted := 0
+	for range 50 {
+		if th.Allow() {
+			admitted++
+		}
+	}
+	if admitted > 5 {
+		t.Errorf("StaleFallbackLimit from open admitted %d of 50, want <= 5", admitted)
+	}
+
+	// Timed-out steps must not refresh lim.stepped.
+	reg2 := notch.NewRegistry()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c2 := newClock()
+	th2 := notch.Must(NewThrottle(reg2.Scope(), ThrottleConfig{
+		Heuristics:    []Heuristic{{Name: "g", Signal: Gauge("g"), Threshold: 1}},
+		StalePolicy:   StaleFallbackLimit,
+		FallbackLimit: 10,
+		Now:           c2.Now,
+	}))
+	defer th2.Close()
+	notch.Must(reg2.Scope().Gauge("g", "")).Set(0)
+	th2.Step()
+	for range 12 {
+		c2.Add(th2.cfg.Interval)
+		rep := th2.stepContext(ctx)
+		if !rep.Skipped {
+			t.Fatalf("canceled step not skipped: %+v", rep)
+		}
+	}
+	if got := value(t, reg2, "overload_state", notch.Labels{"state": "stale"}); got != 1 {
+		t.Errorf("overload_state{stale} after timed-out steps = %v, want 1", got)
+	}
+}
+
+func TestThrottleDoublePanicAndFiniteMaxLimitFailOpen(t *testing.T) {
+	c := newClock()
+	reg := notch.NewRegistry()
+	th := notch.Must(NewThrottle(reg.Scope(), ThrottleConfig{
+		MaxLimit: 10,
+		Now:      c.Now,
+		Logger:   slog.New(panicHandler{}),
+		OnStep:   func(Report) { panic("onstep-boom") },
+	}))
+	defer th.Close()
+	// Double panic (OnStep + Logger) must not deadlock stepMu and must fail fully open.
+	func() {
+		defer func() { _ = recover() }()
+		th.Step()
+	}()
+	if !math.IsInf(th.Limit(), 1) {
+		t.Errorf("limit after panic with finite MaxLimit = %v, want +Inf (fail open)", th.Limit())
+	}
+	// stepMu must be unlocked so SetMode/Close do not deadlock.
+	th.SetMode(ModeOff)
+	if th.Mode() != ModeOff {
+		t.Fatalf("SetMode after double panic failed: %v", th.Mode())
+	}
+}
+
+func TestThrottleFairShareDoesNotStarveLow(t *testing.T) {
+	r := newRig(t, ThrottleConfig{MaxLimit: 350})
+	perClient := map[string]int{"heavy": 1000}
+	for i := range 50 {
+		perClient["light"+strconv.Itoa(i)] = 4
+	}
+	offer(r, perClient)
+	if rep := r.th.Step(); !near(rep.Share, 115) {
+		t.Fatalf("want share ~115, got %+v", rep)
+	}
+	// Let the priming ReasonLimit window expire before testing ReasonShare isolation.
+	r.c.Add(r.th.cfg.Interval + time.Millisecond)
+	// Exhaust noisy client "heavy" via ReasonShare (share=115 rps, global=350 rps).
+	shareShed := false
+	for range 200 {
+		r.c.Add(5 * time.Millisecond) // 200 rps < 350 global, > 115 share
+		dec := r.th.Admit(Request{Key: "heavy", Priority: Normal})
+		if !dec.Admitted && dec.Reason == ReasonShare {
+			shareShed = true
+			break
+		}
+	}
+	if !shareShed {
+		t.Fatal("noisy client heavy did not hit ReasonShare")
+	}
+	// Low from well-behaved client "light0" must not be starved by ReasonPriority.
+	r.c.Add(5 * time.Millisecond)
+	dec := r.th.Admit(Request{Key: "light0", Priority: Low})
+	if !dec.Admitted {
+		t.Errorf("Low priority from well-behaved client shed after another client's ReasonShare: %+v", dec)
+	}
+}
+
+func TestThrottleNowPanicAndRPCThroughput(t *testing.T) {
+	panicking := false
+	c := newClock()
+	th := notch.Must(NewThrottle(nil, ThrottleConfig{
+		MaxLimit: 100,
+		Now: func() time.Time {
+			if panicking {
+				panic("clock-boom")
+			}
+			return c.Now()
+		},
+	}))
+	panicking = true
+	// Must not panic in Admit/Allow when custom Now panics.
+	_ = th.Allow()
+
+	// RPCThroughput selects rpc_server_duration_seconds_count{error_type=""}.
+	reg := notch.NewRegistry()
+	hv := notch.Must(reg.Scope().HistogramVec("rpc_server_duration_seconds", "", []string{"error_type"}, []float64{0.1, 1}))
+	obs := notch.Must(newObserver(reg, Heuristic{Name: "tp", Signal: RPCThroughput(), Threshold: 1}))
+	t0 := time.Unix(1_700_000_000, 0)
+	obs.Observe(t0)
+	hv.With("").Observe(0.05)
+	hv.With("").Observe(0.05)
+	hv.With("INTERNAL").Observe(0.05)
+	rs := obs.Observe(t0.Add(time.Second))
+	if !rs[0].Valid || rs[0].Value != 2 {
+		t.Errorf("RPCThroughput = %+v, want 2 (excluding INTERNAL error_type)", rs[0])
+	}
+}

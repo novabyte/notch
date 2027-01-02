@@ -6,6 +6,7 @@ package overload
 import (
 	"fmt"
 	"hash/maphash"
+	"maps"
 	"math"
 	"slices"
 	"sync"
@@ -61,13 +62,15 @@ func priorityIndex(p Priority) int {
 
 // A Request describes a request for Admit and Acquire.
 type Request struct {
-	// Key identifies the client the request is from, such as its address
-	// or authenticated identity. While the throttle limits requests, a
-	// client that asks for more than its fair share of the limit gets only
-	// that share, so it can't crowd out the others (see
-	// ThrottleConfig.MaxClients). Requests with an empty Key share one
-	// anonymous client, so a flood without keys can't crowd out keyed
-	// clients either. The throttle keeps only a hash of each key.
+	// Key identifies the client the request is from. Derive it from a
+	// trusted, authenticated identity or verified peer address—never from
+	// spoofable client headers—or an attacker can rotate keys to bypass
+	// fair-share caps. While the throttle limits requests, a client that
+	// asks for more than its fair share of the limit gets only that share,
+	// so it can't crowd out the others (see ThrottleConfig.MaxClients).
+	// Requests with an empty Key share one anonymous client, so a flood
+	// without keys can't crowd out keyed clients either. The throttle keeps
+	// only a hash of each key.
 	Key      string
 	Priority Priority
 }
@@ -173,7 +176,7 @@ func (cs *clients) refund(c *client, dt, t int64) {
 		if old <= t {
 			return
 		}
-		next := max(t, old-dt)
+		next := max(t, subClamped(old, dt))
 		if c.tat.CompareAndSwap(old, next) {
 			return
 		}
@@ -211,7 +214,7 @@ func (cs *clients) getAndCount(key string, t int64, capped bool) *client {
 	}
 	c = &client{}
 	if capped {
-		c.tat.Store(t + cs.tolerance.Load())
+		c.tat.Store(addClamped(t, cs.tolerance.Load()))
 	}
 	c.asked.Add(1)
 	sh.m[h] = c
@@ -269,9 +272,7 @@ func (cs *clients) step(dt, limit float64, t int64) float64 {
 		}
 		if sh.peak >= 64 && len(sh.m) <= sh.peak/8 {
 			m := make(map[uint64]*client, len(sh.m))
-			for k, v := range sh.m {
-				m[k] = v
-			}
+			maps.Copy(m, sh.m)
 			sh.m = m
 			sh.peak = len(m)
 		}
@@ -288,9 +289,9 @@ func (cs *clients) step(dt, limit float64, t int64) float64 {
 		tol := cs.tolerance.Load()
 		cs.interval.Store(iv)
 		if math.IsInf(math.Float64frombits(cs.share.Load()), 1) {
-			cs.spend(t + tol)
+			cs.spend(addClamped(t, tol))
 		} else {
-			cs.clamp(t + iv + tol)
+			cs.clamp(addClamped(addClamped(t, iv), tol))
 		}
 	}
 	cs.share.Store(math.Float64bits(share))

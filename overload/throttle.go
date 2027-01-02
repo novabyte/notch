@@ -275,12 +275,19 @@ func WaitHeuristic(histogram string, target time.Duration) Heuristic {
 	return Heuristic{Name: "wait_p99", Signal: Quantile(histogram, 0.99).MinSamples(15), Threshold: target.Seconds(), Binary: true, Group: "pool"}
 }
 
-// HTTPThroughput is the rate of the requests an httpmetrics server
-// completes, for ThrottleConfig.Throughput. Use .In(scope) if httpmetrics
-// was registered on a prefixed or tagged scope, and .WhereNot(...) to
-// exclude 5xx status codes or streaming routes.
+// HTTPThroughput is the rate of successful requests an httpmetrics server
+// completes (error_type=""), for ThrottleConfig.Throughput. Use .In(scope)
+// if httpmetrics was registered on a prefixed or tagged scope, and
+// .WhereNot(...) to exclude streaming routes if desired.
 func HTTPThroughput() Signal {
-	return Rate("http_server_request_duration_seconds_count")
+	return Rate("http_server_request_duration_seconds_count").Where(notch.Labels{"error_type": ""})
+}
+
+// RPCThroughput is the rate of successful calls an rpcmetrics server
+// completes (error_type=""), for ThrottleConfig.Throughput. Use .In(scope)
+// if rpcmetrics was registered on a prefixed or tagged scope.
+func RPCThroughput() Signal {
+	return Rate("rpc_server_duration_seconds_count").Where(notch.Labels{"error_type": ""})
 }
 
 // A Throttle protects a server from overload using an adaptive sharded GCRA
@@ -690,7 +697,7 @@ func (th *Throttle) stateName() string {
 	if th.Mode() == ModeOff {
 		return "off"
 	}
-	if !th.lim.open.Load() && th.elapsed()-th.lim.stepped.Load() > th.openAfter {
+	if th.elapsed()-th.lim.stepped.Load() > th.openAfter {
 		return "stale"
 	}
 	if th.fuse.blown.Load() {
@@ -790,6 +797,22 @@ func (th *Throttle) decide(req Request, trackInFlight bool) Decision {
 	}
 
 	if th.lim.open.Load() {
+		if th.cfg.StalePolicy == StaleFallbackLimit {
+			t := th.elapsed()
+			if t-th.lim.stepped.Load() > th.openAfter {
+				if th.fallback.allow(t) {
+					th.admitted[pi].inc()
+					return Decision{Admitted: true}
+				}
+				if p == Normal {
+					th.recordNormalShed(t)
+				}
+				if trackInFlight && mode == ModeEnforce {
+					th.inFlight.Add(-1)
+				}
+				return th.shedDecision(pi, ReasonLimit, mode, false)
+			}
+		}
 		th.admitted[pi].inc()
 		return Decision{Admitted: true}
 	}
@@ -823,9 +846,6 @@ func (th *Throttle) decide(req Request, trackInFlight bool) Decision {
 		reason = ReasonPriority
 	} else if c, dt, ok := th.clients.allow(req.Key, t); !ok {
 		reason = ReasonShare
-		if p == Normal {
-			th.recordNormalShed(t)
-		}
 	} else if th.lim.allow(t) {
 		th.admitted[pi].inc()
 		return Decision{Admitted: true}
@@ -892,7 +912,7 @@ func (th *Throttle) elapsed() int64 {
 	if th.cfg.Now == nil {
 		return int64(time.Since(th.lim.base))
 	}
-	return th.lim.since(th.now())
+	return th.lim.since(th.safeNow())
 }
 
 // safeNow calls th.now() safely, falling back to time.Now if a custom Now
@@ -976,48 +996,64 @@ func (th *Throttle) Step() Report {
 
 func (th *Throttle) stepContext(parent context.Context) (r Report) {
 	var onStep func(Report)
-	var panicked bool
-	r, onStep, panicked = th.stepLocked(parent)
-	if !panicked && onStep != nil {
-		defer func() {
-			if v := recover(); v != nil {
-				th.stepMu.Lock()
-				r = th.recovered(th.safeNow(), v)
-				th.stepMu.Unlock()
-			}
+	var panicVal any
+	var panicStack []byte
+	var shouldLog bool
+	r, onStep, panicVal, panicStack, shouldLog = th.stepLocked(parent)
+	if shouldLog {
+		th.logPanic("overload: a throttle step panicked, and the throttle stopped limiting", panicVal, panicStack)
+	}
+	if panicVal == nil && onStep != nil {
+		var onStepPanic any
+		var onStepStack []byte
+		var logOnStep bool
+		func() {
+			defer func() {
+				if v := recover(); v != nil {
+					onStepPanic = v
+					th.stepMu.Lock()
+					defer th.stepMu.Unlock()
+					r, logOnStep, onStepStack = th.recoveredLocked(th.safeNow(), v)
+				}
+			}()
+			onStep(r)
 		}()
-		onStep(r)
+		if logOnStep {
+			th.logPanic("overload: a throttle step panicked, and the throttle stopped limiting", onStepPanic, onStepStack)
+		}
 	}
 	return r
 }
 
-func (th *Throttle) stepLocked(parent context.Context) (r Report, onStep func(Report), panicked bool) {
+func (th *Throttle) stepLocked(parent context.Context) (r Report, onStep func(Report), panicVal any, panicStack []byte, shouldLog bool) {
 	start := time.Now()
 	th.stepMu.Lock()
 	defer th.stepMu.Unlock()
 	var now time.Time
+	completedStep := false
 	defer func() {
 		if v := recover(); v != nil {
-			panicked = true
+			panicVal = v
 			if now.IsZero() {
 				now = th.safeNow()
 			}
-			r = th.recovered(now, v)
+			r, shouldLog, panicStack = th.recoveredLocked(now, v)
+			completedStep = true
 		}
-		if now.IsZero() {
-			now = th.safeNow()
+		if completedStep {
+			th.lim.stepped.Store(th.lim.since(th.safeNow()))
 		}
-		th.lim.stepped.Store(th.lim.since(th.safeNow()))
 	}()
 
 	now = th.now()
 	if th.Mode() == ModeOff {
 		th.open(now)
 		th.lastStepUnix.Store(now.UnixNano())
-		return th.skipped(now), th.cfg.OnStep, false
+		completedStep = true
+		return th.skipped(now), th.cfg.OnStep, nil, nil, false
 	}
 	if th.stepped && now.Sub(th.last) < th.cfg.Interval/2 {
-		return th.skipped(now), th.cfg.OnStep, false
+		return th.skipped(now), th.cfg.OnStep, nil, nil, false
 	}
 
 	readCtx := parent
@@ -1028,7 +1064,7 @@ func (th *Throttle) stepLocked(parent context.Context) (r Report, onStep func(Re
 	}
 	readings, ok := th.obs.ObserveContext(readCtx, now)
 	if !ok {
-		return th.skipped(now), th.cfg.OnStep, false
+		return th.skipped(now), th.cfg.OnStep, nil, nil, false
 	}
 
 	r = Report{Time: now, Readings: slices.Clone(readings), Throughput: math.NaN(), Share: math.Inf(1)}
@@ -1270,7 +1306,8 @@ func (th *Throttle) stepLocked(parent context.Context) (r Report, onStep func(Re
 		r.Share = th.clients.step(dt, limit, th.lim.since(now))
 	}
 	th.stepTime.Observe(time.Since(start).Seconds())
-	return r, th.cfg.OnStep, false
+	completedStep = true
+	return r, th.cfg.OnStep, nil, nil, false
 }
 
 const (
@@ -1318,23 +1355,36 @@ func (th *Throttle) skipped(now time.Time) Report {
 	return r
 }
 
-// recovered stops the throttle's limiting after a step panics, logging at
-// most once per panicLogInterval.
-func (th *Throttle) recovered(now time.Time, v any) Report {
+// recoveredLocked stops the throttle's limiting after a step panics,
+// failing fully open regardless of MaxLimit, and returns whether the
+// caller should log the panic after releasing stepMu.
+func (th *Throttle) recoveredLocked(now time.Time, v any) (Report, bool, []byte) {
 	th.panics.Add(1)
 	th.open(now)
-	nowNano := now.UnixNano()
+	th.lim.open.Store(true)
+	th.limitBits.Store(math.Float64bits(math.Inf(1)))
+	shouldLog := th.claimPanicLog(now.UnixNano())
+	var stack []byte
+	if shouldLog {
+		stack = debug.Stack()
+	}
+	return Report{Time: now, Limit: th.Limit(), Throughput: math.NaN(), Share: math.Inf(1)}, shouldLog, stack
+}
+
+func (th *Throttle) claimPanicLog(nowNano int64) bool {
 	last := th.lastPanicLog.Load()
 	if last == 0 || nowNano-last >= int64(panicLogInterval) {
-		if th.lastPanicLog.CompareAndSwap(last, nowNano) {
-			logger := th.cfg.Logger
-			if logger == nil {
-				logger = slog.Default()
-			}
-			logger.Error("overload: a throttle step panicked, and the throttle stopped limiting", "panic", v, "stack", string(debug.Stack()))
-		}
+		return th.lastPanicLog.CompareAndSwap(last, nowNano)
 	}
-	return Report{Time: now, Limit: th.Limit(), Throughput: math.NaN(), Share: math.Inf(1)}
+	return false
+}
+
+func (th *Throttle) logPanic(msg string, v any, stack []byte) {
+	logger := th.cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Error(msg, "panic", v, "stack", string(stack))
 }
 
 // open stops limiting at MaxLimit and resets all overload history so a
@@ -1403,10 +1453,7 @@ func b2f(b bool) float64 {
 // hint updates the retry hints of shed responses: one Interval, or how
 // long until a blown fuse heals.
 func (th *Throttle) hint(now time.Time) {
-	after := max(th.cfg.Interval, th.fuse.healsIn(now))
-	if after > maxRetryAfter {
-		after = maxRetryAfter
-	}
+	after := min(max(th.cfg.Interval, th.fuse.healsIn(now)), maxRetryAfter)
 	if old := th.hints.Load(); old.after.Milliseconds() != after.Milliseconds() {
 		th.hints.Store(newRetryHints(after))
 	}

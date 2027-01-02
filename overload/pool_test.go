@@ -83,6 +83,26 @@ func TestPoolAcquireReleaseAndHeuristics(t *testing.T) {
 		t.Errorf("queued heuristic = %+v, want 0", rs[3])
 	}
 
+	// Pre-canceled context fails Acquire even when a slot is free.
+	canceled, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if err := pool.Acquire(canceled); !errors.Is(err, context.Canceled) {
+		t.Errorf("Acquire(canceled) = %v, want context.Canceled", err)
+	}
+	if pool.Len() != 0 {
+		t.Errorf("Acquire(canceled) leaked slot: len=%d", pool.Len())
+	}
+
+	// Multiple pools in one Throttle must not collide on heuristic names.
+	pool2, err := NewPool(scope, "db", 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs2 := append(pool.Heuristics(100*time.Millisecond), pool2.Heuristics(200*time.Millisecond)...)
+	if _, err := NewThrottle(reg.Scope(), ThrottleConfig{Heuristics: hs2}); err != nil {
+		t.Fatalf("multi-pool NewThrottle: %v", err)
+	}
+
 	// Release on empty pool panics.
 	defer func() {
 		if recover() == nil {

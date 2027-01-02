@@ -67,22 +67,32 @@ func ExampleThrottle_Wrap() {
 		Heuristics: pool.Heuristics(100 * time.Millisecond),
 		Throughput: overload.HTTPThroughput(),
 		Classify: func(r *http.Request) overload.Request {
-			switch r.URL.Path {
-			case "/healthz", "/metrics":
+			if r.URL.Path == "/healthz" {
 				return overload.Request{Priority: overload.Critical}
 			}
-			return overload.Request{Key: r.Header.Get("X-Api-Key")}
+			// Key must come from an authenticated identity or verified peer address,
+			// never from an untrusted client header.
+			return overload.Request{Key: authenticatedTenant(r)}
 		},
 	}))
 	defer throttle.Close()
 	// go throttle.Run(ctx)
 
+	// Serve /metrics on a separate internal/admin listener, not the public mux.
+	adminMux := http.NewServeMux()
+	adminMux.Handle("GET /metrics", reg.Handler())
+	_ = adminMux
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /hello", func(w http.ResponseWriter, r *http.Request) {
+		if err := pool.Acquire(r.Context()); err != nil {
+			http.Error(w, "canceled", http.StatusServiceUnavailable)
+			return
+		}
+		defer pool.Release()
 		fmt.Fprintln(w, "hello")
 	})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {})
-	mux.Handle("GET /metrics", reg.Handler())
 	ts := httptest.NewServer(throttle.Wrap(server.Wrap(mux)))
 	defer ts.Close()
 
@@ -94,6 +104,8 @@ func ExampleThrottle_Wrap() {
 	fmt.Println(resp.Status)
 	// Output: 200 OK
 }
+
+func authenticatedTenant(*http.Request) string { return "tenant-a" }
 
 // ExampleSaturationHeuristics records the metrics of a server's pool of
 // workers that SaturationHeuristics reads: the time each request waited for

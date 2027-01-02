@@ -68,11 +68,11 @@ func TestObserverReads(t *testing.T) {
 			setup: func(s *notch.Scope) func() {
 				var calls atomic.Int64
 				for _, svc := range []string{"api", `b"\`} {
-					s := s.Tagged(notch.Labels{"svc": svc, "zone": "z1"})
-					notch.Must(s.Counter("requests_total", "")).Add(uint64(len(svc)))
-					notch.Must(s.IntGauge("active", "")).Set(-int64(len(svc)))
-					notch.Must(s.CounterFunc("work_total", "", func(context.Context) float64 { return float64(calls.Add(1)) }))
-					notch.Must(s.GaugeFunc("load", "", func(context.Context) float64 { return float64(len(svc)) / 2 }))
+					ts := s.Tagged(notch.Labels{"svc": svc, "zone": "z1"})
+					notch.Must(ts.Counter("requests_total", "")).Add(uint64(len(svc)))
+					notch.Must(ts.IntGauge("active", "")).Set(-int64(len(svc)))
+					notch.Must(ts.CounterFunc("work_total", "", func(context.Context) float64 { return float64(calls.Add(1)) }))
+					notch.Must(ts.GaugeFunc("load", "", func(context.Context) float64 { return float64(len(svc)) / 2 }))
 				}
 				notch.Must(s.GaugeVecFunc("queue", "", []string{"name"}, func(_ context.Context, v *notch.Values) {
 					v.Set(1, "a")

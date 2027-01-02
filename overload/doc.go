@@ -25,8 +25,10 @@
 // # Admission, Concurrency, and RPC Interceptors
 //
 // Wrap integrates directly with net/http handlers (including ConnectRPC and
-// gRPC-over-HTTP), tracking MaxInFlight concurrency and non-5xx goodput
-// automatically. For native grpc.Server.Serve interceptors or custom
+// gRPC-over-HTTP), tracking MaxInFlight concurrency and non-5xx / non-gRPC-
+// server-error goodput automatically. Pair with HTTPThroughput() or
+// RPCThroughput() (when instrumenting with rpcmetrics) for registry-backed
+// goodput signals. For native grpc.Server.Serve interceptors or custom
 // transports, call Acquire to get a zero-allocation Lease and Decision:
 //
 //	lease, dec := throttle.Acquire(overload.Request{Key: clientID})

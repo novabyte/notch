@@ -6,6 +6,7 @@ package overload
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"time"
@@ -400,9 +401,7 @@ func (n *node) rebase(sel *selector, now time.Time) {
 		n.peakSeries = len(n.seriesBase)
 	} else if n.peakSeries >= 64 && len(n.seriesBase) <= n.peakSeries/8 {
 		m := make(map[string]*seriesSnap, len(n.seriesBase))
-		for k, v := range n.seriesBase {
-			m[k] = v
-		}
+		maps.Copy(m, n.seriesBase)
 		n.seriesBase = m
 		n.peakSeries = len(m)
 	}

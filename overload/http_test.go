@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -186,8 +187,8 @@ func TestRetryHints(t *testing.T) {
 		t.Helper()
 		hints := r.th.hints.Load()
 		for i := range hintVariants {
-			if hints.seconds[i] != secs[i] || hints.millis[i] != millis[i] {
-				t.Fatalf("%s: variant %d: %v, %v, want %v, %v", name, i, hints.seconds[i], hints.millis[i], secs[i], millis[i])
+			if hints.seconds[i][0] != secs[i] || hints.millis[i][0] != millis[i] {
+				t.Fatalf("%s: variant %d: %v, %v, want %v, %v", name, i, hints.seconds[i][0], hints.millis[i][0], secs[i], millis[i])
 			}
 		}
 	}
@@ -392,5 +393,74 @@ func TestWrapDirectGoodputExcludes5xxAndPanics(t *testing.T) {
 	// 10 OK requests / 1s = 10 goodput (10x 500 + 1 panic excluded).
 	if rep.Throughput != 10 {
 		t.Errorf("direct goodput = %v, want 10", rep.Throughput)
+	}
+}
+
+func TestWrapClassifyPanicHEADUntrustedMediaAndGRPCErrorGoodput(t *testing.T) {
+	// 1. Classify panic fails open instead of crashing the request.
+	c := newClock()
+	th := notch.Must(NewThrottle(nil, ThrottleConfig{
+		MaxLimit: 1,
+		Now:      c.Now,
+		Logger:   slog.New(slog.DiscardHandler),
+		Classify: func(*http.Request) Request { panic("classify-boom") },
+	}))
+	called := 0
+	h := th.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		called++
+		w.WriteHeader(http.StatusOK)
+	}))
+	for range 5 {
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+	}
+	if called != 5 {
+		t.Errorf("Classify panic admitted %d/5, want 5 (fail open)", called)
+	}
+
+	// 2. HEAD shed omits body; untrusted Content-Type falls back to canonical media;
+	// nil r.URL and empty Connect-Protocol-Version slice do not panic or misclassify.
+	r := newRig(t, ThrottleConfig{MaxLimit: 1})
+	for range 5 {
+		r.th.Allow()
+	}
+	shedH := r.th.Wrap(http.NotFoundHandler())
+	rec := httptest.NewRecorder()
+	shedH.ServeHTTP(rec, httptest.NewRequest(http.MethodHead, "/", nil))
+	if rec.Code != http.StatusServiceUnavailable || rec.Body.Len() != 0 {
+		t.Errorf("HEAD shed: code=%d body=%q, want 503 empty body", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/svc/M", nil)
+	req.Header.Set("Content-Type", "application/grpc+"+strings.Repeat("x", 100))
+	shedH.ServeHTTP(rec, req)
+	if ct := rec.Header().Get("Content-Type"); ct != "application/grpc" {
+		t.Errorf("unbounded grpc media reflected as %q, want application/grpc", ct)
+	}
+	rec = httptest.NewRecorder()
+	nilURLReq := &http.Request{Method: http.MethodGet, Header: http.Header{"Connect-Protocol-Version": {}}}
+	shedH.ServeHTTP(rec, nilURLReq)
+	if rec.Header().Get("Content-Type") != "text/plain; charset=utf-8" {
+		t.Errorf("empty Connect-Protocol-Version slice got Content-Type %q, want text/plain", rec.Header().Get("Content-Type"))
+	}
+
+	// 3. HTTP 200 with gRPC server error status (13 INTERNAL) is excluded from goodput.
+	c2 := newClock()
+	th2 := notch.Must(NewThrottle(nil, ThrottleConfig{Now: c2.Now}))
+	th2.Step()
+	gh := th2.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/fail" {
+			w.Header().Set("Grpc-Status", "13")
+		} else {
+			w.Header().Set("Grpc-Status", "0")
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	for range 4 {
+		gh.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/ok", nil))
+		gh.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/fail", nil))
+	}
+	c2.Add(time.Second)
+	if rep := th2.Step(); rep.Throughput != 4 {
+		t.Errorf("gRPC goodput = %v, want 4 (excluding Grpc-Status=13)", rep.Throughput)
 	}
 }

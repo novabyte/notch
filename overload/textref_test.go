@@ -448,7 +448,13 @@ func stripLabel(labels []byte, name string) []byte {
 func matchLabels(labels []byte, where []labelPair) bool {
 	for _, p := range where {
 		v, ok := labelValue(labels, p.name)
-		if !ok || string(v) != p.value {
+		if !ok {
+			if p.value == "" && p.name != "le" {
+				continue
+			}
+			return false
+		}
+		if string(v) != p.value {
 			return false
 		}
 	}

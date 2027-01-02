@@ -91,7 +91,7 @@ func (b *bucket) set(now time.Time, limit float64, burst time.Duration) {
 	tol := min(int64(burst), maxTolerance)
 	wasOpen := b.open.Load()
 	oldN := b.nshards.Load()
-	empty := t + iv + tol
+	empty := addClamped(addClamped(t, iv), tol)
 
 	for i := range int(n) {
 		if wasOpen || int32(i) >= oldN {
@@ -143,8 +143,28 @@ func admit(tat *atomic.Int64, t, interval, tolerance int64) bool {
 		if next-t > tolerance {
 			return false
 		}
-		if tat.CompareAndSwap(old, next+interval) {
+		if tat.CompareAndSwap(old, addClamped(next, interval)) {
 			return true
 		}
 	}
+}
+
+func addClamped(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
+
+func subClamped(a, b int64) int64 {
+	if b > 0 && a < math.MinInt64+b {
+		return math.MinInt64
+	}
+	if b < 0 && a > math.MaxInt64+b {
+		return math.MaxInt64
+	}
+	return a - b
 }

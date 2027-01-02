@@ -154,13 +154,12 @@ func BenchmarkWrapAdmit(b *testing.B) {
 	}
 }
 
-// BenchmarkObserve measures an observation of ServerHeuristics in a
+// BenchmarkObserve measures an observation of HTTP/scheduler heuristics in a
 // registry with the Go runtime collectors and an HTTP latency histogram of
 // 50 series: with the default classic buckets, with native buckets too,
-// whose quantile it reads from them, and with the request and response
-// size histograms of 50 series each that httpmetrics records too, which the
-// observation doesn't read. NativeMean replaces the latency quantile
-// with a mean. Each series counts observations between the
+// whose quantile it reads from them, and with extra unread histograms of 50
+// series each that the observation doesn't read. NativeMean replaces the
+// latency quantile with a mean. Each series counts observations between the
 // observations, so that the quantiles have values.
 func BenchmarkObserve(b *testing.B) {
 	for _, c := range []struct {
@@ -197,10 +196,10 @@ func BenchmarkObserve(b *testing.B) {
 	}
 }
 
-// BenchmarkStep measures a whole step of a throttle with ServerHeuristics
-// and HTTPThroughput, on BenchmarkObserve's registry, in virtual time one
-// Interval apart, so that every step reads the heuristics rather than
-// being skipped. A step allocates the Readings of its Report.
+// BenchmarkStep measures a whole step of a throttle with HTTP/scheduler
+// heuristics and HTTPThroughput, on BenchmarkObserve's registry, in virtual
+// time one Interval apart, so that every step reads the heuristics rather
+// than being skipped. A step allocates the Readings of its Report.
 func BenchmarkStep(b *testing.B) {
 	for _, c := range []struct {
 		name string

@@ -364,7 +364,8 @@ func TestTotalHang(t *testing.T) {
 		Seed:    1,
 		Phases: []Phase{
 			{Name: "normal", Duration: 5 * time.Second, Rate: 400, Service: 10 * time.Millisecond},
-			{Name: "hang", Duration: 10 * time.Second, Rate: 400, Service: 20 * time.Second},
+			{Name: "hang", Duration: 10 * time.Second, Rate: 400, Service: 5 * time.Second},
+			{Name: "drain", Duration: 10 * time.Second, Rate: 400, Service: 10 * time.Millisecond},
 			{Name: "recovery", Duration: 25 * time.Second, Rate: 400, Service: 10 * time.Millisecond},
 		},
 		Throttle: Saturation(slo),
@@ -376,6 +377,9 @@ func TestTotalHang(t *testing.T) {
 	}
 	if rs[1].Shed < 0.5*rs[1].Offered {
 		t.Errorf("hang phase did not shed under total stall: shed %.1f/%.1f", rs[1].Shed, rs[1].Offered)
+	}
+	if rs[3].Good < 0.75*rs[3].Offered {
+		t.Errorf("recovery phase did not recover after workers unhung: good %.1f/%.1f", rs[3].Good, rs[3].Offered)
 	}
 }
 
@@ -464,5 +468,70 @@ func TestConfigValidation(t *testing.T) {
 	}
 	if _, err := Run(Config{Workers: 1, Phases: []Phase{{Duration: -time.Second}}}); err == nil {
 		t.Error("negative phase duration succeeded, want error")
+	}
+}
+
+// TestMaxInFlightAndDryRun checks hard MaxInFlight concurrency bounding
+// and ModeDryRun non-shedding shadow operation under overload.
+func TestMaxInFlightAndDryRun(t *testing.T) {
+	th := Saturation(slo)
+	th.MaxInFlight = 32
+	cfg := Config{
+		Workers: 16,
+		Timeout: time.Second,
+		SLO:     slo,
+		Seed:    1,
+		Phases: []Phase{
+			{Name: "normal", Duration: 5 * time.Second, Rate: 400, Service: 10 * time.Millisecond},
+			{Name: "spike", Duration: 15 * time.Second, Rate: 2400, Service: 10 * time.Millisecond},
+			{Name: "recovery", Duration: 10 * time.Second, Rate: 400, Service: 10 * time.Millisecond},
+		},
+		Throttle: th,
+	}
+	rs := run(t, cfg)
+	t.Logf("max inflight:\n%s", table(rs))
+	if rs[1].P99 > 2*slo {
+		t.Errorf("MaxInFlight spike p99 = %v, want <= %v", rs[1].P99, 2*slo)
+	}
+	if rs[2].Good < 0.9*rs[2].Offered {
+		t.Errorf("MaxInFlight recovery good = %.1f/%.1f", rs[2].Good, rs[2].Offered)
+	}
+
+	dry := Saturation(slo)
+	dry.Mode = overload.ModeDryRun
+	cfg.Throttle = dry
+	rsDry := run(t, cfg)
+	if rsDry[1].Shed != 0 {
+		t.Errorf("ModeDryRun shed %.1f/s, want 0", rsDry[1].Shed)
+	}
+}
+
+// TestFairShareWithLowPriority checks that under a single noisy client
+// attack, well-behaved clients including Low-priority traffic are not
+// starved server-wide by the abuser's fair-share sheds.
+func TestFairShareWithLowPriority(t *testing.T) {
+	cfg := Config{
+		Workers: 16,
+		Timeout: time.Second,
+		SLO:     slo,
+		Seed:    1,
+		Fair:    true,
+		Phases: []Phase{
+			{Name: "before", Duration: 5 * time.Second, Rate: 600, Service: 10 * time.Millisecond, Clients: 50, LowShare: 0.25},
+			{Name: "attack", Duration: 20 * time.Second, Rate: 600, Service: 10 * time.Millisecond, Clients: 50, LowShare: 0.25, Heavy: 2400},
+			{Name: "after", Duration: 10 * time.Second, Rate: 600, Service: 10 * time.Millisecond, Clients: 50, LowShare: 0.25},
+		},
+		Throttle: Saturation(slo),
+	}
+	rs := run(t, cfg)
+	t.Logf("fair share + low:\n%s", table(rs))
+	if rs[1].AttackServed > 0.5*rs[1].Attack {
+		t.Errorf("bot not shed enough: served %.1f/%.1f", rs[1].AttackServed, rs[1].Attack)
+	}
+	if rs[1].Good < 0.7*rs[1].Offered {
+		t.Errorf("legitimate traffic starved during bot attack: good=%.1f/%.1f", rs[1].Good, rs[1].Offered)
+	}
+	if rs[1].LowServed < 0.5*rs[1].LowOffered {
+		t.Errorf("low-priority legitimate traffic starved during bot attack: %.1f/%.1f", rs[1].LowServed, rs[1].LowOffered)
 	}
 }

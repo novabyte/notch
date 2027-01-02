@@ -77,9 +77,37 @@ func TestAdmitAllocations(t *testing.T) {
 	openH := openRig.th.Wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	req, _ := http.NewRequest("GET", "/", nil)
 	check("Wrap admitted", func() { openH.ServeHTTP(w, req) })
+	// Verify Wrap shed path allocates 0 across every protocol, Classify, and OPTIONS.
+	for _, tc := range []struct {
+		name   string
+		method string
+		target string
+		ct     string
+		hdr    map[string]string
+	}{
+		{"Wrap shed HTTP", "GET", "/", "", nil},
+		{"Wrap shed ConnectUnary", "POST", "/svc/M", "application/json", map[string]string{"Connect-Protocol-Version": "1"}},
+		{"Wrap shed ConnectStream", "POST", "/svc/M", "application/connect+proto", nil},
+		{"Wrap shed gRPC", "POST", "/svc/M", "application/grpc+proto", nil},
+		{"Wrap shed gRPC-Web", "POST", "/svc/M", "application/grpc-web+proto", nil},
+		{"Wrap shed gRPC mixed case", "POST", "/svc/M", "APPLICATION/GRPC+PROTO", nil},
+		{"Wrap shed OPTIONS", "OPTIONS", "/", "", map[string]string{"Origin": "https://example.com", "Access-Control-Request-Method": "POST"}},
+	} {
+		rq, _ := http.NewRequest(tc.method, tc.target, nil)
+		rq.Header.Set("X-Client", "b")
+		if tc.ct != "" {
+			rq.Header.Set("Content-Type", tc.ct)
+		}
+		for k, v := range tc.hdr {
+			rq.Header.Set(k, v)
+		}
+		check(tc.name, func() {
+			clear(w.h)
+			h.ServeHTTP(w, rq)
+		})
+	}
 	r.c.Add(time.Duration(r.th.openAfter) + time.Nanosecond)
 	check("Admit without steps", func() { r.th.Admit(Request{Key: "b"}) })
-	_ = h
 }
 
 // TestObserveAllocations checks that an observation of a server's
