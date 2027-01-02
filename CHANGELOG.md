@@ -8,19 +8,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- **Breaking:** `overload.Throttle.Wrap` no longer exempts CORS preflight `OPTIONS` requests as `Critical` by default when `Classify` is nil (all requests default to `Normal`), and degrades panicking `Classify` callbacks to `Normal` anonymous requests so `MaxInFlight` and rate limits remain enforced.
-- **Breaking:** `rpcmetrics` servers now set `error_type` only for server-fault status codes (`unknown`, `deadline_exceeded`, `unimplemented`, `internal`, `unavailable`, `data_loss`, `_OTHER`) and panics (`"panic"`), matching `overload.RPCThroughput` goodput semantics while `rpc_status_code` continues to record every canonical status code.
-- **Breaking:** `collectors.RegisterGoRuntimeMetrics` now validates requested runtime metric names against eligible `runtime/metrics` entries (returning `notch.ErrInvalid` on unknown or ineligible names) and returns `notch.ErrConflict` when re-registered in the same scope with a different name set.
-- **Breaking:** `slogmetrics.NewHandler` now accepts `...notch.Option` directly instead of `Option` / `WithCounterOptions`.
-- `otlp` now omits histogram and exponential-histogram `sum` fields when a series has observed negative values, rejects HTTP 2xx export responses exceeding the response size limit, and rejects endpoints with bare `#` fragments or raw whitespace.
-- Cumulative series start times remain frozen at creation across wall-clock steps while gauges and exemplar timestamps track resynced wall time.
+- **Breaking:** `overload.Throttle.Wrap` no longer treats CORS preflight `OPTIONS` requests as `Critical` by default when `Classify` is nil; panicking `Classify` callbacks now degrade to `Normal` anonymous requests so `MaxInFlight` and rate limits remain enforced.
+- **Breaking:** `rpcmetrics` servers now set `error_type` only on server-fault status codes (`unknown`, `deadline_exceeded`, `unimplemented`, `internal`, `unavailable`, `data_loss`, `_OTHER`) and panics (`"panic"`), while `rpc_status_code` still records every canonical code.
+- **Breaking:** `collectors.RegisterGoRuntimeMetrics` validates requested metric names (returning `notch.ErrInvalid` on unknown or ineligible names) and returns `notch.ErrConflict` on mismatched same-scope re-registration.
+- **Breaking:** `slogmetrics.NewHandler` now takes `...notch.Option` directly instead of `Option` / `WithCounterOptions`.
+- `otlp`: Omit histogram and exponential-histogram `sum` fields after negative observations, reject oversized HTTP 2xx responses, and reject endpoints containing `#` or whitespace.
+- Keep cumulative series start times frozen across wall-clock steps while gauges and exemplars track resynced wall time.
 
 ### Fixed
 
-- `overload`: Fixed live `ModeDryRun` / `ModeEnforce` switching shed-rate underflow, isolated panicking loggers so fail-open admission and step recovery never crash, stopped holding the controller lock across signal callbacks (preventing reentrant `SetMode`/`Close` deadlocks), linearized `SetMode` and `Close` state transitions, eliminated shared mutable shed header slices and `ResponseWriter` pooling hazards in `Wrap`, matched lowercase `Trailer:grpc-status` headers for direct gRPC goodput, detected growing `__overflow__` series in `HTTPThroughput`/`RPCThroughput` to fall back to direct goodput, reset fair-share state on `ModeOff`, decoupled direct counter and per-selector registry timestamps from slow callbacks, escaped UTF-8 scopes in `Signal.In`, excluded `Critical` leases from direct goodput, and prevented reappearing idle or transient `CounterVecFunc` series from spiking rate or quantile deltas.
-- Core registry: Fixed collector and `VecFunc` unregister/re-registration races during scrapes, staged `VecFunc` updates for atomic publication, kept slow scrape callbacks from blocking unrelated targeted reads (`overload`) while preserving per-func serialization, context cancellation, and zero-allocation named scalar reads, fixed double-counted wall-clock offsets on OpenMetrics 2.0 histogram exemplars and native histogram negative-sum ordering, enforced raw label-value length bounds before UTF-8 sanitization, cleaned up panicking vector callbacks without affecting sibling scopes, and checked scrape cancellation through the final family.
-- `collectors`: Exempted internal self-collector metrics from label-value length caps and aligned `notch_callback_panics_total` help text with all recovered callbacks.
-- `otlp`: Redacted credentials across nested, wrapped, multi-error, and panicking transport error trees, fixed `Run` cancellation cleanup on transport panics and `Shutdown` `OnWarning` reentrancy, fixed per-export high-water scratch buffer retention for mixed histogram sizes, and ensured compressed buffers shrink across zero-point exports.
+- `overload`: Fixed shed-rate underflow across live `ModeDryRun`/`ModeEnforce` switches and reset fair-share state cleanly on `ModeOff`.
+- `overload`: Prevented deadlocks when signal callbacks call `SetMode` or `Close`, isolated panicking loggers during fail-open recovery, and eliminated response-writer reuse and shared header-slice races in `Wrap`.
+- `overload`: Matched lowercase `Trailer:grpc-status` trailers for direct gRPC goodput, excluded `Critical` leases from goodput, and fell back to direct goodput when `HTTPThroughput`/`RPCThroughput` histograms hit series overflow.
+- `overload`: Prevented slow callbacks from skewing rate deltas, escaped UTF-8 scopes in `Signal.In`, and prevented reappearing idle or transient callback series from spiking rate or quantile signals.
+- Core registry: Kept slow scrape callbacks from stalling unrelated targeted reads (such as `overload`), fixed unregister/re-register races for collectors and vector callbacks, and ensured partial or panicking vector callbacks are never exposed to concurrent scrapes.
+- Core registry: Fixed OpenMetrics 2.0 histogram exemplar timestamps across wall-clock steps, enforced raw label-value length caps before UTF-8 sanitization, and honored scrape cancellation through the final family.
+- `collectors`: Exempted self-collector metrics from label-value length caps and broadened `notch_callback_panics_total` help text to cover all recovered callbacks.
+- `otlp`: Redacted endpoint credentials across wrapped, multi-error, and panicking transport failures, prevented reentrant `Shutdown` deadlocks from `OnWarning`, and shrank oversized export buffers after bursts or empty exports.
 
 ## [0.10.0] - 2027-01-02
 
