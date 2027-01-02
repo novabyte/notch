@@ -26,8 +26,10 @@ import (
 // (Where with le selects one bucket). Rate, Quantile and Mean are computed
 // from per-series changes since their previous value, so expiring or
 // deleting one series in a vector does not inflate surviving series, and
-// the first observation has no value for them. Series missing at one
-// observation and present at the next start from zero.
+// the first observation has no value for them. Brand-new series start
+// from zero; series previously seen that reappear with the same creation
+// time (for example after idle expiry or a transient callback panic) are
+// re-baselined without spiking.
 //
 // A throttle reads the registry signals of all its heuristics with one read
 // of the registry per step, bounded by the step's interval, of only the
@@ -193,16 +195,39 @@ func (s Signal) applyScope(prefix string, names, values []string) Signal {
 		return s
 	}
 	if prefix != "" && s.name != "" {
-		s.name = prefix + s.name
+		s.name = escapeUnderscores(prefix+s.name, false)
 	}
 	if len(names) > 0 {
 		where := slices.Clone(s.where)
 		for i, name := range names {
-			where = append(where, labelPair{name, values[i]})
+			where = append(where, labelPair{escapeUnderscores(name, true), values[i]})
 		}
 		s.where = canonicalizePairs(where)
 	}
 	return s
+}
+
+// escapeUnderscores normalizes a UTF-8 metric or label name using the same
+// underscore escaping as registry text output (see cutName).
+func escapeUnderscores(name string, label bool) string {
+	var b strings.Builder
+	for i, r := range name {
+		if r < 128 && classicChar(byte(r), i, label) {
+			if b.Len() > 0 {
+				b.WriteByte(byte(r))
+			}
+			continue
+		}
+		if b.Len() == 0 {
+			b.Grow(len(name))
+			b.WriteString(name[:i])
+		}
+		b.WriteByte('_')
+	}
+	if b.Len() == 0 {
+		return name
+	}
+	return b.String()
 }
 
 // MinSamples returns a Quantile or Mean signal that has no value until the

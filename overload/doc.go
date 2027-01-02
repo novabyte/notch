@@ -27,13 +27,19 @@
 // gRPC-over-HTTP), tracking MaxInFlight concurrency and non-5xx / non-gRPC-
 // server-error goodput automatically. Pair with HTTPThroughput() or
 // RPCThroughput() (when instrumenting with rpcmetrics) for registry-backed
-// goodput signals. For native grpc.Server.Serve interceptors or custom
-// transports, call Acquire to get a zero-allocation Lease and Decision:
+// goodput signals. If an HTTP or RPC histogram hits its WithMaxSeries cap
+// and routes successes into __overflow__, Throttle detects the growing
+// overflow series, marks Report.ThroughputUnresolved, and falls back to
+// direct Acquire/Wrap goodput when available (pass notch.WithMaxSeries(0) on
+// bounded route/method histograms to avoid overflow altogether). For native
+// grpc.Server.Serve interceptors or custom transports, call Acquire to get
+// a zero-allocation Lease and Decision:
 //
 //	lease, dec := throttle.Acquire(overload.Request{Key: clientID})
 //	if !dec.Admitted {
 //		// Map dec.Reason (ReasonShare -> ResourceExhausted, others -> Unavailable)
 //		// and attach dec.RetryAfter as retry pushback.
+//		return nil, status.Error(codes.Unavailable, "overloaded")
 //	}
 //	defer lease.Done() // or lease.DoneError() on server failure
 //

@@ -326,6 +326,30 @@ func (cs *clients) clamp(maxTAT int64) {
 	cs.forEach(lower)
 }
 
+// reset clears tracked client demand, fair-share TAT debt, and share cap so
+// a restarted or re-enabled throttle begins with clean fairness state.
+func (cs *clients) reset() {
+	cs.share.Store(math.Float64bits(math.Inf(1)))
+	for i := range cs.shards {
+		sh := &cs.shards[i]
+		sh.mu.Lock()
+		if len(sh.m) > 0 {
+			cs.n.Add(-int64(len(sh.m)))
+			sh.m = map[uint64]*client{}
+			sh.peak = 0
+		}
+		sh.mu.Unlock()
+	}
+	for i := range cs.overflow {
+		cs.overflow[i].asked.Store(0)
+		cs.overflow[i].tat.Store(0)
+		cs.overflow[i].idle = 0
+	}
+	cs.anon.tat.Store(0)
+	cs.anon.idle = 0
+	cs.anonAsked.swap()
+}
+
 func (cs *clients) forEach(fn func(*client)) {
 	for i := range cs.shards {
 		sh := &cs.shards[i]

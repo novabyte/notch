@@ -4,12 +4,19 @@
 package overload
 
 import (
+	"context"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/novabyte/notch"
 	"github.com/novabyte/notch/notchtest"
 )
+
+func (o *observer) Observe(now time.Time) []Reading {
+	rs, _, _ := o.ObserveContext(context.Background(), now)
+	return rs
+}
 
 func value(t *testing.T, reg *notch.Registry, name string, labels notch.Labels) float64 {
 	t.Helper()

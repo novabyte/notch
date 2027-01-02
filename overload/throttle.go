@@ -76,21 +76,23 @@ type Decision struct {
 
 // Lease represents an acquired in-flight slot from Throttle.Acquire. Call
 // Done when the request completes normally or DoneError when it fails with
-// a server error or panic. Both methods are idempotent and safe to call on
-// a zero Lease.
+// a server error or panic. Both methods are idempotent on a single
+// non-copied Lease and safe to call on a zero Lease; do not copy an
+// acquired Lease or complete it concurrently from multiple goroutines.
 type Lease struct {
-	th *Throttle
+	th       *Throttle
+	critical bool
 }
 
-// Done releases the in-flight slot and records a successful completion for
-// direct goodput tracking.
+// Done releases the in-flight slot and records a successful non-Critical
+// completion for direct goodput tracking.
 func (l *Lease) Done() {
 	if l.th == nil {
 		return
 	}
-	th := l.th
+	th, crit := l.th, l.critical
 	l.th = nil
-	th.release(true)
+	th.release(!crit)
 }
 
 // DoneError releases the in-flight slot without counting the request toward
@@ -161,8 +163,10 @@ type ThrottleConfig struct {
 	MaxInFlight int
 
 	// Burst is how much traffic at the current limit may arrive at once, as
-	// a duration: an idle throttle admits 1 + Limit × Burst requests at
-	// once. Default 50ms.
+	// a duration: an unsharded idle throttle admits 1 + Limit × Burst
+	// requests at once (at high rates >= 5000 RPS where the bucket shards
+	// across 8 stripes, the aggregate burst is bounded by 8 + Limit × Burst
+	// with probabilistic two-choice admission). Default 50ms.
 	Burst time.Duration
 
 	// Backoff is the smallest fraction of the throughput an overload step
@@ -184,12 +188,11 @@ type ThrottleConfig struct {
 	Mode Mode
 
 	// Classify describes the request Wrap acquires: its client key and
-	// priority. nil treats CORS preflight OPTIONS as Critical and all other
-	// requests as Normal from the anonymous client.
+	// priority. nil treats all requests as Normal from the anonymous client.
 	Classify func(*http.Request) Request
 
-	// Logger logs panic recoveries from Step (rate-limited). If nil,
-	// slog.Default() is used.
+	// Logger logs panic recoveries from Step and Wrap's Classify callback
+	// (rate-limited). If nil, slog.Default() is used.
 	Logger *slog.Logger
 }
 
@@ -244,6 +247,7 @@ func RPCThroughput() Signal {
 // fair shares, and request priorities.
 type Throttle struct {
 	cfg  ThrottleConfig
+	reg  *notch.Registry
 	obs  *observer
 	tput *node
 	lim  *bucket
@@ -279,31 +283,43 @@ type Throttle struct {
 	openAfter  int64
 	panics     atomic.Uint64
 
-	_            [64]byte
-	lastShed     atomic.Int64
-	_            [120]byte
-	lastPanicLog atomic.Int64
+	_                    [64]byte
+	lastShed             atomic.Int64
+	_                    [120]byte
+	lastPanicLog         atomic.Int64
+	lastClassifyPanicLog atomic.Int64
 
-	stepMu       sync.Mutex
-	capacity     float64
-	ramp         bool
-	verdicts     []verdict
-	easing       bool
-	severity     float64
-	rates        [64]float64
-	admits       [64]float64
-	scratch      [64]float64
-	steps        uint64
-	healthySteps int
-	ewmaRate     float64
-	hold         float64
-	peak         float64
-	stepped      bool
-	last         time.Time
-	lastNonCrit  uint64
-	lastGoodput  uint64
-	shedSeen     uint64
-	stepScratch  []groupEval
+	// obsMu serializes observation (registry reads and Func signals) so user
+	// callbacks never run under stepMu. Lock order: obsMu -> stepMu.
+	// SetMode and Close acquire only stepMu and bump gen/obsForget.
+	obsMu     sync.Mutex
+	obsForget atomic.Bool
+	gen       atomic.Uint64
+
+	stepMu            sync.Mutex
+	capacity          float64
+	ramp              bool
+	verdicts          []verdict
+	easing            bool
+	severity          float64
+	rates             [64]float64
+	admits            [64]float64
+	scratch           [64]float64
+	steps             uint64
+	healthySteps      int
+	ewmaRate          float64
+	hold              float64
+	peak              float64
+	stepped           bool
+	last              time.Time
+	lastCountsAt      time.Time
+	lastNonCrit       uint64
+	lastGoodput       uint64
+	lastShedSeen      uint64
+	lastWouldShedSeen uint64
+	lastTputOverflow  float64
+	hasTputOverflow   bool
+	stepScratch       []groupEval
 }
 
 type groupEval struct {
@@ -436,12 +452,16 @@ func NewThrottle(scope *notch.Scope, cfg ThrottleConfig) (*Throttle, error) {
 	if reg == nil {
 		return nil, fmt.Errorf("%w: zero scope", notch.ErrInvalid)
 	}
+	th.reg = reg
 	if th.obs, err = newObserver(reg, cfg.Heuristics...); err != nil {
 		return nil, err
 	}
 	if cfg.Throughput.op != opNone {
 		if th.tput, err = th.obs.compile(cfg.Throughput); err != nil {
 			return nil, fmt.Errorf("throughput: %w", err)
+		}
+		if th.tput.sel != nil && len(th.tput.sel.where) > 0 {
+			th.tput.sel.trackOverflow = true
 		}
 	}
 	if err := th.register(scope); err != nil {
@@ -639,11 +659,11 @@ func (th *Throttle) SetMode(m Mode) {
 	if m > ModeOff {
 		panic(fmt.Sprintf("overload: invalid Mode %v", m))
 	}
+	th.stepMu.Lock()
+	defer th.stepMu.Unlock()
 	prev := Mode(th.mode.Swap(uint32(m)))
 	if m == ModeOff && prev != ModeOff {
-		th.stepMu.Lock()
 		th.open(time.Now(), th.cfg.MaxLimit)
-		th.stepMu.Unlock()
 	}
 }
 
@@ -670,7 +690,7 @@ func (th *Throttle) Acquire(req Request) (Lease, Decision) {
 		return Lease{}, dec
 	}
 	th.directUsed.Store(true)
-	return Lease{th: th}, dec
+	return Lease{th: th, critical: normalizePriority(req.Priority) == Critical}, dec
 }
 
 func (th *Throttle) release(good bool) {
@@ -807,7 +827,8 @@ func (th *Throttle) InFlight() int64 {
 
 // Run primes the baseline immediately and calls Step every
 // ThrottleConfig.Interval until ctx is done. When Run returns, the throttle
-// stops limiting (at MaxLimit) and forgets the overload history.
+// resets its overload history and opens the bucket to MaxLimit (and admits
+// freely once stale if Step is no longer called).
 func (th *Throttle) Run(ctx context.Context) {
 	defer func() {
 		th.stepMu.Lock()
@@ -835,15 +856,18 @@ func (th *Throttle) Run(ctx context.Context) {
 // Calling Close again does nothing.
 func (th *Throttle) Close() {
 	th.closeOnce.Do(func() {
-		th.mode.Store(uint32(ModeOff))
 		th.stepMu.Lock()
+		th.mode.Store(uint32(ModeOff))
 		th.open(time.Now(), th.cfg.MaxLimit)
 		th.stepMu.Unlock()
-		for _, remove := range th.remove {
-			remove()
-		}
+		// Keep the first registered callback metric as the scope ownership
+		// guard until ordinary vector series have been reset so a concurrent
+		// NewThrottle in the same scope cannot alias series being reset.
 		for _, v := range th.vecs {
 			v.Reset()
+		}
+		for i := len(th.remove) - 1; i >= 0; i-- {
+			th.remove[i]()
 		}
 	})
 }
@@ -856,15 +880,87 @@ func (th *Throttle) Step() Report {
 }
 
 func (th *Throttle) stepContext(parent context.Context) Report {
-	r, panicVal, panicStack := th.stepLocked(parent)
+	r, panicVal, panicStack := th.stepExecute(parent)
 	if panicStack != nil {
 		th.logPanic("overload: a throttle step panicked, and the throttle stopped limiting", panicVal, panicStack)
 	}
 	return r
 }
 
-func (th *Throttle) stepLocked(parent context.Context) (r Report, panicVal any, panicStack []byte) {
-	now := time.Now()
+func (th *Throttle) stepExecute(parent context.Context) (r Report, panicVal any, panicStack []byte) {
+	stepStart := time.Now()
+	th.obsMu.Lock()
+	defer th.obsMu.Unlock()
+
+	th.stepMu.Lock()
+	startGen := th.gen.Load()
+	if th.Mode() == ModeOff {
+		now := time.Now()
+		th.open(now, th.cfg.MaxLimit)
+		th.lastStepUnix.Store(now.UnixNano())
+		th.lastStepped.Store(th.elapsed())
+		rep := th.skipped(now)
+		th.stepMu.Unlock()
+		return rep, nil, nil
+	}
+	if th.stepped && time.Since(th.last) < th.cfg.Interval/2 {
+		rep := th.skipped(time.Now())
+		th.stepMu.Unlock()
+		return rep, nil, nil
+	}
+	th.stepMu.Unlock()
+
+	// Observe registry and Func signals outside stepMu so user callbacks
+	// calling SetMode or Close cannot deadlock.
+	var (
+		readings       []Reading
+		now            time.Time
+		ok             bool
+		tputVal        float64
+		hasTputSignal  bool
+		tputUnresolved bool
+		tputOverflowed bool
+		tputOverflow   float64
+		obsPanicked    bool
+	)
+	func() {
+		defer func() {
+			if v := recover(); v != nil {
+				obsPanicked = true
+				panicVal = v
+				th.stepMu.Lock()
+				r, panicStack = th.recoveredLocked(time.Now())
+				th.lastStepped.Store(th.elapsed())
+				th.stepMu.Unlock()
+			}
+		}()
+		if th.obsForget.Swap(false) {
+			th.obs.forget()
+		}
+		readCtx, cancel := context.WithTimeout(parent, th.cfg.Interval)
+		defer cancel()
+		readings, now, ok = th.obs.ObserveContext(readCtx, time.Time{})
+		if ok && th.tput != nil {
+			tputUnresolved = !th.obs.resolved(th.tput)
+			if th.tput.sel != nil && th.tput.sel.overflowFound {
+				tputOverflowed = true
+				tputOverflow = th.tput.sel.overflowVal
+			}
+			if v, valid := th.obs.eval(th.tput); valid {
+				tputVal, hasTputSignal = v, true
+			}
+		}
+	}()
+	if obsPanicked {
+		return r, panicVal, panicStack
+	}
+	if !ok {
+		th.stepMu.Lock()
+		rep := th.skipped(time.Now())
+		th.stepMu.Unlock()
+		return rep, nil, nil
+	}
+
 	th.stepMu.Lock()
 	defer th.stepMu.Unlock()
 	completedStep := false
@@ -879,34 +975,48 @@ func (th *Throttle) stepLocked(parent context.Context) (r Report, panicVal any, 
 		}
 	}()
 
-	if th.Mode() == ModeOff {
-		th.open(now, th.cfg.MaxLimit)
-		th.lastStepUnix.Store(now.UnixNano())
-		completedStep = true
-		return th.skipped(now), nil, nil
-	}
-	if th.stepped && now.Sub(th.last) < th.cfg.Interval/2 {
+	// Discard observation if a concurrent SetMode(ModeOff) or Close reset
+	// the controller while callbacks were executing.
+	if th.gen.Load() != startGen || th.Mode() == ModeOff {
+		th.obsForget.Store(true)
 		return th.skipped(now), nil, nil
 	}
 
-	readCtx, cancel := context.WithTimeout(parent, th.cfg.Interval)
-	defer cancel()
-	readings, ok := th.obs.ObserveContext(readCtx, now)
-	if !ok {
-		return th.skipped(now), nil, nil
+	// If a filtered throughput signal (such as HTTPThroughput or RPCThroughput)
+	// has a growing __overflow__ sibling, successes are being routed into
+	// overflow and excluded by error_type="". Mark the signal unresolved so
+	// direct Acquire/Wrap goodput takes over when available.
+	if tputOverflowed {
+		growing := tputOverflow > 0 && (!th.hasTputOverflow || tputOverflow != th.lastTputOverflow)
+		th.lastTputOverflow, th.hasTputOverflow = tputOverflow, true
+		if growing {
+			tputUnresolved = true
+			hasTputSignal = false
+		}
+	} else {
+		th.lastTputOverflow, th.hasTputOverflow = 0, false
 	}
 
 	r = Report{Time: now, Readings: slices.Clone(readings), Throughput: math.NaN(), Share: math.Inf(1)}
-	nonCritAdm, good, shed := th.counts()
+	// Read direct throttle counters alongside their own timestamp so slow
+	// Func or scalar callbacks between readAt and here never skew rates.
+	countsNow := time.Now()
+	nonCritAdm, good, shed, wouldShed := th.counts()
 	first := !th.stepped
 	dt := now.Sub(th.last).Seconds()
+	countsDT := countsNow.Sub(th.lastCountsAt).Seconds()
 	var directRate float64
-	if !first && dt > 0 {
-		r.Admitted = float64(nonCritAdm-th.lastNonCrit) / dt
-		r.Shed = float64(shed-th.shedSeen) / dt
-		directRate = float64(good-th.lastGoodput) / dt
+	if !first && countsDT > 0 {
+		r.Admitted = float64(nonCritAdm-th.lastNonCrit) / countsDT
+		if th.Mode() == ModeDryRun {
+			r.Shed = float64(wouldShed-th.lastWouldShedSeen) / countsDT
+		} else {
+			r.Shed = float64(shed-th.lastShedSeen) / countsDT
+		}
+		directRate = float64(good-th.lastGoodput) / countsDT
 	}
-	th.stepped, th.last, th.lastNonCrit, th.lastGoodput, th.shedSeen = true, now, nonCritAdm, good, shed
+	th.stepped, th.last, th.lastCountsAt = true, now, countsNow
+	th.lastNonCrit, th.lastGoodput, th.lastShedSeen, th.lastWouldShedSeen = nonCritAdm, good, shed, wouldShed
 
 	// Evaluate heuristics per bottleneck evidence group.
 	groups := th.stepScratch
@@ -979,9 +1089,9 @@ func (th *Throttle) stepLocked(parent context.Context) (r Report, panicVal any, 
 	completed := r.Admitted
 	hasTput := false
 	if th.tput != nil {
-		r.ThroughputUnresolved = !th.obs.resolved(th.tput)
-		if v, ok := th.obs.eval(th.tput); ok {
-			r.Throughput, completed, hasTput = v, v, true
+		r.ThroughputUnresolved = tputUnresolved
+		if hasTputSignal {
+			r.Throughput, completed, hasTput = tputVal, tputVal, true
 		}
 	}
 	if !hasTput && th.directUsed.Load() && !first {
@@ -1131,10 +1241,10 @@ func (th *Throttle) stepLocked(parent context.Context) (r Report, panicVal any, 
 	th.capacityBits.Store(math.Float64bits(th.capacity))
 	th.lastStepUnix.Store(now.UnixNano())
 	r.Limit = limit
-	if !first && dt > 0 {
-		r.Share = th.clients.step(dt, limit, th.lim.since(now))
+	if !first && countsDT > 0 {
+		r.Share = th.clients.step(countsDT, limit, th.lim.since(countsNow))
 	}
-	th.stepTime.Observe(time.Since(now).Seconds())
+	th.stepTime.Observe(time.Since(stepStart).Seconds())
 	completedStep = true
 	return r, nil, nil
 }
@@ -1149,21 +1259,18 @@ const (
 	panicLogInterval     = 10 * time.Second
 )
 
-// counts returns non-Critical admitted, direct goodput, and total shed (or
-// would-shed in ModeDryRun) counts since the throttle started.
-func (th *Throttle) counts() (nonCritAdm, good, shed uint64) {
+// counts returns non-Critical admitted, direct goodput, total shed, and
+// total would-shed counts since the throttle started.
+func (th *Throttle) counts() (nonCritAdm, good, shed, wouldShed uint64) {
 	nonCritAdm = th.admitted[priorityIndex(Low)].load() + th.admitted[priorityIndex(Normal)].load()
 	good = th.goodput.load()
-	src := &th.shed
-	if th.Mode() == ModeDryRun {
-		src = &th.wouldShed
-	}
-	for p := range src {
-		for i := range src[p] {
-			shed += src[p][i].load()
+	for p := range th.shed {
+		for i := range th.shed[p] {
+			shed += th.shed[p][i].load()
+			wouldShed += th.wouldShed[p][i].load()
 		}
 	}
-	return nonCritAdm, good, shed
+	return nonCritAdm, good, shed, wouldShed
 }
 
 // skipped returns the report of a step that did not evaluate heuristics.
@@ -1172,10 +1279,16 @@ func (th *Throttle) skipped(now time.Time) Report {
 		Time: now, Skipped: true, Blown: th.fuse.blown.Load(), Limit: th.Limit(),
 		Throughput: math.NaN(), Share: math.Float64frombits(th.clients.share.Load()),
 	}
-	if dt := now.Sub(th.last).Seconds(); dt > 0 {
-		nonCritAdm, _, shed := th.counts()
-		r.Admitted = float64(nonCritAdm-th.lastNonCrit) / dt
-		r.Shed = float64(shed-th.shedSeen) / dt
+	if th.stepped {
+		if dt := now.Sub(th.lastCountsAt).Seconds(); dt > 0 {
+			nonCritAdm, _, shed, wouldShed := th.counts()
+			r.Admitted = float64(nonCritAdm-th.lastNonCrit) / dt
+			if th.Mode() == ModeDryRun {
+				r.Shed = float64(wouldShed-th.lastWouldShedSeen) / dt
+			} else {
+				r.Shed = float64(shed-th.lastShedSeen) / dt
+			}
+		}
 	}
 	return r
 }
@@ -1201,7 +1314,16 @@ func (th *Throttle) claimPanicLog(nowNano int64) bool {
 	return false
 }
 
+func (th *Throttle) claimClassifyPanicLog(nowNano int64) bool {
+	last := th.lastClassifyPanicLog.Load()
+	if last == 0 || nowNano-last >= int64(panicLogInterval) {
+		return th.lastClassifyPanicLog.CompareAndSwap(last, nowNano)
+	}
+	return false
+}
+
 func (th *Throttle) logPanic(msg string, v any, stack []byte) {
+	defer func() { _ = recover() }()
 	logger := th.cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -1212,20 +1334,22 @@ func (th *Throttle) logPanic(msg string, v any, stack []byte) {
 // open stops limiting at limit and resets all overload history so a
 // restarted or recovered throttle starts clean. It runs under stepMu.
 func (th *Throttle) open(now time.Time, limit float64) {
+	th.gen.Add(1)
+	th.obsForget.Store(true)
 	th.ramp, th.easing, th.capacity, th.peak, th.hold = false, false, 0, 0, 0
 	th.healthySteps, th.ewmaRate, th.steps = 0, 0, 0
+	th.stepped, th.last, th.lastCountsAt = false, time.Time{}, time.Time{}
+	th.lastNonCrit, th.lastGoodput, th.lastShedSeen, th.lastWouldShedSeen = 0, 0, 0, 0
+	th.lastTputOverflow, th.hasTputOverflow = 0, false
 	clear(th.rates[:])
 	clear(th.admits[:])
 	clear(th.verdicts)
-	th.obs.forget()
 	th.fuse.reset()
 	th.hint(now)
 	th.capacityBits.Store(0)
-	th.clients.share.Store(math.Float64bits(math.Inf(1)))
+	th.clients.reset()
 	th.lastShed.Store(subClamped(th.lim.since(now), int64(th.cfg.Interval)+1))
-	if th.Limit() != limit {
-		th.setLimit(now, limit)
-	}
+	th.setLimit(now, limit)
 }
 
 // headroomOf returns how far a heuristic's value v is from its threshold

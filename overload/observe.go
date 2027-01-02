@@ -26,6 +26,7 @@ type observer struct {
 	nodes          []*node
 	all            []*node // every node compile made
 	now            time.Time
+	explicitNow    bool
 	readings       []Reading
 	pos, neg       []link.Bucket
 	accPos, accNeg []link.Bucket
@@ -64,11 +65,19 @@ type node struct {
 	num, den   *node
 	fn         func() (float64, bool)
 	seriesBase map[string]*seriesSnap
+	// absent and prevAbsent remember the created timestamp of previously seen
+	// series that disappeared (e.g. idle expiry or a temporary callback panic),
+	// rotated at maxAbsentSeries so memory stays bounded without permanently
+	// suppressing first-interval deltas of genuinely brand-new series.
+	absent     map[string]int64
+	prevAbsent map[string]int64
 	peakSeries int
 	gen        uint64
 	baseAt     time.Time
 	based      bool
 }
+
+const maxAbsentSeries = 4096
 
 // newObserver returns an observer of the heuristics hs in the metrics of
 // reg. Heuristics need distinct, non-empty names.
@@ -144,16 +153,27 @@ func (o *observer) forget() {
 		if len(n.seriesBase) > 0 {
 			clear(n.seriesBase)
 		}
+		if len(n.absent) > 0 {
+			clear(n.absent)
+		}
+		if len(n.prevAbsent) > 0 {
+			clear(n.prevAbsent)
+		}
 	}
 }
 
 // ObserveContext reads the registry bounded by ctx and returns the readings
-// of the heuristics in their order at now, plus ok reporting whether the
+// of the heuristics in their order, the observation timestamp (capturing
+// the post-wait read time when now is zero), and ok reporting whether the
 // registry read completed before ctx expired. The slice is reused by the
 // next call.
-func (o *observer) ObserveContext(ctx context.Context, now time.Time) ([]Reading, bool) {
+func (o *observer) ObserveContext(ctx context.Context, now time.Time) ([]Reading, time.Time, bool) {
 	if !o.reader.read(ctx) {
-		return nil, false
+		return nil, time.Time{}, false
+	}
+	o.explicitNow = !now.IsZero()
+	if now.IsZero() {
+		now = o.reader.readAt
 	}
 	o.now = now
 	for i, n := range o.nodes {
@@ -162,13 +182,7 @@ func (o *observer) ObserveContext(ctx context.Context, now time.Time) ([]Reading
 		r.Hot = r.Valid && r.Value > r.Threshold
 		r.Unresolved = !o.resolved(n)
 	}
-	return o.readings, true
-}
-
-// Observe is ObserveContext with context.Background().
-func (o *observer) Observe(now time.Time) []Reading {
-	rs, _ := o.ObserveContext(context.Background(), now)
-	return rs
+	return o.readings, now, true
 }
 
 // resolved reports whether the selectors of n were bound at the last
@@ -241,15 +255,19 @@ func (o *observer) eval(n *node) (float64, bool) {
 	if n.op == opGauge {
 		return finite(cur.value, found)
 	}
+	now := o.now
+	if !o.explicitNow && !sel.readAt.IsZero() {
+		now = sel.readAt
+	}
 	if !found {
-		n.clearBase(o.now)
+		n.clearBase(now)
 		return 0, false
 	}
 	if !n.based {
-		n.rebase(sel, o.now)
+		n.rebase(sel, now)
 		return 0, false
 	}
-	dt := o.now.Sub(n.baseAt).Seconds()
+	dt := now.Sub(n.baseAt).Seconds()
 	if dt <= 0 {
 		return 0, false
 	}
@@ -259,8 +277,13 @@ func (o *observer) eval(n *node) (float64, bool) {
 		var total float64
 		for i := range sel.seriesLen {
 			sd := &sel.series[i]
+			snap := n.seriesBase[string(sd.key)]
+			if snap == nil && n.wasAbsent(sd) {
+				n.recordSnap(sd, n.gen)
+				continue
+			}
 			d := sd.value
-			if snap := n.seriesBase[string(sd.key)]; snap != nil && snap.created == sd.created && sd.value >= snap.value {
+			if snap != nil && snap.created == sd.created && sd.value >= snap.value {
 				d = sd.value - snap.value
 			}
 			total += d
@@ -270,8 +293,13 @@ func (o *observer) eval(n *node) (float64, bool) {
 		var dcTotal, dsTotal float64
 		for i := range sel.seriesLen {
 			sd := &sel.series[i]
+			snap := n.seriesBase[string(sd.key)]
+			if snap == nil && n.wasAbsent(sd) {
+				n.recordSnap(sd, n.gen)
+				continue
+			}
 			dc, ds := sd.count, sd.sum
-			if snap := n.seriesBase[string(sd.key)]; snap != nil && snap.created == sd.created && sd.count >= snap.count {
+			if snap != nil && snap.created == sd.created && sd.count >= snap.count {
 				dc = sd.count - snap.count
 				ds = sd.sum - snap.sum
 			}
@@ -279,6 +307,7 @@ func (o *observer) eval(n *node) (float64, bool) {
 			dsTotal += ds
 		}
 		if dcTotal <= 0 || dcTotal < n.min {
+			n.pruneVanished(sel)
 			return 0, false
 		}
 		v = dsTotal / dcTotal
@@ -286,16 +315,18 @@ func (o *observer) eval(n *node) (float64, bool) {
 		if sel.seriesLen > 0 && sel.series[0].native {
 			var ok bool
 			if v, ok = o.nativeQuantileSeries(n, sel); !ok {
+				n.pruneVanished(sel)
 				return 0, false
 			}
 			break
 		}
 		var ok bool
 		if v, ok = o.classicQuantileSeries(n, sel); !ok {
+			n.pruneVanished(sel)
 			return 0, false
 		}
 	}
-	n.rebase(sel, o.now)
+	n.rebase(sel, now)
 	return finite(v, true)
 }
 
@@ -305,6 +336,11 @@ func (o *observer) classicQuantileSeries(n *node, sel *selector) (float64, bool)
 	for i := range sel.seriesLen {
 		sd := &sel.series[i]
 		if len(sd.les) < 2 || len(sd.counts) != len(sd.les) {
+			continue
+		}
+		snap := n.seriesBase[string(sd.key)]
+		if snap == nil && n.wasAbsent(sd) {
+			n.recordSnap(sd, n.gen)
 			continue
 		}
 		if les == nil {
@@ -319,7 +355,7 @@ func (o *observer) classicQuantileSeries(n *node, sel *selector) (float64, bool)
 		}
 		d := append(o.scratchOne[:0], sd.counts...)
 		o.scratchOne = d
-		if snap := n.seriesBase[string(sd.key)]; snap != nil && snap.created == sd.created && slices.Equal(sd.les, snap.les) {
+		if snap != nil && snap.created == sd.created && slices.Equal(sd.les, snap.les) {
 			for j := range d {
 				d[j] -= snap.counts[j]
 				if d[j] < 0 {
@@ -352,8 +388,65 @@ func finite(v float64, ok bool) (float64, bool) {
 	return v, true
 }
 
+func (n *node) markAbsent(k string, created int64) {
+	if n.absent == nil {
+		n.absent = map[string]int64{}
+	} else if len(n.absent) >= maxAbsentSeries {
+		n.prevAbsent = n.absent
+		n.absent = map[string]int64{}
+	}
+	n.absent[k] = created
+}
+
+func (n *node) wasAbsent(sd *seriesData) bool {
+	if len(n.absent) > 0 {
+		if created, ok := n.absent[string(sd.key)]; ok {
+			delete(n.absent, string(sd.key))
+			return created == sd.created
+		}
+	}
+	if len(n.prevAbsent) > 0 {
+		if created, ok := n.prevAbsent[string(sd.key)]; ok {
+			delete(n.prevAbsent, string(sd.key))
+			return created == sd.created
+		}
+	}
+	return false
+}
+
+// pruneVanished drops disappeared series from seriesBase when a window has
+// too few samples to advance baseAt, keeping seriesBase bounded without
+// disturbing active baselines.
+func (n *node) pruneVanished(sel *selector) {
+	if len(n.seriesBase) == 0 {
+		return
+	}
+	n.gen++
+	gen := n.gen
+	for i := range sel.seriesLen {
+		if snap := n.seriesBase[string(sel.series[i].key)]; snap != nil {
+			snap.gen = gen
+		}
+	}
+	for k, snap := range n.seriesBase {
+		if snap.gen != gen {
+			n.markAbsent(k, snap.created)
+			delete(n.seriesBase, k)
+		}
+	}
+	if n.peakSeries >= 64 && len(n.seriesBase) <= n.peakSeries/8 {
+		m := make(map[string]*seriesSnap, len(n.seriesBase))
+		maps.Copy(m, n.seriesBase)
+		n.seriesBase = m
+		n.peakSeries = len(m)
+	}
+}
+
 func (n *node) clearBase(now time.Time) {
 	if len(n.seriesBase) > 0 {
+		for k, snap := range n.seriesBase {
+			n.markAbsent(k, snap.created)
+		}
 		clear(n.seriesBase)
 		if n.peakSeries >= 64 {
 			n.seriesBase = map[string]*seriesSnap{}
@@ -363,34 +456,44 @@ func (n *node) clearBase(now time.Time) {
 	n.baseAt, n.based = now, true
 }
 
+func (n *node) recordSnap(sd *seriesData, gen uint64) {
+	if len(n.absent) > 0 {
+		delete(n.absent, string(sd.key))
+	}
+	if len(n.prevAbsent) > 0 {
+		delete(n.prevAbsent, string(sd.key))
+	}
+	snap := n.seriesBase[string(sd.key)]
+	if snap == nil {
+		snap = &seriesSnap{}
+		n.seriesBase[string(sd.key)] = snap
+	}
+	snap.created = sd.created
+	snap.gen = gen
+	snap.value = sd.value
+	snap.sum = sd.sum
+	snap.count = sd.count
+	snap.native = sd.native
+	snap.schema = sd.schema
+	snap.zt = sd.zt
+	snap.zero = sd.zero
+	if n.op == opQuantile {
+		snap.les = append(snap.les[:0], sd.les...)
+		snap.counts = append(snap.counts[:0], sd.counts...)
+		snap.pos = append(snap.pos[:0], sd.pos...)
+		snap.neg = append(snap.neg[:0], sd.neg...)
+	}
+}
+
 func (n *node) rebase(sel *selector, now time.Time) {
 	n.gen++
 	gen := n.gen
 	for i := range sel.seriesLen {
-		sd := &sel.series[i]
-		snap := n.seriesBase[string(sd.key)]
-		if snap == nil {
-			snap = &seriesSnap{}
-			n.seriesBase[string(sd.key)] = snap
-		}
-		snap.created = sd.created
-		snap.gen = gen
-		snap.value = sd.value
-		snap.sum = sd.sum
-		snap.count = sd.count
-		snap.native = sd.native
-		snap.schema = sd.schema
-		snap.zt = sd.zt
-		snap.zero = sd.zero
-		if n.op == opQuantile {
-			snap.les = append(snap.les[:0], sd.les...)
-			snap.counts = append(snap.counts[:0], sd.counts...)
-			snap.pos = append(snap.pos[:0], sd.pos...)
-			snap.neg = append(snap.neg[:0], sd.neg...)
-		}
+		n.recordSnap(&sel.series[i], gen)
 	}
 	for k, snap := range n.seriesBase {
 		if snap.gen != gen {
+			n.markAbsent(k, snap.created)
 			delete(n.seriesBase, k)
 		}
 	}

@@ -4,6 +4,7 @@
 package overload_test
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -78,7 +79,9 @@ func ExampleThrottle_Wrap() {
 		},
 	}))
 	defer throttle.Close()
-	// go throttle.Run(ctx)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go throttle.Run(ctx)
 
 	// Serve /metrics on a separate internal/admin listener, not the public mux.
 	adminMux := http.NewServeMux()
@@ -157,6 +160,9 @@ func ExampleSaturationHeuristics() {
 		Throughput: overload.HTTPThroughput(),
 	}))
 	defer throttle.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go throttle.Run(ctx)
 	ts := httptest.NewServer(throttle.Wrap(server.Wrap(work)))
 	defer ts.Close()
 

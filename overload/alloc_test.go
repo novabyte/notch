@@ -88,14 +88,22 @@ func TestAdmitAllocations(t *testing.T) {
 		})
 		h := r.th.Wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 		w := &statusWriter{h: http.Header{}}
-		// Use an open throttle to verify Wrap admitted path allocates 0.
+		checkMax := func(name string, maxAllocs float64, fn func()) {
+			t.Helper()
+			if n := testing.AllocsPerRun(1000, fn); n > maxAllocs {
+				t.Errorf("%s: %v allocations, want <= %v", name, n, maxAllocs)
+			}
+		}
+		// Wrap admitted allocates 1 wrapWriter per request (not pooled, preventing
+		// cross-request writes from leaked handler goroutines).
 		openRig := newRig(t, ThrottleConfig{})
 		openH := openRig.th.Wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 		req, _ := http.NewRequest("GET", "/", nil)
-		check("Wrap admitted", func() { openH.ServeHTTP(w, req) })
+		checkMax("Wrap admitted", 1, func() { openH.ServeHTTP(w, req) })
 		fhw := &flushHijackStatusWriter{statusWriter: statusWriter{h: http.Header{}}}
-		check("Wrap admitted Flusher+Hijacker", func() { openH.ServeHTTP(fhw, req) })
-		// Verify Wrap shed path allocates 0 across every protocol, Classify, and OPTIONS.
+		checkMax("Wrap admitted Flusher+Hijacker", 1, func() { openH.ServeHTTP(fhw, req) })
+		// Wrap shed allocates at most 1 packed backing array for response headers
+		// across every protocol (avoiding shared mutable global header slices).
 		for _, tc := range []struct {
 			name   string
 			method string
@@ -119,7 +127,7 @@ func TestAdmitAllocations(t *testing.T) {
 			for k, v := range tc.hdr {
 				rq.Header.Set(k, v)
 			}
-			check(tc.name, func() {
+			checkMax(tc.name, 1, func() {
 				clear(w.h)
 				h.ServeHTTP(w, rq)
 			})
@@ -149,6 +157,7 @@ func TestObserveAllocations(t *testing.T) {
 	wait := notch.Must(reg.Scope().Histogram("wait_seconds", "", notch.DefaultBuckets()))
 	workers := notch.Must(reg.Scope().IntGauge("workers", ""))
 	active := notch.Must(reg.Scope().IntGauge("http_server_active_requests", ""))
+	notch.Must(reg.Scope().GaugeFunc("scalar_probe", "", func(context.Context) float64 { return 1 }))
 	native := notch.Must(reg.Scope().Tagged(notch.Labels{"pool": "db"}).HistogramVec("queue_wait_seconds", "", []string{"queue"}, nil, notch.WithNativeMaxBuckets(4)))
 	nativeValues := []float64{1e-4, 0.003, 0.1, 2, 50, -1, 0}
 	observeNative := func() {
@@ -167,6 +176,7 @@ func TestObserveAllocations(t *testing.T) {
 		Heuristic{Name: "narrow", Signal: Quantile("queue_wait_seconds", 0.5).Where(notch.Labels{"pool": "db", "queue": "narrow"}), Threshold: 1},
 		Heuristic{Name: "native count", Signal: Rate("queue_wait_seconds_count"), Threshold: 1},
 		Heuristic{Name: "native le", Signal: Rate("queue_wait_seconds_bucket").Where(notch.Labels{"le": "+Inf"}), Threshold: 1},
+		Heuristic{Name: "scalar", Signal: Gauge("scalar_probe"), Threshold: 10},
 	)
 	o := notch.Must(newObserver(reg, hs...))
 	now := time.Now()

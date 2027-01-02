@@ -9,6 +9,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"time"
 	"unicode/utf8"
 
 	"github.com/novabyte/notch"
@@ -33,6 +34,7 @@ type registryReader struct {
 	series link.Series
 	active []*selector
 	num    []byte
+	readAt time.Time
 }
 
 // selectSignal shares one sample across signals with the same name and
@@ -65,7 +67,9 @@ func (o *registryReader) selectSignal(s Signal) *selector {
 // It returns false if ctx was canceled or expired before collection
 // completed.
 func (o *registryReader) read(ctx context.Context) bool {
+	o.readAt = time.Time{}
 	if len(o.sels) == 0 {
+		o.readAt = time.Now()
 		return true
 	}
 	if ctx.Err() != nil {
@@ -75,6 +79,9 @@ func (o *registryReader) read(ctx context.Context) bool {
 		s.cur = sample{}
 		s.seriesLen = 0
 		s.bound = false
+		s.readAt = time.Time{}
+		s.overflowFound = false
+		s.overflowVal = 0
 	}
 	defer func() {
 		o.series.LabelValues = nil
@@ -89,7 +96,13 @@ func (o *registryReader) read(ctx context.Context) bool {
 		}
 	}()
 	link.CollectNamed(ctx, o.reg, o.want, o, &o.family, &o.series)
-	return ctx.Err() == nil
+	if ctx.Err() != nil {
+		return false
+	}
+	if o.readAt.IsZero() {
+		o.readAt = time.Now()
+	}
+	return true
 }
 
 // A selector collects the values its name selects from the series that
@@ -99,6 +112,9 @@ type selector struct {
 	name                       string
 	where                      []labelPair
 	scalar, buckets, perSeries bool
+	trackOverflow              bool
+	overflowFound              bool
+	overflowVal                float64
 	cur                        sample
 	series                     []seriesData
 	seriesLen                  int
@@ -106,6 +122,7 @@ type selector struct {
 	labels                     []int
 	le                         int
 	bound                      bool
+	readAt                     time.Time
 }
 
 // seriesData holds one series's snapshot for per-series delta tracking,
@@ -181,10 +198,15 @@ func (s *selector) match(name string) role {
 
 // Family picks the selectors that read the family f. See link.Visitor.
 func (o *registryReader) Family(f *link.Family) {
+	now := time.Now()
+	if o.readAt.IsZero() {
+		o.readAt = now
+	}
 	o.active = o.active[:0]
 	for _, s := range o.sels {
 		if s.bind(f, &o.num) {
 			s.bound = true
+			s.readAt = now
 			o.active = append(o.active, s)
 		}
 	}
@@ -196,7 +218,47 @@ func (o *registryReader) Series(s *link.Series) {
 	for _, sel := range o.active {
 		if sel.matches(s.LabelValues) {
 			o.add(sel, s)
+		} else if sel.trackOverflow {
+			o.addOverflow(sel, s)
 		}
+	}
+}
+
+const overflowLabelValue = "__overflow__"
+
+func (o *registryReader) addOverflow(sel *selector, s *link.Series) {
+	overflowed := false
+	for i, j := range sel.labels {
+		if j < 0 || j >= len(s.LabelValues) {
+			return
+		}
+		v := s.LabelValues[j]
+		if v == overflowLabelValue {
+			overflowed = true
+			continue
+		}
+		if v != sel.where[i].value {
+			return
+		}
+	}
+	if !overflowed {
+		return
+	}
+	sel.overflowFound = true
+	switch sel.role {
+	case roleValue:
+		switch o.family.Kind {
+		case link.Counter:
+			sel.overflowVal += float64(s.Uint)
+		case link.IntGauge:
+			sel.overflowVal += float64(s.Int)
+		default:
+			sel.overflowVal += s.Float
+		}
+	case roleCount:
+		sel.overflowVal += float64(s.Count)
+	case roleSum:
+		sel.overflowVal += s.Sum
 	}
 }
 
@@ -283,7 +345,11 @@ func (o *registryReader) add(sel *selector, s *link.Series) {
 	}
 	sd := sel.nextSeries()
 	sd.key = appendSeriesKey(sd.key[:0], o.family.Name, s.LabelValues)
-	sd.created = int64(s.Created)
+	if o.family.Func {
+		sd.created = 0
+	} else {
+		sd.created = int64(s.Created)
+	}
 	sd.value = val
 	sd.native = false
 	sd.sum = 0

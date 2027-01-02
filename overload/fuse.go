@@ -4,13 +4,10 @@
 package overload
 
 import (
-	"fmt"
 	"math/bits"
 	"math/rand/v2"
 	"sync/atomic"
 	"time"
-
-	"github.com/novabyte/notch"
 )
 
 // defaultFusePolicy is the fixed fuse configuration used by Throttle: blow
@@ -23,40 +20,17 @@ var defaultFusePolicy = fusePolicy{
 
 // A fusePolicy says when a Throttle gives up cutting its limit: its fuse
 // blows at the step that makes Melts of the last Window steps melt it, and
-// heals Reset later. Each field picks its default when it's 0.
+// heals Reset later.
 type fusePolicy struct {
 	// Melts is how many of the last Window steps must melt the fuse for
-	// it to blow. Default Window - 1 (19), at least 1.
+	// it to blow (at least 1).
 	Melts int
 
-	// Window is how many of the last steps the fuse counts, at most 64.
-	// Default 20, or Melts if more.
+	// Window is how many of the last steps the fuse counts (1..64).
 	Window int
 
 	// Reset is how long a blown fuse holds the limit before it heals.
-	// Default 5s.
 	Reset time.Duration
-}
-
-func (p *fusePolicy) defaults() error {
-	if p.Window == 0 {
-		p.Window = max(20, p.Melts)
-	}
-	if p.Melts == 0 {
-		p.Melts = max(1, p.Window-1)
-	}
-	if p.Reset == 0 {
-		p.Reset = 5 * time.Second
-	}
-	switch {
-	case p.Window < 1 || p.Window > 64:
-		return fmt.Errorf("%w: overload Fuse.Window %d", notch.ErrInvalid, p.Window)
-	case p.Melts < 1 || p.Melts > p.Window:
-		return fmt.Errorf("%w: overload Fuse.Melts %d", notch.ErrInvalid, p.Melts)
-	case p.Reset < 0:
-		return fmt.Errorf("%w: overload Fuse.Reset %v", notch.ErrInvalid, p.Reset)
-	}
-	return nil
 }
 
 // A fuse remembers which of the last Window steps melted it, one bit each,

@@ -67,6 +67,8 @@ scope := reg.Scope()
 if err := collectors.RegisterGoRuntimeMetrics(scope, "/sched/latencies:seconds"); err != nil {
     return err
 }
+wait := notch.Must(scope.Histogram("worker_wait_seconds", "Time requests waited for a worker.", notch.DefaultBuckets()))
+inPool := notch.Must(scope.IntGauge("worker_requests", "Requests waiting for a worker or holding one."))
 server := notch.Must(httpmetrics.NewServer(scope, httpmetrics.ServerConfig{}))
 throttle := notch.Must(overload.NewThrottle(scope, overload.ThrottleConfig{
     Heuristics: overload.SaturationHeuristics(100*time.Millisecond, "worker_wait_seconds", "worker_requests"),
@@ -82,6 +84,8 @@ throttle := notch.Must(overload.NewThrottle(scope, overload.ThrottleConfig{
 }))
 defer throttle.Close()
 go throttle.Run(ctx)
+// Record wait and inPool around your bounded worker or DB pool; see overload/example_test.go.
+_, _ = wait, inPool
 handler := throttle.Wrap(server.Wrap(mux))
 ```
 

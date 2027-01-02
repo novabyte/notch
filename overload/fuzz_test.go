@@ -390,7 +390,15 @@ func (w *world) update(in *fuzzInput) {
 	if f.funcs != nil {
 		switch in.intn(3) {
 		case 0:
-			f.funcs[i] = valuePool[in.intn(len(valuePool))]
+			v := valuePool[in.intn(len(valuePool))]
+			// Keep CounterFunc values valid in textObserver parity checks;
+			// observer detects a temporarily omitted CounterFunc reappearing
+			// with the same link.Series.Created and re-baselines it, whereas
+			// textObserver cannot see Created in AppendText.
+			if f.kind == kindCounterFunc && (v < 0 || math.IsNaN(v)) {
+				v = 0
+			}
+			f.funcs[i] = v
 		default:
 			f.funcs[i] += float64(in.intn(10))
 		}

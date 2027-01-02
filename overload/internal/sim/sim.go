@@ -195,9 +195,15 @@ func Run(cfg Config) ([]Result, error) {
 		return nil, fmt.Errorf("%w: sim requires at least one phase", notch.ErrInvalid)
 	}
 	for i, p := range cfg.Phases {
-		if p.Duration <= 0 || p.Rate < 0 || p.Service < 0 || p.Heavy < 0 || p.BotRate < 0 ||
-			p.SlowShare < 0 || p.SlowShare >= 1 || p.LowShare < 0 || p.LowShare > 1 ||
-			p.RetryProb < 0 || p.RetryProb > 1 || p.RetryDelay < 0 ||
+		if p.Duration <= 0 ||
+			!(p.Rate >= 0 && !math.IsInf(p.Rate, 0)) ||
+			p.Service < 0 || !(p.Heavy >= 0 && !math.IsInf(p.Heavy, 0)) || p.SlowFor < 0 ||
+			p.Clients < 0 || p.Bots < 0 ||
+			!(p.BotRate >= 0 && !math.IsInf(p.BotRate, 0)) ||
+			!(p.SlowShare >= 0 && p.SlowShare < 1) ||
+			!(p.LowShare >= 0 && p.LowShare <= 1) ||
+			!(p.RetryProb >= 0 && p.RetryProb <= 1) ||
+			p.RetryDelay < 0 ||
 			p.BotRate > 0 && p.Bots < 1 {
 			return nil, fmt.Errorf("%w: sim invalid phase %d (%q)", notch.ErrInvalid, i, p.Name)
 		}
@@ -212,7 +218,7 @@ func Run(cfg Config) ([]Result, error) {
 		buckets, opts = nil, append(opts, notch.WithNativeBuckets())
 	}
 	scope := reg.Scope()
-	lat, err := scope.Histogram("http_server_request_duration_seconds", "Request latency.", buckets, opts...)
+	lat, err := scope.HistogramVec("http_server_request_duration_seconds", "Request latency.", []string{"error_type"}, buckets, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -318,7 +324,7 @@ func Run(cfg Config) ([]Result, error) {
 		active.Add(-1)
 		pooled.Add(-1)
 		d := w.done - w.req.arrival
-		lat.Observe(d.Seconds())
+		lat.With("").Observe(d.Seconds())
 		if d > cfg.Timeout {
 			w.req.lease.DoneError()
 		} else {
@@ -365,7 +371,7 @@ func Run(cfg Config) ([]Result, error) {
 			if r.kind != slow && t-r.arrival > cfg.Timeout {
 				active.Add(-1)
 				pooled.Add(-1)
-				lat.Observe((t - r.arrival).Seconds())
+				lat.With("timeout").Observe((t - r.arrival).Seconds())
 				r.lease.DoneError()
 				if r.kind == legit {
 					stats[phaseAt(r.arrival)].timedOut++

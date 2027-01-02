@@ -191,8 +191,8 @@ func TestRetryHints(t *testing.T) {
 			t.Helper()
 			hints := r.th.hints.Load()
 			for i := range hintVariants {
-				if hints.seconds[i][0] != secs[i] || hints.millis[i][0] != millis[i] {
-					t.Fatalf("%s: variant %d: %v, %v, want %v, %v", name, i, hints.seconds[i][0], hints.millis[i][0], secs[i], millis[i])
+				if hints.seconds[i] != secs[i] || hints.millis[i] != millis[i] {
+					t.Fatalf("%s: variant %d: %v, %v, want %v, %v", name, i, hints.seconds[i], hints.millis[i], secs[i], millis[i])
 				}
 			}
 		}
@@ -230,43 +230,57 @@ func TestRetryHints(t *testing.T) {
 	})
 }
 
-// TestWrapOptions checks that CORS preflight OPTIONS are admitted as Critical
-// when Classify is nil, plain OPTIONS are not exempted, and Classify always
-// controls OPTIONS priority when configured.
+// TestWrapOptions checks that OPTIONS requests (including those carrying
+// untrusted CORS preflight headers) default to Normal when Classify is nil
+// and cannot bypass overload limits unless Classify explicitly marks them
+// Critical.
 func TestWrapOptions(t *testing.T) {
 	r := newRig(t, ThrottleConfig{MinLimit: 1e-9, MaxLimit: 1e-9})
 	h := r.th.Wrap(http.NotFoundHandler())
-	for range 10 {
-		w := httptest.NewRecorder()
-		req := httptest.NewRequest("OPTIONS", "/work", nil)
-		req.Header.Set("Origin", "https://app.example")
-		req.Header.Set("Access-Control-Request-Method", "POST")
-		h.ServeHTTP(w, req)
-		if w.Code != http.StatusNotFound {
-			t.Fatalf("CORS preflight OPTIONS answered %d, want 404", w.Code)
-		}
-	}
-	if n := r.th.admitted[priorityIndex(Critical)].load(); n != 10 {
-		t.Errorf("%d Critical requests admitted, want 10", n)
-	}
+	// Exhaust the initial burst token first, then verify CORS preflight OPTIONS is shed.
+	w0 := httptest.NewRecorder()
+	h.ServeHTTP(w0, httptest.NewRequest("GET", "/work", nil))
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest("OPTIONS", "/work", nil))
+	req := httptest.NewRequest("OPTIONS", "/work", nil)
+	req.Header.Set("Origin", "https://app.example")
+	req.Header.Set("Access-Control-Request-Method", "POST")
+	h.ServeHTTP(w, req)
 	if w.Code != http.StatusServiceUnavailable {
-		t.Fatalf("plain OPTIONS without preflight headers answered %d, want 503", w.Code)
+		t.Fatalf("CORS preflight OPTIONS with nil Classify answered %d, want 503", w.Code)
+	}
+	if n := r.th.admitted[priorityIndex(Critical)].load(); n != 0 {
+		t.Errorf("%d Critical requests admitted, want 0", n)
+	}
+	// Mutating shed header slice in place must not corrupt subsequent shed responses.
+	if ct := w.Header()["Content-Type"]; len(ct) > 0 {
+		ct[0] = "mutated/type"
+	}
+	if ra := w.Header()["Retry-After"]; len(ra) > 0 {
+		ra[0] = "999999"
+	}
+	wNext := httptest.NewRecorder()
+	h.ServeHTTP(wNext, httptest.NewRequest("GET", "/work", nil))
+	if got := wNext.Header().Get("Content-Type"); got != plainTypeVal {
+		t.Fatalf("subsequent shed Content-Type = %q, want %q", got, plainTypeVal)
+	}
+	if got := wNext.Header().Get("Retry-After"); got == "999999" {
+		t.Fatalf("subsequent shed Retry-After corrupted to %q", got)
 	}
 
 	r2 := newRig(t, ThrottleConfig{
 		MinLimit: 1e-9, MaxLimit: 1e-9,
-		Classify: func(*http.Request) Request { return Request{Priority: Low} },
+		Classify: func(req *http.Request) Request {
+			if req.Method == http.MethodOptions {
+				return Request{Priority: Critical}
+			}
+			return Request{Priority: Low}
+		},
 	})
 	h2 := r2.th.Wrap(http.NotFoundHandler())
-	req := httptest.NewRequest("OPTIONS", "/work", nil)
-	req.Header.Set("Origin", "https://app.example")
-	req.Header.Set("Access-Control-Request-Method", "POST")
 	w2 := httptest.NewRecorder()
 	h2.ServeHTTP(w2, req)
-	if w2.Code != http.StatusServiceUnavailable {
-		t.Fatalf("OPTIONS with Classify=Low answered %d, want 503", w2.Code)
+	if w2.Code != http.StatusNotFound {
+		t.Fatalf("OPTIONS with explicit Critical Classify answered %d, want 404", w2.Code)
 	}
 }
 
@@ -397,23 +411,40 @@ func TestWrapDirectGoodputExcludes5xxAndPanics(t *testing.T) {
 
 func TestWrapClassifyPanicHEADUntrustedMediaAndGRPCErrorGoodput(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		// 1. Classify panic fails open instead of crashing the request.
+		// 1. Classify panic degrades to a Normal anonymous request (never
+		// bypassing MaxInFlight or rate limits) without crashing the request.
 		th := notch.Must(NewThrottle(nil, ThrottleConfig{
-			MaxLimit: 1,
-			Logger:   slog.New(slog.DiscardHandler),
-			Classify: func(*http.Request) Request { panic("classify-boom") },
+			MaxLimit:    100,
+			MaxInFlight: 1,
+			Logger:      slog.New(slog.DiscardHandler),
+			Classify:    func(*http.Request) Request { panic("classify-boom") },
 		}))
-		called := 0
+		time.Sleep(time.Second)
+		entered := make(chan struct{})
+		release := make(chan struct{})
 		h := th.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			called++
+			close(entered)
+			<-release
 			w.WriteHeader(http.StatusOK)
 		}))
-		for range 5 {
-			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+			if rec.Code != http.StatusOK {
+				t.Errorf("first request after Classify panic got %d, want 200", rec.Code)
+			}
+		}()
+		<-entered
+		// A second concurrent request must still be rejected by MaxInFlight=1.
+		rec2 := httptest.NewRecorder()
+		h.ServeHTTP(rec2, httptest.NewRequest("GET", "/", nil))
+		if rec2.Code != http.StatusServiceUnavailable {
+			t.Errorf("second concurrent request during Classify panic got %d, want 503 (MaxInFlight enforced)", rec2.Code)
 		}
-		if called != 5 {
-			t.Errorf("Classify panic admitted %d/5, want 5 (fail open)", called)
-		}
+		close(release)
+		<-done
 
 		// 2. HEAD shed omits body; untrusted Content-Type falls back to canonical media;
 		// nil r.URL and empty Connect-Protocol-Version slice do not panic or misclassify.
@@ -441,13 +472,17 @@ func TestWrapClassifyPanicHEADUntrustedMediaAndGRPCErrorGoodput(t *testing.T) {
 			t.Errorf("empty Connect-Protocol-Version slice got Content-Type %q, want text/plain", rec.Header().Get("Content-Type"))
 		}
 
-		// 3. HTTP 200 with gRPC server error status (13 INTERNAL) is excluded from goodput.
+		// 3. HTTP 200 with gRPC server error status (canonical Grpc-Status or
+		// lowercase Trailer:grpc-status) is excluded from direct goodput.
 		th2 := notch.Must(NewThrottle(nil, ThrottleConfig{}))
 		th2.Step()
 		gh := th2.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/fail" {
+			switch r.URL.Path {
+			case "/fail":
 				w.Header().Set("Grpc-Status", "13")
-			} else {
+			case "/fail-trailer":
+				w.Header().Set(http.TrailerPrefix+"grpc-status", "14")
+			default:
 				w.Header().Set("Grpc-Status", "0")
 			}
 			w.WriteHeader(http.StatusOK)
@@ -455,10 +490,11 @@ func TestWrapClassifyPanicHEADUntrustedMediaAndGRPCErrorGoodput(t *testing.T) {
 		for range 4 {
 			gh.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/ok", nil))
 			gh.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/fail", nil))
+			gh.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/fail-trailer", nil))
 		}
 		time.Sleep(time.Second)
 		if rep := th2.Step(); rep.Throughput != 4 {
-			t.Errorf("gRPC goodput = %v, want 4 (excluding Grpc-Status=13)", rep.Throughput)
+			t.Errorf("gRPC goodput = %v, want 4 (excluding Grpc-Status=13 and Trailer:grpc-status=14)", rep.Throughput)
 		}
 	})
 }

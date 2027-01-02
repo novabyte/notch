@@ -54,9 +54,14 @@ func (o *observer) nativeQuantileSeries(n *node, sel *selector) (float64, bool) 
 		if !sd.native {
 			continue
 		}
+		snap := n.seriesBase[string(sd.key)]
+		if snap == nil && n.wasAbsent(sd) {
+			n.recordSnap(sd, n.gen)
+			continue
+		}
 		schema, zt, zero, count, sum := sd.schema, sd.zt, sd.zero, sd.count, sd.sum
 		pos, neg := sd.pos, sd.neg
-		if snap := n.seriesBase[string(sd.key)]; snap != nil && snap.native && snap.created == sd.created {
+		if snap != nil && snap.native && snap.created == sd.created {
 			for snap.schema > sd.schema {
 				snap.pos, snap.neg = link.Downscale(snap.pos), link.Downscale(snap.neg)
 				snap.schema--

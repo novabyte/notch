@@ -10,6 +10,8 @@ import (
 	"log/slog"
 	"math"
 	"math/bits"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/novabyte/notch"
 	"github.com/novabyte/notch/notchtest"
+	"github.com/novabyte/notch/rpcmetrics"
 )
 
 // A rig drives a throttle in virtual time, recording the latency of the
@@ -1186,14 +1189,7 @@ func TestThrottleFailOpen(t *testing.T) {
 			}
 			boom = true
 			time.Sleep(time.Second)
-			var logged any
-			func() {
-				defer func() { logged = recover() }()
-				r.th.Step()
-			}()
-			if logged != "logger-boom" {
-				t.Fatalf("recovered %v, want logger-boom", logged)
-			}
+			r.th.Step()
 			if !math.IsInf(r.th.Limit(), 1) {
 				t.Errorf("limit after panicking logger = %v, want +Inf", r.th.Limit())
 			}
@@ -1374,21 +1370,181 @@ func TestThrottleDoublePanicAndFiniteMaxLimitFailOpen(t *testing.T) {
 				Signal:    Func(func() (float64, bool) { panic("signal-boom") }),
 				Threshold: 1,
 			}},
+			Classify: func(*http.Request) Request { panic("classify-boom") },
 		}))
 		defer th.Close()
-		// Double panic (Func + Logger) must not deadlock stepMu and must fail fully open.
-		func() {
-			defer func() { _ = recover() }()
-			th.Step()
-		}()
+		// Double panic (Func + Logger) must not escape Step, Run, or Wrap and must fail fully open.
+		th.Step()
 		if !math.IsInf(th.Limit(), 1) {
 			t.Errorf("limit after panic with finite MaxLimit = %v, want +Inf (fail open)", th.Limit())
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		runDone := make(chan struct{})
+		go func() {
+			defer close(runDone)
+			th.Run(ctx)
+		}()
+		time.Sleep(300 * time.Millisecond)
+		cancel()
+		<-runDone
+		time.Sleep(time.Second)
+
+		// Classify panic + panicking Logger in Wrap must not crash and must admit under normal limits.
+		served := false
+		h := th.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			served = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		if !served || rec.Code != http.StatusOK {
+			t.Fatalf("Wrap with panicking Classify + Logger: served=%v code=%d, want true/200", served, rec.Code)
 		}
 		// stepMu must be unlocked so SetMode/Close do not deadlock.
 		th.SetMode(ModeOff)
 		if th.Mode() != ModeOff {
 			t.Fatalf("SetMode after double panic failed: %v", th.Mode())
 		}
+	})
+}
+
+func TestThrottleOverflowFallbackModeOffFairResetAndSlowFuncClock(t *testing.T) {
+	t.Run("ThroughputOverflowFallsBackToDirectGoodput", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			reg := notch.NewRegistry()
+			// Cap the HTTP duration histogram at 1 series so additional routes land in __overflow__.
+			h := notch.Must(reg.Scope().HistogramVec(
+				"http_server_request_duration_seconds", "Duration.",
+				[]string{"route", "error_type"}, []float64{1}, notch.WithMaxSeries(1),
+			))
+			th := notch.Must(NewThrottle(reg.Scope(), ThrottleConfig{
+				Interval:   time.Second,
+				Throughput: HTTPThroughput(),
+			}))
+			defer th.Close()
+
+			// Step 1: prime with one healthy series.
+			h.With("/a", "").Observe(0.01)
+			l, dec := th.Acquire(Request{})
+			if !dec.Admitted {
+				t.Fatal("initial Acquire shed")
+			}
+			l.Done()
+			th.Step()
+
+			// Step 2: overflow the histogram with new routes while completing 5 direct leases.
+			time.Sleep(time.Second)
+			for i := range 5 {
+				h.With("/overflow-"+strconv.Itoa(i), "").Observe(0.01)
+				l, dec := th.Acquire(Request{})
+				if !dec.Admitted {
+					t.Fatal("Acquire shed")
+				}
+				l.Done()
+			}
+			rep := th.Step()
+			if !rep.ThroughputUnresolved {
+				t.Fatalf("ThroughputUnresolved = false when histogram overflow grew, want true")
+			}
+			if rep.Throughput < 4.5 || rep.Throughput > 5.5 {
+				t.Fatalf("Throughput = %v, want ~5 from direct goodput fallback", rep.Throughput)
+			}
+		})
+	})
+
+	t.Run("ModeOffResetsFairShareState", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := newRig(t, ThrottleConfig{MaxLimit: 100})
+			r.run(t, 500, 100, 0.2)
+			for range 20 {
+				r.th.Admit(Request{Key: "heavy"})
+			}
+			if r.th.clients.n.Load() == 0 {
+				t.Fatal("expected tracked client before ModeOff")
+			}
+			r.th.SetMode(ModeOff)
+			if got := r.th.clients.n.Load(); got != 0 {
+				t.Fatalf("clients.n after ModeOff = %d, want 0", got)
+			}
+			if !math.IsInf(math.Float64frombits(r.th.clients.share.Load()), 1) {
+				t.Fatal("clients.share after ModeOff not +Inf")
+			}
+		})
+	})
+
+	t.Run("SlowFuncCallbackDoesNotSkewDirectGoodput", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			reg := notch.NewRegistry()
+			call := 0
+			th := notch.Must(NewThrottle(reg.Scope(), ThrottleConfig{
+				Interval: 250 * time.Millisecond,
+				Heuristics: []Heuristic{{
+					Name: "slow_probe",
+					Signal: Func(func() (float64, bool) {
+						call++
+						if call == 2 {
+							time.Sleep(250 * time.Millisecond)
+						}
+						return 0, true
+					}),
+					Threshold: 1,
+				}},
+			}))
+			defer th.Close()
+			th.Step()
+			// Complete 50 requests over 250ms, then Step (which sleeps 250ms in Func = 500ms total elapsed).
+			time.Sleep(250 * time.Millisecond)
+			for range 50 {
+				l, dec := th.Acquire(Request{})
+				if dec.Admitted {
+					l.Done()
+				}
+			}
+			rep := th.Step()
+			// Elapsed between counter snapshots is 500ms (250ms + 250ms Func sleep), so 50 / 0.5s = 100 RPS,
+			// NOT 50 / 0.25s = 200 RPS.
+			if rep.Throughput < 90 || rep.Throughput > 110 {
+				t.Fatalf("direct goodput skewed by slow Func: got %v, want ~100", rep.Throughput)
+			}
+		})
+	})
+
+	t.Run("SlowMiddleScalarFuncDoesNotSkewLaterRegistryRate", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			reg := notch.NewRegistry()
+			// Alphabetical order: a_fast < m_slow < z_counter_total.
+			aFast := notch.Must(reg.Scope().Gauge("a_fast", ""))
+			aFast.Set(1)
+			zCtr := notch.Must(reg.Scope().Counter("z_counter_total", ""))
+			calls := 0
+			notch.Must(reg.Scope().GaugeFunc("m_slow", "", func(context.Context) float64 {
+				calls++
+				if calls == 2 {
+					time.Sleep(250 * time.Millisecond)
+					// Work arrives during the slow callback before z_counter_total is visited.
+					zCtr.Add(25)
+				}
+				return 0
+			}))
+			th := notch.Must(NewThrottle(reg.Scope(), ThrottleConfig{
+				Interval: 500 * time.Millisecond,
+				Heuristics: []Heuristic{
+					{Name: "fast", Signal: Gauge("a_fast"), Threshold: 10},
+					{Name: "slow", Signal: Gauge("m_slow"), Threshold: 10},
+				},
+				Throughput: Rate("z_counter_total"),
+			}))
+			defer th.Close()
+			th.Step()
+			time.Sleep(500 * time.Millisecond)
+			zCtr.Add(50)
+			// Total elapsed before z_counter_total is visited: 500ms + 250ms = 750ms; 75 completions = 100 RPS
+			// (without per-selector timestamps, 75 / 0.5s would be skewed to 150 RPS).
+			rep := th.Step()
+			if rep.Throughput < 95 || rep.Throughput > 105 {
+				t.Fatalf("registry throughput skewed by earlier slow GaugeFunc: got %v, want ~100", rep.Throughput)
+			}
+		})
 	})
 }
 
@@ -1428,18 +1584,27 @@ func TestThrottleFairShareDoesNotStarveLow(t *testing.T) {
 }
 
 func TestRPCThroughput(t *testing.T) {
-	// RPCThroughput selects rpc_server_duration_seconds_count{error_type=""}.
+	// Cross-package integration: RPCThroughput() with real rpcmetrics.Server
+	// counts ok and client-error codes (not_found, invalid_argument) as goodput
+	// while excluding server-fault codes (internal, unavailable, panic).
 	reg := notch.NewRegistry()
-	hv := notch.Must(reg.Scope().HistogramVec("rpc_server_duration_seconds", "", []string{"error_type"}, []float64{0.1, 1}))
-	obs := notch.Must(newObserver(reg, Heuristic{Name: "tp", Signal: RPCThroughput(), Threshold: 1}))
+	srv := notch.Must(rpcmetrics.NewServer(reg.Scope(), rpcmetrics.Config{System: rpcmetrics.SystemGRPC}))
+	obs := notch.Must(newObserver(reg, Heuristic{Name: "tp", Signal: RPCThroughput().In(srv.Scope()), Threshold: 1}))
 	t0 := time.Unix(1_700_000_000, 0)
+	c := srv.Start("/acme.v1.S/M")
+	c.End(t.Context(), rpcmetrics.CodeOK)
 	obs.Observe(t0)
-	hv.With("").Observe(0.05)
-	hv.With("").Observe(0.05)
-	hv.With("INTERNAL").Observe(0.05)
+
+	for _, code := range []string{rpcmetrics.CodeOK, "NOT_FOUND", "INVALID_ARGUMENT", "INTERNAL", "UNAVAILABLE"} {
+		call := srv.Start("/acme.v1.S/M")
+		call.End(t.Context(), code)
+	}
+	pcall := srv.Start("/acme.v1.S/M")
+	pcall.EndPanic(t.Context())
+
 	rs := obs.Observe(t0.Add(time.Second))
-	if !rs[0].Valid || rs[0].Value != 2 {
-		t.Errorf("RPCThroughput = %+v, want 2 (excluding INTERNAL error_type)", rs[0])
+	if !rs[0].Valid || rs[0].Value != 3 {
+		t.Errorf("RPCThroughput = %+v, want 3 (ok + not_found + invalid_argument, excluding internal/unavailable/panic)", rs[0])
 	}
 }
 
@@ -1491,6 +1656,135 @@ func TestDrainingQueueDoesNotOvercut(t *testing.T) {
 		rep = th.Step()
 		if !near(rep.Limit, 140) {
 			t.Fatalf("capacity collapse limit = %v, want ~140", rep.Limit)
+		}
+	})
+}
+
+func TestThrottleModeSwitchNoUnderflowAndSkippedBeforeFirstStep(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg := notch.NewRegistry()
+		th := notch.Must(NewThrottle(reg.Scope(), ThrottleConfig{
+			Mode:     ModeOff,
+			MaxLimit: 10,
+			Interval: 250 * time.Millisecond,
+		}))
+		defer th.Close()
+
+		// Skipped report before any completed step must report zero rates.
+		th.Admit(Request{})
+		rep := th.Step()
+		if !rep.Skipped || rep.Admitted != 0 || rep.Shed != 0 {
+			t.Fatalf("ModeOff skipped report before first step = %+v, want Skipped=true Admitted=0 Shed=0", rep)
+		}
+
+		// Accumulate would-shed counts in ModeDryRun, then switch live to ModeEnforce.
+		th.SetMode(ModeDryRun)
+		th.Step() // baseline
+		time.Sleep(250 * time.Millisecond)
+		for range 50 {
+			th.Admit(Request{})
+		}
+		repDry := th.Step()
+		if repDry.Shed <= 0 || repDry.Shed > 1e6 {
+			t.Fatalf("dry-run rep.Shed = %v, want small positive rate", repDry.Shed)
+		}
+
+		// Switch live to ModeEnforce with zero new sheds: must NOT uint64-underflow.
+		th.SetMode(ModeEnforce)
+		time.Sleep(250 * time.Millisecond)
+		repEnf := th.Step()
+		if repEnf.Shed != 0 {
+			t.Fatalf("enforce after dry-run idle rep.Shed = %v, want 0 (no underflow)", repEnf.Shed)
+		}
+
+		// Accumulate real sheds in ModeEnforce, then switch back to ModeDryRun.
+		for range 50 {
+			th.Admit(Request{})
+		}
+		time.Sleep(250 * time.Millisecond)
+		repEnf2 := th.Step()
+		if repEnf2.Shed <= 0 || repEnf2.Shed > 1e6 {
+			t.Fatalf("enforce rep.Shed = %v, want small positive rate", repEnf2.Shed)
+		}
+		th.SetMode(ModeDryRun)
+		time.Sleep(250 * time.Millisecond)
+		repDry2 := th.Step()
+		if repDry2.Shed != 0 {
+			t.Fatalf("dry-run after enforce idle rep.Shed = %v, want 0 (no underflow)", repDry2.Shed)
+		}
+	})
+}
+
+func TestThrottleReentrantCallbackSetModeAndClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg := notch.NewRegistry()
+		var th *Throttle
+		action := 0
+		th = notch.Must(NewThrottle(reg.Scope(), ThrottleConfig{
+			MaxLimit: 100,
+			Interval: 250 * time.Millisecond,
+			Heuristics: []Heuristic{{
+				Name: "reentrant",
+				Signal: Func(func() (float64, bool) {
+					switch action {
+					case 1:
+						th.SetMode(ModeOff)
+					case 2:
+						th.Close()
+					}
+					return 2, true
+				}),
+				Threshold: 1,
+			}},
+		}))
+		defer th.Close()
+
+		// Reentrant SetMode(ModeOff) from Func signal must not deadlock and must
+		// keep the throttle open.
+		action = 1
+		rep := th.Step()
+		if !rep.Skipped || th.Mode() != ModeOff {
+			t.Fatalf("reentrant SetMode(ModeOff): rep=%+v mode=%v", rep, th.Mode())
+		}
+
+		// Reentrant Close() from Func signal must not deadlock.
+		th.SetMode(ModeEnforce)
+		action = 2
+		time.Sleep(250 * time.Millisecond)
+		rep2 := th.Step()
+		if !rep2.Skipped || th.Limit() != 100 {
+			t.Fatalf("reentrant Close(): rep=%+v limit=%v, want Skipped=true limit=100", rep2, th.Limit())
+		}
+	})
+}
+
+func TestThrottleCriticalExcludedFromDirectGoodput(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg := notch.NewRegistry()
+		th := notch.Must(NewThrottle(reg.Scope(), ThrottleConfig{
+			Interval: 250 * time.Millisecond,
+		}))
+		defer th.Close()
+
+		th.Step()
+		time.Sleep(250 * time.Millisecond)
+		for range 100 {
+			lease, dec := th.Acquire(Request{Priority: Critical})
+			if !dec.Admitted {
+				t.Fatal("Critical request rejected")
+			}
+			lease.Done()
+		}
+		for range 10 {
+			lease, dec := th.Acquire(Request{Priority: Normal})
+			if !dec.Admitted {
+				t.Fatal("Normal request rejected")
+			}
+			lease.Done()
+		}
+		rep := th.Step()
+		if !near(rep.Throughput, 40) {
+			t.Errorf("direct goodput = %v, want ~40 (10 Normal/0.25s, excluding 100 Critical)", rep.Throughput)
 		}
 	})
 }

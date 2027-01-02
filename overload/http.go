@@ -14,24 +14,27 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/novabyte/notch/internal/link"
+)
+
+const (
+	plainTypeVal               = "text/plain; charset=utf-8"
+	jsonTypeVal                = "application/json"
+	connCloseVal               = "close"
+	statusUnavailableVal       = "14"
+	statusResourceExhaustedVal = "8"
+	messageOverloadedVal       = "overloaded"
+	messageRateLimitedVal      = "rate limited"
+
+	grpcDefaultVal        = "application/grpc"
+	grpcWebDefaultVal     = "application/grpc-web"
+	grpcWebTextDefaultVal = "application/grpc-web-text"
+	connectDefaultVal     = "application/connect+proto"
 )
 
 var (
-	plainTypeVal               = []string{"text/plain; charset=utf-8"}
-	jsonTypeVal                = []string{"application/json"}
-	connCloseVal               = []string{"close"}
-	statusUnavailableVal       = []string{"14"}
-	statusResourceExhaustedVal = []string{"8"}
-	messageOverloadedVal       = []string{"overloaded"}
-	messageRateLimitedVal      = []string{"rate limited"}
-
-	grpcDefaultVal        = []string{"application/grpc"}
-	grpcWebDefaultVal     = []string{"application/grpc-web"}
-	grpcWebTextDefaultVal = []string{"application/grpc-web-text"}
-	connectDefaultVal     = []string{"application/connect+proto"}
-
 	plainBody             = []byte("overloaded\n")
 	plainRateLimitedBody  = []byte("rate limited\n")
 	connectUnaryBody      = []byte(`{"code":"unavailable","message":"overloaded"}`)
@@ -41,33 +44,33 @@ var (
 )
 
 // echoTypes are the canonical Content-Type header values of the gRPC,
-// gRPC-Web and Connect streaming codecs, stored as 1-element slices so
-// shed responses assign them without allocating.
-var echoTypes = [][1]string{
-	{"application/grpc"},
-	{"application/grpc+proto"},
-	{"application/grpc+json"},
-	{"application/grpc-web"},
-	{"application/grpc-web+proto"},
-	{"application/grpc-web+json"},
-	{"application/grpc-web-text"},
-	{"application/grpc-web-text+proto"},
-	{"application/connect+proto"},
-	{"application/connect+json"},
+// gRPC-Web and Connect streaming codecs so untrusted headers are never
+// echoed verbatim.
+var echoTypes = [...]string{
+	"application/grpc",
+	"application/grpc+proto",
+	"application/grpc+json",
+	"application/grpc-web",
+	"application/grpc-web+proto",
+	"application/grpc-web+json",
+	"application/grpc-web-text",
+	"application/grpc-web-text+proto",
+	"application/connect+proto",
+	"application/connect+json",
 }
 
-// normalizedMediaVal returns a preallocated Content-Type header slice for a
-// known gRPC, gRPC-Web or Connect streaming codec (0 allocations), or
-// fallback for unknown codecs so untrusted headers are never echoed.
-func normalizedMediaVal(media string, fallback []string) []string {
-	for i := range echoTypes {
-		if echoTypes[i][0] == media {
-			return echoTypes[i][:]
+// normalizedMedia returns a canonical Content-Type string for a known
+// gRPC, gRPC-Web or Connect streaming codec, or fallback for unknown codecs
+// so untrusted headers are never echoed.
+func normalizedMedia(media, fallback string) string {
+	for _, ct := range echoTypes {
+		if ct == media {
+			return ct
 		}
 	}
-	for i := range echoTypes {
-		if strings.EqualFold(echoTypes[i][0], media) {
-			return echoTypes[i][:]
+	for _, ct := range echoTypes {
+		if strings.EqualFold(ct, media) {
+			return ct
 		}
 	}
 	return fallback
@@ -110,8 +113,8 @@ const maxRetryAfter = 24 * time.Hour
 type retryHints struct {
 	after     time.Duration
 	durations [hintVariants]time.Duration
-	seconds   [hintVariants][1]string // Retry-After
-	millis    [hintVariants][1]string // Grpc-Retry-Pushback-Ms
+	seconds   [hintVariants]string // Retry-After
+	millis    [hintVariants]string // Grpc-Retry-Pushback-Ms
 }
 
 func newRetryHints(after time.Duration) *retryHints {
@@ -125,8 +128,8 @@ func newRetryHints(after time.Duration) *retryHints {
 	for i := range hintVariants {
 		d := after + after*time.Duration(i)/hintVariants
 		h.durations[i] = d
-		h.seconds[i][0] = strconv.FormatInt(max(1, int64((d+time.Second-1)/time.Second)), 10)
-		h.millis[i][0] = strconv.FormatInt(max(1, d.Milliseconds()), 10)
+		h.seconds[i] = strconv.FormatInt(max(1, int64((d+time.Second-1)/time.Second)), 10)
+		h.millis[i] = strconv.FormatInt(max(1, d.Milliseconds()), 10)
 	}
 	return h
 }
@@ -135,16 +138,16 @@ func (h *retryHints) pick() time.Duration {
 	return h.durations[rand.Uint32()%hintVariants]
 }
 
-func (h *retryHints) headerValues(d time.Duration) (secs, ms []string) {
+func (h *retryHints) headerValues(d time.Duration) (secs, ms string) {
 	if d > 0 {
 		for i := range hintVariants {
 			if h.durations[i] == d {
-				return h.seconds[i][:], h.millis[i][:]
+				return h.seconds[i], h.millis[i]
 			}
 		}
 	}
 	i := rand.Uint32() % hintVariants
-	return h.seconds[i][:], h.millis[i][:]
+	return h.seconds[i], h.millis[i]
 }
 
 // wrapWriter records the final HTTP status code and gRPC server error
@@ -157,18 +160,6 @@ type wrapWriter struct {
 	status      int
 	wroteHeader bool
 	panicked    bool
-}
-
-var wrapWriterPool = sync.Pool{New: func() any { return &wrapWriter{} }}
-
-func getWrapWriter(w http.ResponseWriter, lease Lease) *wrapWriter {
-	ww := wrapWriterPool.Get().(*wrapWriter)
-	ww.w = w
-	ww.lease = lease
-	ww.status = http.StatusOK
-	ww.wroteHeader = false
-	ww.panicked = true
-	return ww
 }
 
 // view returns w with the http.Flusher and http.Hijacker that
@@ -205,11 +196,11 @@ func (w *wrapWriter) finish() {
 	status := w.status
 	panicked := w.panicked
 	lease := w.lease
-	grpcErr := !panicked && status < 500 && hasGRPCServerError(w.w.Header())
-	w.w = nil
-	w.lease = Lease{}
-	wrapWriterPool.Put(w)
-	if panicked || status >= 500 || grpcErr {
+	serverErr := panicked || status < 100 || status >= 500
+	if !serverErr && hasGRPCServerError(w.w.Header()) {
+		serverErr = true
+	}
+	if serverErr {
 		lease.DoneError()
 	} else {
 		lease.Done()
@@ -220,7 +211,15 @@ func hasGRPCServerError(h http.Header) bool {
 	if len(h) == 0 {
 		return false
 	}
-	for _, key := range [...]string{"Grpc-Status", http.TrailerPrefix + "Grpc-Status"} {
+	// net/textproto.CanonicalMIMEHeaderKey leaves strings containing ':'
+	// unchanged, so unannounced HTTP/2 trailers set via http.TrailerPrefix
+	// commonly use lowercase "Trailer:grpc-status".
+	for _, key := range [...]string{
+		"Grpc-Status",
+		"grpc-status",
+		http.TrailerPrefix + "Grpc-Status",
+		http.TrailerPrefix + "grpc-status",
+	} {
 		if vals := h[key]; len(vals) > 0 && isGRPCServerErrorCode(vals[0]) {
 			return true
 		}
@@ -314,23 +313,22 @@ func (w wrapFlusherHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return w.hijack()
 }
 
-func isCORSPreflight(r *http.Request) bool {
-	return r.Method == http.MethodOptions &&
-		r.Header.Get("Origin") != "" &&
-		r.Header.Get("Access-Control-Request-Method") != ""
-}
-
-func (th *Throttle) safeClassify(classify func(*http.Request) Request, r *http.Request) (req Request, panicked bool) {
+func (th *Throttle) safeClassify(classify func(*http.Request) Request, r *http.Request) (req Request, panicVal any, panicStack []byte) {
 	defer func() {
 		if v := recover(); v != nil {
-			panicked = true
-			req = Request{Priority: Critical}
-			if th.claimPanicLog(time.Now().UnixNano()) {
-				th.logPanic("overload: Classify panicked; admitting request fail-open", v, debug.Stack())
+			// Degrade to a Normal anonymous request so crafted requests that
+			// trigger a Classify panic cannot bypass MaxInFlight or rate limits.
+			req = Request{}
+			panicVal = v
+			if link.ReportCallbackPanic != nil && th.reg != nil {
+				link.ReportCallbackPanic(th.reg, "", v)
+			}
+			if th.claimClassifyPanicLog(time.Now().UnixNano()) {
+				panicStack = debug.Stack()
 			}
 		}
 	}()
-	return classify(r), false
+	return classify(r), nil, nil
 }
 
 // Wrap returns a handler that calls next for the requests the throttle
@@ -353,11 +351,11 @@ func (th *Throttle) safeClassify(classify func(*http.Request) Request, r *http.R
 //   - any other request: 503 (or 429 for fair-share sheds) with plain text
 //     and Retry-After.
 //
-// When ThrottleConfig.Classify is nil, CORS preflight OPTIONS requests
-// (carrying Origin and Access-Control-Request-Method headers) are treated
-// as Critical. When Classify is provided, Classify controls priority for
-// every request including OPTIONS. If Classify panics, the request is
-// admitted fail-open and logged at most once per 10 seconds.
+// When ThrottleConfig.Classify is nil, every request is treated as Normal
+// from the anonymous client. If Classify panics, the panic is recovered,
+// reported to the registry's callback panic handler, logged (rate-limited
+// to at most once per 10 seconds), and the request degrades to Normal from
+// the anonymous client so MaxInFlight and rate limits remain enforced.
 //
 // On HTTP/1.x requests with an unread body, shed responses set
 // Connection: close so the server does not stall draining untrusted bodies
@@ -365,19 +363,34 @@ func (th *Throttle) safeClassify(classify func(*http.Request) Request, r *http.R
 func (th *Throttle) Wrap(next http.Handler) http.Handler {
 	classify := th.cfg.Classify
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req Request
+		var (
+			req        Request
+			panicVal   any
+			panicStack []byte
+		)
 		if classify != nil {
-			req, _ = th.safeClassify(classify, r)
-		} else if isCORSPreflight(r) {
-			req.Priority = Critical
+			req, panicVal, panicStack = th.safeClassify(classify, r)
 		}
 		lease, dec := th.Acquire(req)
 		if !dec.Admitted {
 			th.reject(w, r, dec)
+			if panicStack != nil {
+				th.logPanic("overload: Classify panicked; degraded to Normal anonymous request", panicVal, panicStack)
+			}
 			return
 		}
-		ww := getWrapWriter(w, lease)
-		defer ww.finish()
+		ww := &wrapWriter{
+			w:        w,
+			lease:    lease,
+			status:   http.StatusOK,
+			panicked: true,
+		}
+		defer func() {
+			ww.finish()
+			if panicStack != nil {
+				th.logPanic("overload: Classify panicked; degraded to Normal anonymous request", panicVal, panicStack)
+			}
+		}()
 		next.ServeHTTP(ww.view(), r)
 		ww.panicked = false
 	})
@@ -388,9 +401,19 @@ func (th *Throttle) reject(w http.ResponseWriter, r *http.Request, dec Decision)
 	secsVal, msVal := th.hints.Load().headerValues(dec.RetryAfter)
 	shareShed := dec.Reason == ReasonShare
 
+	// Pack all response header values into one per-response backing array so
+	// middleware mutating http.Header slices cannot corrupt shared globals.
+	var vals [5]string
+	n := 0
+	setHeader := func(h http.Header, k, v string) {
+		vals[n] = v
+		h[k] = vals[n : n+1 : n+1]
+		n++
+	}
+
 	h := w.Header()
 	if r.ProtoMajor == 1 && r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
-		h["Connection"] = connCloseVal
+		setHeader(h, "Connection", connCloseVal)
 	}
 
 	ct := r.Header.Get("Content-Type")
@@ -411,7 +434,7 @@ func (th *Throttle) reject(w http.ResponseWriter, r *http.Request, dec Decision)
 	}
 	isHead := r.Method == http.MethodHead
 
-	var grpcFallback []string
+	var grpcFallback string
 	switch {
 	case rpcType(media, "application/grpc-web-text"):
 		grpcFallback = grpcWebTextDefaultVal
@@ -422,29 +445,29 @@ func (th *Throttle) reject(w http.ResponseWriter, r *http.Request, dec Decision)
 	}
 
 	switch {
-	case grpcFallback != nil:
-		h["Content-Type"] = normalizedMediaVal(media, grpcFallback)
-		h["Grpc-Status"] = grpcStatus
-		h["Grpc-Message"] = grpcMsg
-		h["Grpc-Retry-Pushback-Ms"] = msVal
+	case grpcFallback != "":
+		setHeader(h, "Content-Type", normalizedMedia(media, grpcFallback))
+		setHeader(h, "Grpc-Status", grpcStatus)
+		setHeader(h, "Grpc-Message", grpcMsg)
+		setHeader(h, "Grpc-Retry-Pushback-Ms", msVal)
 		w.WriteHeader(http.StatusOK)
 	case hasPrefixFold(media, "application/connect+"):
-		h["Content-Type"] = normalizedMediaVal(media, connectDefaultVal)
-		h["Retry-After"] = secsVal
+		setHeader(h, "Content-Type", normalizedMedia(media, connectDefaultVal))
+		setHeader(h, "Retry-After", secsVal)
 		w.WriteHeader(http.StatusOK)
 		if !isHead {
 			w.Write(streamBody)
 		}
 	case len(r.Header["Connect-Protocol-Version"]) > 0 || (r.Method == http.MethodGet && r.URL != nil && connectGet(r.URL.RawQuery)):
-		h["Content-Type"] = jsonTypeVal
-		h["Retry-After"] = secsVal
+		setHeader(h, "Content-Type", jsonTypeVal)
+		setHeader(h, "Retry-After", secsVal)
 		w.WriteHeader(httpStatus)
 		if !isHead {
 			w.Write(unaryBody)
 		}
 	default:
-		h["Content-Type"] = plainTypeVal
-		h["Retry-After"] = secsVal
+		setHeader(h, "Content-Type", plainTypeVal)
+		setHeader(h, "Retry-After", secsVal)
 		w.WriteHeader(httpStatus)
 		if !isHead {
 			w.Write(textBody)

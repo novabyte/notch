@@ -15,6 +15,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/novabyte/notch"
@@ -860,6 +861,36 @@ func TestObserverSampleNames(t *testing.T) {
 	}
 }
 
+func TestObserverCounterVecFuncTransientPanicDoesNotSpike(t *testing.T) {
+	reg := notch.NewRegistry()
+	var step atomic.Int32
+	notch.Must(reg.Scope().CounterVecFunc("jobs_total", "Jobs.", []string{"pool"}, func(_ context.Context, v *notch.Values) {
+		s := step.Load()
+		v.Set(float64(1000+s*10), "live")
+		if s == 2 {
+			panic("transient")
+		}
+		v.Set(float64(100_000+s*5), "flaky")
+	}))
+	o := notch.Must(newObserver(reg, Heuristic{Name: "jobs", Signal: Rate("jobs_total"), Threshold: 1000}))
+	now := time.Unix(1_700_000_000, 0)
+	step.Store(1)
+	o.Observe(now)
+
+	// Step 2: flaky panics and disappears; live continues.
+	step.Store(2)
+	now = now.Add(time.Second)
+	o.Observe(now)
+
+	// Step 3: flaky returns with 100_015; must re-baseline instead of injecting 100_015/s.
+	step.Store(3)
+	now = now.Add(time.Second)
+	rs := o.Observe(now)
+	if !rs[0].Valid || rs[0].Value > 100 {
+		t.Fatalf("CounterVecFunc reappearance after panic spiked rate: %+v, want <= 100", rs[0])
+	}
+}
+
 // TestNativeQuantilePastBuckets checks that a rank past the native buckets,
 // among NaN observations, has no value, whatever the sum: 3 of the 10
 // observations are in buckets.
@@ -970,7 +1001,71 @@ func TestObserveContextCanceled(t *testing.T) {
 	o := notch.Must(newObserver(reg, Heuristic{Name: "g", Signal: Gauge("g"), Threshold: 2}))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, ok := o.ObserveContext(ctx, time.Now()); ok {
+	if _, _, ok := o.ObserveContext(ctx, time.Now()); ok {
 		t.Error("ObserveContext with canceled ctx returned ok=true, want false")
+	}
+}
+
+func TestReappearingIdleSeriesDoesNotSpikeRateOrQuantile(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg := notch.NewRegistry()
+		c := notch.Must(reg.Scope().CounterVec("events_total", "", []string{"k"}, notch.WithIdleTimeout(time.Second)))
+		h := notch.Must(reg.Scope().HistogramVec("lat_seconds", "", []string{"k"}, []float64{0.05, 0.5}, notch.WithIdleTimeout(time.Second)))
+		o := notch.Must(newObserver(reg,
+			Heuristic{Name: "rate", Signal: Rate("events_total"), Threshold: 1000},
+			Heuristic{Name: "p99", Signal: Quantile("lat_seconds", 0.99), Threshold: 0.2},
+		))
+
+		heldC := c.With("a")
+		heldH := h.With("a")
+		heldC.Add(10_000)
+		for range 100 {
+			heldH.Observe(0.4)
+		}
+		// Keep a sibling series active so the family remains present.
+		c.With("live").Add(10)
+		h.With("live").Observe(0.01)
+
+		o.Observe(time.Now())
+		// Expire "a" past its idle timeout while keeping "live" fresh.
+		time.Sleep(2 * time.Second)
+		c.With("live").Add(10)
+		h.With("live").Observe(0.01)
+		o.Observe(time.Now())
+
+		// Reattach the old held series "a" with +1 count and +1 fast observation.
+		time.Sleep(time.Second)
+		heldC.Add(1)
+		heldH.Observe(0.01)
+		c.With("live").Add(10)
+		h.With("live").Observe(0.01)
+		rs := o.Observe(time.Now())
+		if !rs[0].Valid || rs[0].Value > 20 {
+			t.Errorf("reappearing idle counter spiked rate to %+v, want ~10 (not 10011)", rs[0])
+		}
+		if !rs[1].Valid || rs[1].Value > 0.1 {
+			t.Errorf("reappearing idle histogram spiked p99 to %+v, want <= 0.1", rs[1])
+		}
+	})
+}
+
+func TestSignalInUTF8Scope(t *testing.T) {
+	reg := notch.NewRegistry(notch.WithUTF8Names())
+	sc := reg.Scope().Sub("my.api").Tagged(notch.Labels{"tenant.id": "acme"})
+	h := notch.Must(sc.HistogramVec("http_server_request_duration_seconds", "", []string{"error_type"}, []float64{0.1, 1}))
+	o := notch.Must(newObserver(reg, Heuristic{
+		Name:      "tp",
+		Signal:    HTTPThroughput().In(sc),
+		Threshold: 1,
+	}))
+	t0 := time.Unix(1_700_000_000, 0)
+	h.With("").Observe(0.05)
+	o.Observe(t0)
+	h.With("").Observe(0.05)
+	h.With("").Observe(0.05)
+	h.With("500").Observe(0.05)
+	rs := o.Observe(t0.Add(time.Second))
+	if !rs[0].Valid || rs[0].Unresolved || rs[0].Value != 2 {
+		t.Errorf("HTTPThroughput().In(utf8Scope) = %+v, want valid resolved rate 2", rs[0])
 	}
 }
