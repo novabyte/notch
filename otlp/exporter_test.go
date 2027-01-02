@@ -1167,6 +1167,70 @@ func TestRedactErrorNestedAndZeroPointsBufferShrink(t *testing.T) {
 		t.Errorf("joined redactError leaked credentials: %q", redJ.Error())
 	}
 
+	// Ordinary wrapper around errors.Join with multiple *url.Errors (including a
+	// safe first URL and a credentialed second URL) must redact every URL.
+	safeURL := &url.Error{Op: "Post", URL: "https://collector.example:4318/v1/metrics", Err: errors.New("eof")}
+	u2 := &url.URL{
+		Scheme:   "https",
+		User:     url.UserPassword("bob", "pwvalue2"),
+		Host:     "backup.example:4318",
+		Path:     "/v1/metrics",
+		RawQuery: "k=qvalue2",
+	}
+	inner2 := &url.Error{Op: "Post", URL: u2.String(), Err: nonComparableErr{"boom"}}
+	wrappedJoin := fmt.Errorf("multi transport: %w", errors.Join(safeURL, inner2))
+	redWJ := redactError(wrappedJoin)
+	for _, needle := range []string{"bob", "pwvalue2", "qvalue2"} {
+		if strings.Contains(redWJ.Error(), needle) {
+			t.Errorf("wrapped join redactError leaked %q: %q", needle, redWJ.Error())
+		}
+	}
+	if !strings.HasPrefix(redWJ.Error(), "multi transport: ") {
+		t.Errorf("wrapped join lost outer prefix: %q", redWJ.Error())
+	}
+
+	// Nested *url.Error inside *url.Error redacts both outer and inner URLs.
+	nested := &url.Error{Op: "Do", URL: u.String(), Err: inner2}
+	redNested := redactError(nested)
+	for _, needle := range []string{"alice", "pwvalue", "qvalue", "bob", "pwvalue2", "qvalue2"} {
+		if strings.Contains(redNested.Error(), needle) {
+			t.Errorf("nested redactError leaked %q: %q", needle, redNested.Error())
+		}
+	}
+
+	// Non-comparable error values must not panic.
+	if got := redactError(errors.Join(nonComparableErr{"a"}, nonComparableErr{"b"})); got == nil {
+		t.Error("redactError(nonComparable) = nil")
+	}
+
+	// Oversized 200 response whose first maxResponse bytes end cleanly on a
+	// protobuf field boundary must be rejected rather than hiding trailing
+	// partial_success rejections.
+	rOver := notch.NewRegistry()
+	notch.Must(rOver.Scope().Counter("c_total", "")).Inc()
+	var bigResp []byte
+	for len(bigResp) < maxResponse {
+		bigResp = append(bigResp, 15<<3, 0)
+	}
+	bigResp = append(bigResp, 1<<3|2, 2, 1<<3, 5)
+	attempts := 0
+	trOver := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		attempts++
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {protobufContentType}},
+			Body:       io.NopCloser(bytes.NewReader(bigResp)),
+			Request:    req,
+		}, nil
+	})
+	eOver := mustExporter(t, rOver, Config{Transport: trOver})
+	if err := eOver.Export(t.Context()); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Errorf("oversized 200 response error = %v, want exceeds limit error", err)
+	}
+	if attempts != 1 {
+		t.Errorf("oversized 200 response retried (%d attempts), want 1", attempts)
+	}
+
 	// Response body read error is redacted too.
 	r := notch.NewRegistry()
 	notch.Must(r.Scope().Counter("c_total", "")).Inc()
@@ -1184,10 +1248,11 @@ func TestRedactErrorNestedAndZeroPointsBufferShrink(t *testing.T) {
 		t.Errorf("body read error leaked credentials: %v", err)
 	}
 
-	// Zero-point exports must still trigger buffer shrinking.
+	// Zero-point exports must shrink both uncompressed and compressed buffers.
 	emptyReg := notch.NewRegistry()
 	e2 := mustExporter(t, emptyReg, Config{Transport: memTransport{new(receiver)}})
 	e2.buf = make([]byte, 0, maxRetainedBuffer*2)
+	e2.zbuf.Write(make([]byte, maxRetainedBuffer*2))
 	for range bufferShrinkExports {
 		if err := e2.Export(t.Context()); err != nil {
 			t.Fatal(err)
@@ -1196,7 +1261,78 @@ func TestRedactErrorNestedAndZeroPointsBufferShrink(t *testing.T) {
 	if e2.buf != nil {
 		t.Errorf("e2.buf cap=%d after %d empty exports, want nil (shrunk)", cap(e2.buf), bufferShrinkExports)
 	}
+	if e2.zbuf.Cap() != 0 {
+		t.Errorf("e2.zbuf cap=%d after %d empty exports, want 0 (shrunk)", e2.zbuf.Cap(), bufferShrinkExports)
+	}
+
+	// Reentrant Shutdown inside OnWarning on final export must not deadlock.
+	rWarn := notch.NewRegistry()
+	notch.Must(rWarn.Scope().Counter("c_total", "")).Inc()
+	var eWarn *Exporter
+	shutCalled := false
+	trWarn := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		// partial_success with rejected_data_points=0, error_message="advisory"
+		body := []byte{1<<3 | 2, 10, 2<<3 | 2, 8, 'a', 'd', 'v', 'i', 's', 'o', 'r', 'y'}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {protobufContentType}},
+			Body:       io.NopCloser(bytes.NewReader(body)),
+			Request:    req,
+		}, nil
+	})
+	eWarn = mustExporter(t, rWarn, Config{
+		Transport: trWarn,
+		OnWarning: func(string) {
+			shutCalled = true
+			if err := eWarn.Shutdown(t.Context()); !errors.Is(err, ErrShutdown) {
+				t.Errorf("reentrant Shutdown from OnWarning = %v, want ErrShutdown", err)
+			}
+		},
+	})
+	if err := eWarn.Shutdown(t.Context()); err != nil {
+		t.Fatalf("Shutdown with reentrant OnWarning: %v", err)
+	}
+	if !shutCalled {
+		t.Error("OnWarning was not called on final Shutdown export")
+	}
+
+	// Panicking transport carrying a credentialed *url.Error in Run must be redacted.
+	var runErr error
+	rPanic := notch.NewRegistry()
+	notch.Must(rPanic.Scope().Counter("c_total", "")).Inc()
+	ePanic := mustExporter(t, rPanic, Config{
+		Endpoint: u.String(),
+		Interval: 10 * time.Millisecond,
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			panic(fmt.Errorf("sending %s: %w", u.String(), inner))
+		}),
+	})
+	ePanic.runExport(t.Context(), time.Now(), func(err error) { runErr = err })
+	if runErr == nil {
+		t.Fatal("runExport panic did not report error")
+	}
+	for _, needle := range []string{"alice", "pwvalue", "qvalue"} {
+		if strings.Contains(runErr.Error(), needle) {
+			t.Errorf("runExport panic error leaked %q: %v", needle, runErr)
+		}
+	}
+
+	// Multi-error wrapper whose children are clean but outer text includes the endpoint URL must be redacted.
+	multiErr := fmt.Errorf("post %s: %w; %w", u.String(), io.EOF, context.Canceled)
+	redMulti := ePanic.redactError(multiErr)
+	if !errors.Is(redMulti, io.EOF) || !errors.Is(redMulti, context.Canceled) {
+		t.Errorf("redacted multi-error lost wrapped causes: %v", redMulti)
+	}
+	for _, needle := range []string{"alice", "pwvalue", "qvalue"} {
+		if strings.Contains(redMulti.Error(), needle) {
+			t.Errorf("redacted multi-error leaked %q: %v", needle, redMulti)
+		}
+	}
 }
+
+type nonComparableErr []string
+
+func (e nonComparableErr) Error() string { return strings.Join(e, ",") }
 
 type errReader struct{ err error }
 

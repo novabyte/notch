@@ -91,6 +91,9 @@ func (e *Exporter) exportLocked(ctx context.Context, final, respectNotBefore boo
 		e.buf, e.zbuf, e.open = nil, bytes.Buffer{}, new(atomic.Int32)
 		e.bufShrinkStreak, e.zbufShrinkStreak = 0, 0
 	}
+	if e.gzip {
+		e.zbuf.Reset()
+	}
 	defer e.maybeShrinkBuffers()
 	points, err := e.encodeRequest(ctx)
 	if err != nil || points == 0 {
@@ -98,7 +101,6 @@ func (e *Exporter) exportLocked(ctx context.Context, final, respectNotBefore boo
 	}
 	body := e.buf
 	if e.gzip {
-		e.zbuf.Reset()
 		e.zw.Reset(&e.zbuf)
 		_, _ = e.zw.Write(body)
 		_ = e.zw.Close()
@@ -166,7 +168,7 @@ func (e *Exporter) encodeRequest(ctx context.Context) (points int, err error) {
 	defer e.mu.Unlock()
 	e.enc.limit = e.maxSize
 	defer func() { e.enc.limit = 0 }()
-	e.buf, points = e.enc.encode(ctx, e.buf[:0], e.reg, time.Time{}, true)
+	e.buf, points = e.enc.encode(ctx, e.buf[:0], e.reg, time.Time{})
 	if err := ctx.Err(); err != nil {
 		return 0, fmt.Errorf("notch: otlp: encoding request: %w", err)
 	}
@@ -195,7 +197,7 @@ func (e *Exporter) send(ctx context.Context, body []byte) (retry bool, delay tim
 	req.ContentLength = int64(len(body))
 	res, err := e.client.Do(req)
 	if err != nil {
-		return ctx.Err() == nil && transient(err), 0, "", fmt.Errorf("notch: otlp: %w", redactError(err))
+		return ctx.Err() == nil && transient(err), 0, "", fmt.Errorf("notch: otlp: %w", e.redactError(err))
 	}
 	defer res.Body.Close()
 	// Reject 1xx responses (especially 101 Switching Protocols) before
@@ -227,9 +229,12 @@ func (e *Exporter) send(ctx context.Context, body []byte) (retry bool, delay tim
 		return retryable(res.StatusCode), se.RetryAfter, "", se
 	}
 
-	resBody, readErr := io.ReadAll(io.LimitReader(res.Body, maxResponse))
+	resBody, readErr := io.ReadAll(io.LimitReader(res.Body, maxResponse+1))
 	if readErr != nil {
-		return false, 0, "", fmt.Errorf("notch: otlp: reading %d response: %w", res.StatusCode, redactError(readErr))
+		return false, 0, "", fmt.Errorf("notch: otlp: reading %d response: %w", res.StatusCode, e.redactError(readErr))
+	}
+	if len(resBody) > maxResponse {
+		return false, 0, "", fmt.Errorf("notch: otlp: %d response exceeds %d-byte limit", res.StatusCode, maxResponse)
 	}
 	var rejected int64
 	var msg string
@@ -378,30 +383,53 @@ func transient(err error) bool {
 	return true
 }
 
+func (e *Exporter) redactString(s string) string {
+	red := redactURL(e.endpoint)
+	if red != e.endpoint && e.endpoint != "" && strings.Contains(s, e.endpoint) {
+		return strings.ReplaceAll(s, e.endpoint, red)
+	}
+	return s
+}
+
+func (e *Exporter) redactError(err error) error {
+	red := redactURL(e.endpoint)
+	ep := ""
+	if red != e.endpoint {
+		ep = e.endpoint
+	}
+	out, _ := redactErrorTree(err, ep, red)
+	return out
+}
+
 // redactError returns err with any *url.Error anywhere in its error tree
 // redacted so passwords and query values are never leaked, without mutating
 // the original *url.Error or discarding wrapper context.
 func redactError(err error) error {
+	redacted, _ := redactErrorTree(err, "", "")
+	return redacted
+}
+
+func redactErrorTree(err error, ep, redEP string) (error, bool) {
 	if err == nil {
-		return nil
+		return nil, false
 	}
 	if ue, ok := err.(*url.Error); ok {
 		redacted := redactURL(ue.URL)
-		inner := redactError(ue.Err)
-		if redacted == ue.URL && inner == ue.Err {
-			return err
+		inner, innerChanged := redactErrorTree(ue.Err, ep, redEP)
+		if redacted == ue.URL && !innerChanged {
+			return err, false
 		}
 		cp := *ue
 		cp.URL = redacted
 		cp.Err = inner
-		return &cp
+		return &cp, true
 	}
 	if multi, ok := err.(interface{ Unwrap() []error }); ok {
 		errs := multi.Unwrap()
 		var out []error
 		for i, sub := range errs {
-			r := redactError(sub)
-			if r != sub {
+			r, changed := redactErrorTree(sub, ep, redEP)
+			if changed {
 				if out == nil {
 					out = make([]error, len(errs))
 					copy(out, errs)
@@ -410,25 +438,64 @@ func redactError(err error) error {
 			}
 		}
 		if out != nil {
-			return errors.Join(out...)
+			return errors.Join(out...), true
 		}
-		return err
+		if ep != "" {
+			if raw := err.Error(); strings.Contains(raw, ep) {
+				return &redactedMultiWrapper{msg: strings.ReplaceAll(raw, ep, redEP), errs: errs}, true
+			}
+		}
+		return err, false
+	}
+	if single, ok := err.(interface{ Unwrap() error }); ok {
+		rawInner := single.Unwrap()
+		inner, changed := redactErrorTree(rawInner, ep, redEP)
+		rawOuter := err.Error()
+		outerHasEP := ep != "" && strings.Contains(rawOuter, ep)
+		if !changed && !outerHasEP {
+			return err, false
+		}
+		innerMsg := ""
+		if inner != nil {
+			innerMsg = inner.Error()
+		}
+		msg := innerMsg
+		if rawInner != nil {
+			rawInnerMsg := rawInner.Error()
+			if rawInnerMsg != "" && strings.Contains(rawOuter, rawInnerMsg) {
+				msg = strings.ReplaceAll(rawOuter, rawInnerMsg, innerMsg)
+			}
+		} else {
+			msg = rawOuter
+		}
+		if ep != "" && strings.Contains(msg, ep) {
+			msg = strings.ReplaceAll(msg, ep, redEP)
+		}
+		return &redactedWrapper{msg: msg, err: inner}, true
 	}
 	if ue, ok := errors.AsType[*url.Error](err); ok {
 		redacted := redactURL(ue.URL)
-		inner := redactError(ue.Err)
-		if redacted != ue.URL || inner != ue.Err {
+		inner, innerChanged := redactErrorTree(ue.Err, ep, redEP)
+		if redacted != ue.URL || innerChanged {
 			cp := *ue
 			cp.URL = redacted
 			cp.Err = inner
-			msg := err.Error()
-			if redacted != ue.URL {
-				msg = strings.ReplaceAll(msg, ue.URL, redacted)
+			msg := cp.Error()
+			if rawOuter := err.Error(); rawOuter != "" && redacted != ue.URL && strings.Contains(rawOuter, ue.URL) && !innerChanged {
+				msg = strings.ReplaceAll(rawOuter, ue.URL, redacted)
 			}
-			return &redactedWrapper{msg: msg, err: &cp}
+			if ep != "" && strings.Contains(msg, ep) {
+				msg = strings.ReplaceAll(msg, ep, redEP)
+			}
+			return &redactedWrapper{msg: msg, err: &cp}, true
 		}
 	}
-	return err
+	if ep != "" {
+		if raw := err.Error(); strings.Contains(raw, ep) {
+			return &redactedWrapper{msg: strings.ReplaceAll(raw, ep, redEP), err: err}, true
+		}
+	}
+	return err, false
 }
 
 type redactedWrapper struct {
@@ -438,6 +505,14 @@ type redactedWrapper struct {
 
 func (e *redactedWrapper) Error() string { return e.msg }
 func (e *redactedWrapper) Unwrap() error { return e.err }
+
+type redactedMultiWrapper struct {
+	msg  string
+	errs []error
+}
+
+func (e *redactedMultiWrapper) Error() string   { return e.msg }
+func (e *redactedMultiWrapper) Unwrap() []error { return e.errs }
 
 // backoffDelay returns the delay before the retry that follows the
 // attempt: firstBackoff doubled for each attempt before it, up to

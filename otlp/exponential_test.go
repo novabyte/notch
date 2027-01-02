@@ -29,7 +29,7 @@ func TestEncodeExponential(t *testing.T) {
 	notch.Must(r.Scope().Histogram("empty", "", nil, notch.WithNativeBuckets()))
 
 	e := newEncoder(nil, modulePath, "", time.Unix(0, 100))
-	b, points := e.encode(context.Background(), nil, r, time.Unix(1, 0), false)
+	b, points := e.encode(context.Background(), nil, r, time.Unix(1, 0))
 	if points != 3 {
 		t.Errorf("%d points, want 3", points)
 	}
@@ -59,7 +59,7 @@ func TestEncodeExponentialWide(t *testing.T) {
 		h.Observe(v)
 	}
 	e := newEncoder(nil, modulePath, "", time.Unix(0, 0))
-	b, _ := e.encode(context.Background(), nil, r, time.Unix(0, 1), false)
+	b, _ := e.encode(context.Background(), nil, r, time.Unix(0, 1))
 	p := decodeRequest(t, b).metrics[0].points[0]
 	// At schema 3, the positive buckets span 1596 keys, and the negative
 	// ones 7974, which schema 0 brings to 200 and 998.
@@ -89,7 +89,7 @@ func TestExponentialHistogramInfAndSumInvariants(t *testing.T) {
 	h.Observe(math.NaN())
 
 	e := newEncoder(nil, modulePath, "", time.Unix(0, 100))
-	b, _ := e.encode(t.Context(), nil, r, time.Unix(1, 0), false)
+	b, _ := e.encode(t.Context(), nil, r, time.Unix(1, 0))
 	req := decodeRequest(t, b)
 	p := req.metrics[0].points[0]
 	if p.count != 2 {

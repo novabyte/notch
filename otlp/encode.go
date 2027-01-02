@@ -122,6 +122,12 @@ type encoder struct {
 	// bounds is the explicit_bounds field of the open Metric's points.
 	bounds    []byte
 	maxBounds int
+	// Per-export high-water marks of e.series scratch slices, captured before
+	// fitExponential downscales native buckets.
+	maxCounts    int
+	maxPositive  int
+	maxNegative  int
+	maxExemplars int
 
 	// states caches the encoded attributes of labeled series.
 	states states
@@ -163,6 +169,7 @@ func (e *encoder) begin(b []byte, reg any, now time.Time) {
 		e.now, e.lazyTime = uint64(now.UnixNano()), false
 	}
 	e.tooLarge, e.padding, e.maxBounds = false, 0, 0
+	e.maxCounts, e.maxPositive, e.maxNegative, e.maxExemplars = 0, 0, 0, 0
 	e.bounds = e.bounds[:0]
 	e.states.begin()
 }
@@ -181,17 +188,12 @@ func (e *encoder) stopped() bool {
 	return e.ctx.Err() != nil || e.tooLarge || (e.metric != 0 && e.full(0))
 }
 
-// collect stops an export between callbacks when stoppable is true, and
-// honors ctx cancellation during both Export and AppendRequest. An
-// oversized header matters only if a family has series, so don't skip the
-// hooks or reject an empty registry.
-func (e *encoder) collect(ctx context.Context, reg any, v link.Visitor, stoppable bool) {
-	if stoppable {
-		e.ctx = ctx
-		link.CollectUntil(ctx, reg, v, &e.family, &e.series, e.stop)
-	} else {
-		link.Collect(ctx, reg, v, &e.family, &e.series)
-	}
+// collect honors ctx cancellation and size limits during Export and
+// AppendRequest. An oversized header matters only if a family has series,
+// so don't skip the hooks or reject an empty registry.
+func (e *encoder) collect(ctx context.Context, reg any, v link.Visitor) {
+	e.ctx = ctx
+	link.CollectUntil(ctx, reg, v, &e.family, &e.series, e.stop)
 }
 
 // end releases the scrape's references, even if a callback panicked.
@@ -200,16 +202,16 @@ func (e *encoder) end(completed bool) {
 	if cap(e.bounds) > largeScratchBytes && e.maxBounds <= cap(e.bounds)/8 {
 		e.bounds = nil
 	}
-	if cap(e.series.Counts) > largeStateOrder && len(e.series.Counts) <= cap(e.series.Counts)/8 {
+	if cap(e.series.Counts) > largeStateOrder && e.maxCounts <= cap(e.series.Counts)/8 {
 		e.series.Counts = nil
 	}
-	if cap(e.series.Positive) > largeStateOrder && len(e.series.Positive) <= cap(e.series.Positive)/8 {
+	if cap(e.series.Positive) > largeStateOrder && e.maxPositive <= cap(e.series.Positive)/8 {
 		e.series.Positive = nil
 	}
-	if cap(e.series.Negative) > largeStateOrder && len(e.series.Negative) <= cap(e.series.Negative)/8 {
+	if cap(e.series.Negative) > largeStateOrder && e.maxNegative <= cap(e.series.Negative)/8 {
 		e.series.Negative = nil
 	}
-	if cap(e.series.Exemplars) > largeStateOrder && len(e.series.Exemplars) <= cap(e.series.Exemplars)/8 {
+	if cap(e.series.Exemplars) > largeStateOrder && e.maxExemplars <= cap(e.series.Exemplars)/8 {
 		e.series.Exemplars = nil
 	}
 	e.ctx, e.reg, e.b, e.series.LabelValues = nil, nil, nil, nil
@@ -231,6 +233,10 @@ func (e *encoder) startFamily(f *link.Family) {
 // link.Family.NoStart.
 func (e *encoder) startPoint(s *link.Series) (st *seriesState, start, at uint64) {
 	e.points++
+	e.maxCounts = max(e.maxCounts, len(s.Counts))
+	e.maxPositive = max(e.maxPositive, len(s.Positive))
+	e.maxNegative = max(e.maxNegative, len(s.Negative))
+	e.maxExemplars = max(e.maxExemplars, len(s.Exemplars))
 	f := &e.family
 	if f.Kind == link.Histogram && f.Native {
 		fitExponential(s)
@@ -268,7 +274,7 @@ func (e *encoder) number(s *link.Series) (i int64, d float64, isInt bool) {
 
 // encode appends the metrics of reg to b, and returns the extended buffer
 // and the number of data points.
-func (e *encoder) encode(ctx context.Context, b []byte, reg any, now time.Time, stoppable bool) ([]byte, int) {
+func (e *encoder) encode(ctx context.Context, b []byte, reg any, now time.Time) ([]byte, int) {
 	e.begin(b, reg, now)
 	completed := false
 	defer func() { e.end(completed) }()
@@ -276,7 +282,7 @@ func (e *encoder) encode(ctx context.Context, b []byte, reg any, now time.Time, 
 	if e.limit > 0 && len(e.resource) > e.limit {
 		// Avoid copying the header. Family will reject it on the first
 		// non-empty family, before reading its series.
-		e.collect(ctx, reg, e, stoppable)
+		e.collect(ctx, reg, e)
 		return b, 0
 	}
 	var rm, sm int
@@ -284,8 +290,8 @@ func (e *encoder) encode(ctx context.Context, b []byte, reg any, now time.Time, 
 	e.b = append(e.b, e.resource...)
 	e.b, sm = wire.OpenLong(e.b, resourceMetricsScopeMetrics)
 	e.b = append(e.b, e.scope...)
-	e.collect(ctx, reg, e, stoppable)
-	if e.tooLarge || (stoppable && ctx.Err() != nil) {
+	e.collect(ctx, reg, e)
+	if e.tooLarge || ctx.Err() != nil {
 		return b, 0
 	}
 	completed = true
@@ -447,7 +453,7 @@ func (e *encoder) appendHistogram(native bool, s *link.Series, start, at uint64,
 	var p int
 	e.b, p = wire.OpenMessage2(e.b, dataPoints)
 	e.b = append(e.b, attrs...)
-	emitSum := s.Count > 0 && !math.IsNaN(s.Sum) && !math.IsInf(s.Sum, 0)
+	emitSum := s.Count > 0 && !s.HasNegative && !math.IsNaN(s.Sum) && !math.IsInf(s.Sum, 0)
 	if native {
 		e.b = wire.AppendFixed64(e.b, expStart, start)
 		e.b = wire.AppendFixed64(e.b, expTime, at)

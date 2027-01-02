@@ -571,7 +571,7 @@ func TestEncode(t *testing.T) {
 	}
 
 	e := newEncoder(map[string]string{"service.name": "test", "host.name": "h\xff"}, modulePath, "v1.2.3", time.Unix(0, 100))
-	b, points := e.encode(context.Background(), nil, r, time.Unix(1, 0), false)
+	b, points := e.encode(context.Background(), nil, r, time.Unix(1, 0))
 	if points != 16 {
 		t.Errorf("%d points, want 16", points)
 	}
@@ -616,7 +616,7 @@ up gauge ""
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
 
-	if b2, _ := e.encode(context.Background(), b[:0], r, time.Unix(1, 0), false); string(b2) != string(b) {
+	if b2, _ := e.encode(context.Background(), b[:0], r, time.Unix(1, 0)); string(b2) != string(b) {
 		t.Error("a second encoding into the same buffer differs")
 	}
 }
@@ -633,7 +633,7 @@ func TestEncodeLarge(t *testing.T) {
 		c.With(fmt.Sprint(i/10), fmt.Sprint(i%10)).Add(uint64(i))
 	}
 	e := newEncoder(nil, modulePath, "", time.Unix(0, 1))
-	b, points := e.encode(context.Background(), nil, r, time.Unix(0, 2), false)
+	b, points := e.encode(context.Background(), nil, r, time.Unix(0, 2))
 	if points != 3001 {
 		t.Fatalf("%d points, want 3001", points)
 	}
@@ -802,7 +802,7 @@ func TestStartTimes(t *testing.T) {
 	for k, offset := range [2]time.Duration{-334, time.Hour} {
 		now := regStart.Add(offset)
 		ns := uint64(now.UnixNano())
-		b, _ := pb.encode(t.Context(), nil, r, now, true)
+		b, _ := pb.encode(t.Context(), nil, r, now)
 		req := decodeRequest(t, b)
 		temporalities := make(map[string]uint64)
 		withCreated, exemplars := 0, 0
@@ -929,7 +929,7 @@ func TestEncodeUTF8Names(t *testing.T) {
 	notch.Must(r.Scope().Histogram("rpc.duration_seconds", "", []float64{1}, notch.WithUnit("seconds"))).Observe(0.5)
 
 	e := newEncoder(map[string]string{"service.name": "test"}, modulePath, "v1.2.3", time.Unix(0, 100))
-	b, points := e.encode(t.Context(), nil, r, time.Unix(1, 0), false)
+	b, points := e.encode(t.Context(), nil, r, time.Unix(1, 0))
 	if points != 3 {
 		t.Errorf("%d points, want 3", points)
 	}

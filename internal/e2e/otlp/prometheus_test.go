@@ -181,7 +181,9 @@ func (f *family) promSamples(s *series, w window) []promSample {
 	}
 	out := []promSample{
 		{name: name + "_count", labels: labels, value: float64(len(vs))},
-		{name: name + "_sum", labels: labels, value: sumOf(vs)},
+	}
+	if !hasNegative(vs) {
+		out = append(out, promSample{name: name + "_sum", labels: labels, value: sumOf(vs)})
 	}
 	for i := 0; i <= len(f.bounds); i++ {
 		le, bound := "+Inf", math.Inf(1)
@@ -218,8 +220,12 @@ func checkProm(t *testing.T, want promSample, got promResult) {
 	}
 	count, _ := strconv.ParseFloat(h.Count, 64)
 	sum, _ := strconv.ParseFloat(h.Sum, 64)
-	if count != float64(len(want.native)) || !near(sum, sumOf(want.native)) {
-		t.Errorf("%s: count %v and sum %v, want %d and %v", want.key(), count, sum, len(want.native), sumOf(want.native))
+	wantSum := sumOf(want.native)
+	if hasNegative(want.native) {
+		wantSum = 0
+	}
+	if count != float64(len(want.native)) || !near(sum, wantSum) {
+		t.Errorf("%s: count %v and sum %v, want %d and %v", want.key(), count, sum, len(want.native), wantSum)
 	}
 	scales := []int{want.scale}
 	if want.scale == anyScale {

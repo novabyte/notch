@@ -44,7 +44,8 @@
 // exponential histogram's count equals the sum of its finite positive,
 // negative and zero buckets (excluding NaN and infinite observations, which
 // OTLP exponential buckets cannot represent). A histogram's optional sum is
-// omitted when its count is zero or its sum is non-finite.
+// omitted when its count is zero, it has observed negative values, or its
+// sum is non-finite.
 // Exemplars (see notch.WithExemplars) go with their data points. A unit
 // (see notch.WithUnit) is sent in UCUM, such as s for seconds, when
 // Prometheus' OTLP translation maps it back, and otherwise as a UCUM

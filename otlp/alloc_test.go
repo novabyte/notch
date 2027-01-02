@@ -28,6 +28,21 @@ func TestEncodeAllocations(t *testing.T) {
 	if n := testing.AllocsPerRun(100, func() { buf, _ = e.AppendRequest(context.Background(), buf[:0]) }); n != 0 {
 		t.Errorf("AppendRequest: %v allocations, want 0", n)
 	}
+
+	// A large histogram followed alphabetically by a small histogram must not
+	// discard and reallocate the Counts scratch buffer on every export.
+	mixed := notch.NewRegistry()
+	largeBounds := notch.LinearBuckets(1, 1, largeStateOrder+64)
+	notch.Must(mixed.Scope().Histogram("a_large", "", largeBounds)).Observe(1)
+	notch.Must(mixed.Scope().Histogram("z_small", "", notch.DefaultBuckets())).Observe(1)
+	em := mustExporter(t, mixed, Config{})
+	mbuf, err := em.AppendRequest(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := testing.AllocsPerRun(20, func() { mbuf, _ = em.AppendRequest(context.Background(), mbuf[:0]) }); n != 0 {
+		t.Errorf("AppendRequest mixed large/small histograms: %v allocations, want 0", n)
+	}
 }
 
 // allocRegistry returns a registry with a series of every kind, with and

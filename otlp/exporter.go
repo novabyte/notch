@@ -152,7 +152,6 @@ type Exporter struct {
 
 type gate chan struct{}
 
-func (g gate) Lock()   { g <- struct{}{} }
 func (g gate) Unlock() { <-g }
 
 func (g gate) LockContext(ctx context.Context) bool {
@@ -175,8 +174,7 @@ func (g gate) LockContext(ctx context.Context) bool {
 // NewExporter returns an Exporter of the metrics of reg, configured by cfg.
 // Its error wraps notch.ErrInvalid if reg is nil or if, in cfg, the
 // endpoint isn't a valid http or https URL with a non-empty host (no
-// fragment, no surrounding whitespace, and valid numeric port 1..65535 if
-// present), a header's name or value is invalid, the timeout, interval or
+// fragment, no whitespace, and valid numeric port 1..65535 if present), a header's name or value is invalid, the timeout, interval or
 // maximum request size is negative, or the compression isn't one of the
 // Compression constants.
 func NewExporter(reg *notch.Registry, cfg Config) (*Exporter, error) {
@@ -297,7 +295,7 @@ func (e *Exporter) AppendRequest(ctx context.Context, b []byte) ([]byte, error) 
 		return b, fmt.Errorf("notch: otlp: waiting for encoder: %w", ctx.Err())
 	}
 	defer e.mu.Unlock()
-	out, _ := e.enc.encode(ctx, b, e.reg, time.Time{}, true)
+	out, _ := e.enc.encode(ctx, b, e.reg, time.Time{})
 	if cerr := ctx.Err(); cerr != nil {
 		return b, fmt.Errorf("notch: otlp: encoding request: %w", cerr)
 	}
@@ -339,7 +337,8 @@ func (e *Exporter) Export(ctx context.Context) error {
 // called, and passes the error of each failed export to onError, if it
 // isn't nil. Non-rejection warnings (HTTP 2xx with 0 rejected data points)
 // are passed to Config.OnWarning instead. The deadline for each export,
-// including retries, is one interval after it starts. Panics inside
+// including retries, is one interval or Config.Timeout, whichever comes
+// first. Panics inside
 // registry callbacks (OnCollect or *Func metrics) are isolated by the
 // registry rather than aborting exports; unexpected panics elsewhere during
 // an export are recovered and passed to onError. With Config.ExportAtStart,
@@ -402,9 +401,9 @@ func (e *Exporter) runExport(ctx context.Context, now time.Time, onError func(er
 	defer func() {
 		if r := recover(); r != nil {
 			if re, ok := r.(error); ok {
-				err = fmt.Errorf("notch: otlp: export panicked: %w", re)
+				err = fmt.Errorf("notch: otlp: export panicked: %w", e.redactError(re))
 			} else {
-				err = fmt.Errorf("notch: otlp: export panicked: %v", r)
+				err = fmt.Errorf("notch: otlp: export panicked: %s", e.redactString(fmt.Sprint(r)))
 			}
 		}
 		if err != nil && onError != nil && ctx.Err() == nil && !e.shut.Load() {
@@ -424,17 +423,21 @@ func (e *Exporter) runExport(ctx context.Context, now time.Time, onError func(er
 			}
 			continue
 		}
-		ectx, cancel := context.WithDeadline(ctx, due)
-		stopAbort := context.AfterFunc(e.abort, cancel)
-		err = e.export(ectx, false, true)
-		stopAbort()
-		cancel()
+		err = e.runExportAttempt(ctx, due)
 		if err == errWaitRetryAfter {
 			err = nil
 			continue
 		}
 		return
 	}
+}
+
+func (e *Exporter) runExportAttempt(ctx context.Context, due time.Time) error {
+	ectx, cancel := context.WithDeadline(ctx, due)
+	defer cancel()
+	stopAbort := context.AfterFunc(e.abort, cancel)
+	defer stopAbort()
+	return e.export(ectx, false, true)
 }
 
 // Shutdown stops the exporter and exports the latest values one last
@@ -455,8 +458,16 @@ func (e *Exporter) Shutdown(ctx context.Context) error {
 			return fmt.Errorf("notch: otlp: %w", ctx.Err())
 		}
 	}
-	defer close(e.shutDone)
-	e.stop()
-	defer e.abortRun()
-	return e.export(ctx, true, false)
+	var warn string
+	var err error
+	func() {
+		defer close(e.shutDone)
+		e.stop()
+		defer e.abortRun()
+		warn, err = e.exportLocked(ctx, true, false)
+	}()
+	if err == nil && warn != "" && e.onWarning != nil {
+		e.onWarning(warn)
+	}
+	return err
 }

@@ -66,7 +66,7 @@ func FuzzEncodeStrings(f *testing.F) {
 		r := notch.NewRegistry(notch.WithMaxLabelValueLength(0))
 		notch.Must(r.Scope().GaugeVec("g", help, []string{"v"})).With(value).Set(1)
 		e := newEncoder(nil, modulePath, "", time.Unix(0, 1))
-		b, _ := e.encode(context.Background(), nil, r, time.Unix(0, 2), false)
+		b, _ := e.encode(context.Background(), nil, r, time.Unix(0, 2))
 		got := decodeRequest(t, b)
 		m := got.metrics[0]
 		if want := strings.ToValidUTF8(help, "\uFFFD"); m.description != want {
@@ -96,6 +96,7 @@ func FuzzParseEndpoint(f *testing.F) {
 		"http://",
 		"http://collector/%zz",
 		" http://collector",
+		"http://00? #",
 		"http://[::1]:4318/v1/metrics",
 	} {
 		f.Add(s)

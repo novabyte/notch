@@ -36,8 +36,8 @@ func TestEncodeStates(t *testing.T) {
 		e := newEncoder(nil, modulePath, "", time.Unix(0, 1))
 		check := func(step string, states int) {
 			t.Helper()
-			got, _ := e.encode(context.Background(), nil, r, time.Unix(0, 2), false)
-			want, _ := newEncoder(nil, modulePath, "", time.Unix(0, 1)).encode(context.Background(), nil, r, time.Unix(0, 2), false)
+			got, _ := e.encode(context.Background(), nil, r, time.Unix(0, 2))
+			want, _ := newEncoder(nil, modulePath, "", time.Unix(0, 1)).encode(context.Background(), nil, r, time.Unix(0, 2))
 			if !bytes.Equal(got, want) {
 				t.Errorf("%s: got\n%s\nwant\n%s", step, decodeRequest(t, got).render(), decodeRequest(t, want).render())
 			}
@@ -81,13 +81,13 @@ func TestEncodeStatesOrderShrink(t *testing.T) {
 		v.With(fmt.Sprint(i)).Inc()
 	}
 	e := newEncoder(nil, modulePath, "", time.Unix(0, 1))
-	e.encode(context.Background(), nil, r, time.Unix(0, 2), false)
+	e.encode(context.Background(), nil, r, time.Unix(0, 2))
 	if cap(e.states.order) < 2048 {
 		t.Fatalf("order cap = %d, want >= 2048", cap(e.states.order))
 	}
 	v.Reset()
 	v.With("one").Inc()
-	e.encode(context.Background(), nil, r, time.Unix(0, 3), false)
+	e.encode(context.Background(), nil, r, time.Unix(0, 3))
 	if got := cap(e.states.order); got > 64 {
 		t.Errorf("order cap after shrink = %d, want <= 64", got)
 	}

@@ -172,6 +172,15 @@ func sumOf(vs []float64) float64 {
 	return s
 }
 
+func hasNegative(vs []float64) bool {
+	for _, v := range vs {
+		if v < 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func near(a, b float64) bool {
 	return a == b || math.Abs(a-b) <= 1e-9*max(1, math.Abs(a), math.Abs(b))
 }
@@ -343,8 +352,12 @@ func (f *family) checkPoint(t *testing.T, key string, s *series, p *point, w win
 		}
 	case histogramKind:
 		vs := s.observations(w)
-		if uint64(p.Count) != uint64(len(vs)) || !near(float64(p.Sum), sumOf(vs)) {
-			t.Errorf("%s: count %d and sum %v, want %d and %v", key, p.Count, p.Sum, len(vs), sumOf(vs))
+		wantSum := sumOf(vs)
+		if hasNegative(vs) {
+			wantSum = 0
+		}
+		if uint64(p.Count) != uint64(len(vs)) || !near(float64(p.Sum), wantSum) {
+			t.Errorf("%s: count %d and sum %v, want %d and %v", key, p.Count, p.Sum, len(vs), wantSum)
 		}
 		if p.Min != nil || p.Max != nil {
 			t.Errorf("%s: min %v and max %v, want none", key, p.Min, p.Max)

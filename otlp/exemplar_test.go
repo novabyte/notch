@@ -69,7 +69,7 @@ func TestEncodeExemplars(t *testing.T) {
 	notch.Must(r.Scope().Counter("untraced_total", "", notch.WithExemplars())).AddWithExemplar(1, notch.TraceContext{})
 
 	e := newEncoder(nil, modulePath, "", time.Unix(0, 100))
-	b, _ := e.encode(context.Background(), nil, r, time.Unix(1, 0), false)
+	b, _ := e.encode(context.Background(), nil, r, time.Unix(1, 0))
 	req := decodeRequest(t, b)
 	req.normalizeStarts(t, 100, 100+uint64(sinceStart(r)))
 	req.normalizeExemplars(t, 100, 100+uint64(sinceStart(r)))
@@ -91,7 +91,7 @@ huge_total sum temporality=2 monotonic ""
   {} start=100 time=1000000000 double 1.8446744073709552e+19
     exemplar 22222222222222222222222222222222: double 1.8446744073709552e+19@T
 n exponential temporality=2 ""
-  {} start=100 time=1000000000 count=2 sum=-1.999 scale=3 zero=0 zt=2.938735877055719e-39 neg=7:[1] pos=-80:[1]
+  {} start=100 time=1000000000 count=2 scale=3 zero=0 zt=2.938735877055719e-39 neg=7:[1] pos=-80:[1]
     exemplar 77777777777777777777777777777777:7878787878787878 double -2@T
     exemplar 66666666666666666666666666666666:6767676767676767 double 0.001@T
 nb exponential temporality=2 ""

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/novabyte/notch"
@@ -116,7 +117,7 @@ func unknownService(args []string) string {
 var errURL = errors.New("want an http or https URL")
 
 func parseEndpoint(s string) (string, error) {
-	if s != strings.TrimSpace(s) {
+	if s == "" || strings.ContainsRune(s, '#') || strings.ContainsFunc(s, unicode.IsSpace) {
 		return "", errURL
 	}
 	u, err := url.Parse(s)
