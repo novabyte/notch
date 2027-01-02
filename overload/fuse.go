@@ -13,10 +13,18 @@ import (
 	"github.com/novabyte/notch"
 )
 
-// A FusePolicy says when a Throttle gives up cutting its limit: its fuse
+// defaultFusePolicy is the fixed fuse configuration used by Throttle: blow
+// after 19 melting steps in a 20-step window, and heal 5s later.
+var defaultFusePolicy = fusePolicy{
+	Melts:  19,
+	Window: 20,
+	Reset:  5 * time.Second,
+}
+
+// A fusePolicy says when a Throttle gives up cutting its limit: its fuse
 // blows at the step that makes Melts of the last Window steps melt it, and
 // heals Reset later. Each field picks its default when it's 0.
-type FusePolicy struct {
+type fusePolicy struct {
 	// Melts is how many of the last Window steps must melt the fuse for
 	// it to blow. Default Window - 1 (19), at least 1.
 	Melts int
@@ -30,7 +38,7 @@ type FusePolicy struct {
 	Reset time.Duration
 }
 
-func (p *FusePolicy) defaults() error {
+func (p *fusePolicy) defaults() error {
 	if p.Window == 0 {
 		p.Window = max(20, p.Melts)
 	}
@@ -55,7 +63,7 @@ func (p *FusePolicy) defaults() error {
 // the latest lowest. Its throttle's Step drives it, under the throttle's
 // mutex; blown and blows are atomic for Throttle.Blown and metrics.
 type fuse struct {
-	policy FusePolicy
+	policy fusePolicy
 	melts  uint64
 	healAt time.Time
 	blown  atomic.Bool

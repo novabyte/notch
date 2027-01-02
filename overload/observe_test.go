@@ -672,8 +672,8 @@ func TestObserverNativeReduce(t *testing.T) {
 	}
 	now = now.Add(time.Second)
 	checkQuantiles(t, o.Observe(now), 3, vs)
-	if sel.cur.schema != 3 {
-		t.Fatalf("schema %d before spreading the values, want 3", sel.cur.schema)
+	if sel.seriesLen == 0 || sel.series[0].schema != 3 {
+		t.Fatalf("schema %d before spreading the values, want 3", sel.series[0].schema)
 	}
 	// Values from 1ms to 8s take /a past its 20 buckets: it halves its
 	// resolution three times.
@@ -685,8 +685,8 @@ func TestObserverNativeReduce(t *testing.T) {
 	}
 	now = now.Add(time.Second)
 	rs := o.Observe(now)
-	if sel.cur.schema != 0 {
-		t.Fatalf("schema %d after spreading the values, want 0", sel.cur.schema)
+	if sel.seriesLen == 0 || sel.series[0].schema != 0 {
+		t.Fatalf("schema %d after spreading the values, want 0", sel.series[0].schema)
 	}
 	checkQuantiles(t, rs, 0, vs)
 	// /b starts at schema 3, so the family's buckets are merged at /a's.
@@ -855,8 +855,8 @@ func TestObserverSampleNames(t *testing.T) {
 	if v, ok := o.eval(throughput); !ok || v != 1 {
 		t.Errorf("throughput = %v, %v, want 1", v, ok)
 	}
-	if c := o.nodes[2].sel.cur; c.native || len(c.counts) != 0 {
-		t.Error("mean merged buckets it does not use")
+	if sel := o.nodes[2].sel; sel.seriesLen > 0 && (sel.series[0].native || len(sel.series[0].counts) != 0) {
+		t.Error("mean collected buckets it does not use")
 	}
 }
 
@@ -936,7 +936,7 @@ func TestPerSeriesDeltaOnSeriesExpiry(t *testing.T) {
 	}
 }
 
-func TestSignalWhereNotAndInScope(t *testing.T) {
+func TestSignalInScope(t *testing.T) {
 	reg := notch.NewRegistry()
 	scope := reg.Scope().Sub("edge").Tagged(notch.Labels{"env": "prod"})
 	c := notch.Must(scope.CounterVec("requests_total", "", []string{"code", "route"}))
@@ -947,11 +947,9 @@ func TestSignalWhereNotAndInScope(t *testing.T) {
 	plain.Add(25)
 
 	sig := Gauge("requests_total").
-		WhereNot(notch.Labels{"code": "500"}).
-		WhereNot(notch.Labels{"route": "/stream"}).
+		Where(notch.Labels{"code": "200", "route": "/api"}).
 		In(scope)
-	// WhereNot on a label that plain_total lacks must not reject the family.
-	plainSig := Gauge("plain_total").WhereNot(notch.Labels{"code": "500"}).In(scope)
+	plainSig := Gauge("plain_total").In(scope)
 
 	o := notch.Must(newObserver(reg,
 		Heuristic{Name: "good", Signal: sig, Threshold: 1000},
@@ -959,10 +957,10 @@ func TestSignalWhereNotAndInScope(t *testing.T) {
 	))
 	rs := o.Observe(time.Now())
 	if !rs[0].Valid || rs[0].Value != 100 {
-		t.Errorf("WhereNot+In = %+v, want 100", rs[0])
+		t.Errorf("Where+In = %+v, want 100", rs[0])
 	}
 	if !rs[1].Valid || rs[1].Value != 25 {
-		t.Errorf("WhereNot missing label = %+v, want 25", rs[1])
+		t.Errorf("In plain = %+v, want 25", rs[1])
 	}
 }
 

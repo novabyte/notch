@@ -175,7 +175,7 @@ func TestThrottlePriorities(t *testing.T) {
 			t.Error("Low request shed with tokens in the bucket, before any Normal one was")
 		}
 
-		r = newRig(t, ThrottleConfig{MaxLimit: 100, Fuse: FusePolicy{Melts: 1, Reset: time.Minute}})
+		r = newRig(t, ThrottleConfig{MaxLimit: 100})
 		if dec := r.th.Admit(Request{}); dec.Admitted || dec.Reason != ReasonLimit {
 			t.Fatalf("Normal request from empty bucket: %+v, want shed ReasonLimit", dec)
 		}
@@ -190,7 +190,11 @@ func TestThrottlePriorities(t *testing.T) {
 		if !r.th.Admit(Request{Priority: Low}).Admitted {
 			t.Error("Low request shed an Interval after the last Normal one was")
 		}
-		if rep := r.run(t, 1000, 500, 0.2); !rep.Blown {
+		var rep Report
+		for range defaultFusePolicy.Melts {
+			rep = r.run(t, 1000, 500, 0.2)
+		}
+		if !rep.Blown {
 			t.Fatalf("%+v, want the fuse blown", rep)
 		}
 		for range 100 {

@@ -442,12 +442,10 @@ func TestRetryStorm(t *testing.T) {
 	}
 }
 
-// TestFuseMeltsOne checks that FusePolicy{Melts: 1, Window: 1} heals
-// cleanly after a brownout instead of permanently re-blowing on the heal
-// step.
-func TestFuseMeltsOne(t *testing.T) {
+// TestFuseBrownoutHeal checks that a blown fuse heals cleanly after a
+// brownout instead of permanently re-blowing on the heal step.
+func TestFuseBrownoutHeal(t *testing.T) {
 	th := Protection(slo)
-	th.Fuse = overload.FusePolicy{Melts: 1, Window: 1, Reset: 2 * time.Second}
 	cfg := Config{
 		Workers: 16,
 		Timeout: time.Second,
@@ -455,18 +453,18 @@ func TestFuseMeltsOne(t *testing.T) {
 		Seed:    1,
 		Phases: []Phase{
 			{Name: "normal", Duration: 5 * time.Second, Rate: 800, Service: 10 * time.Millisecond},
-			{Name: "brownout", Duration: 6 * time.Second, Rate: 800, Service: 150 * time.Millisecond},
-			{Name: "recovery", Duration: 15 * time.Second, Rate: 800, Service: 10 * time.Millisecond},
+			{Name: "brownout", Duration: 10 * time.Second, Rate: 800, Service: 150 * time.Millisecond},
+			{Name: "recovery", Duration: 20 * time.Second, Rate: 800, Service: 10 * time.Millisecond},
 		},
 		Throttle: th,
 	}
 	rs := run(t, cfg)
-	t.Logf("melts=1:\n%s", table(rs))
+	t.Logf("brownout heal:\n%s", table(rs))
 	if rs[1].Blows == 0 {
 		t.Errorf("expected fuse blow during brownout:\n%s", table(rs))
 	}
 	if rs[2].Served < 0.8*rs[2].Offered {
-		t.Errorf("melts=1 failed to recover after heal:\n%s", table(rs))
+		t.Errorf("failed to recover after heal:\n%s", table(rs))
 	}
 }
 
@@ -548,9 +546,9 @@ func TestFairShareWithLowPriority(t *testing.T) {
 // TestSimLivenessProperty runs randomized multi-phase chaos schedules
 // (spikes, retry storms, brownouts, total hangs, heavy attackers, botnets,
 // slow clients, idle lulls) across Protection/Saturation, classic/native
-// histograms, fair-share, Low priority, MaxInFlight, and varied FusePolicy,
-// then asserts that every schedule fully recovers to open (+Inf limit, 0
-// shedding, 0 blown steps, >=99% Normal and Low goodput).
+// histograms, fair-share, Low priority, and MaxInFlight, then asserts that
+// every schedule fully recovers to open (+Inf limit, 0 shedding, 0 blown
+// steps, >=99% Normal and Low goodput).
 func TestSimLivenessProperty(t *testing.T) {
 	if race.Enabled {
 		t.Skip("a simulation runs on one goroutine")
@@ -585,12 +583,6 @@ func TestSimLivenessProperty(t *testing.T) {
 			flavor = "saturation"
 		} else {
 			th = Protection(slo)
-		}
-		melts := 1 + r.IntN(5)
-		th.Fuse = overload.FusePolicy{
-			Melts:  melts,
-			Window: melts + r.IntN(5),
-			Reset:  time.Duration(2+r.IntN(4)) * time.Second,
 		}
 		th.MinLimit = []float64{1, 5, 20}[r.IntN(3)]
 		if r.IntN(2) == 0 {
@@ -713,8 +705,8 @@ func TestSimLivenessProperty(t *testing.T) {
 			steadyNonOpen > 0 || steadyBlown > 0 ||
 			steady.Good < 0.99*steady.Offered ||
 			(lowShare > 0 && steady.LowOffered > 0 && steady.LowServed < 0.99*steady.LowOffered) {
-			t.Fatalf("seed %d (%s native=%v fair=%v maxIF=%d fuse=%+v minLimit=%v) failed liveness recovery (nonOpen=%d blown=%d):\n%s",
-				seed, flavor, cfg.Native, cfg.Fair, th.MaxInFlight, th.Fuse, th.MinLimit,
+			t.Fatalf("seed %d (%s native=%v fair=%v maxIF=%d minLimit=%v) failed liveness recovery (nonOpen=%d blown=%d):\n%s",
+				seed, flavor, cfg.Native, cfg.Fair, th.MaxInFlight, th.MinLimit,
 				steadyNonOpen, steadyBlown, table(rs))
 		}
 	}

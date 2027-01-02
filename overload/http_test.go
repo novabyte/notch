@@ -4,11 +4,13 @@
 package overload
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -151,7 +153,7 @@ func TestWrapHeaders(t *testing.T) {
 		{"plain", "GET", nil, "text/plain; charset=utf-8", true},
 		{"Connect unary", "POST", http.Header{"Content-Type": {"application/proto"}, "Connect-Protocol-Version": {"1"}}, "application/json", true},
 		{"gRPC", "POST", http.Header{"Content-Type": {"Application/GRPC+Proto"}}, "application/grpc+proto", true},
-		{"gRPC, another codec", "POST", http.Header{"Content-Type": {"application/grpc+msgpack", "application/grpc"}}, "application/grpc+msgpack", true},
+		{"gRPC, unknown codec falls back", "POST", http.Header{"Content-Type": {"application/grpc+msgpack", "application/grpc"}}, "application/grpc", true},
 		{"gRPC-Web", "POST", http.Header{"Content-Type": {"application/GRPC-Web-Text"}}, "application/grpc-web-text", true},
 		{"Connect streaming", "POST", http.Header{"Content-Type": {"application/connect+json"}}, "application/connect+json", true},
 		{"Connect streaming, mixed case", "POST", http.Header{"Content-Type": {"Application/Connect+Proto"}}, "application/connect+proto", true},
@@ -184,7 +186,7 @@ func TestWrapHeaders(t *testing.T) {
 // which the shed responses pick at random.
 func TestRetryHints(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		r := newRig(t, ThrottleConfig{Fuse: FusePolicy{Melts: 1, Reset: 8 * time.Second}})
+		r := newRig(t, ThrottleConfig{})
 		check := func(name string, secs, millis []string) {
 			t.Helper()
 			hints := r.th.hints.Load()
@@ -195,12 +197,16 @@ func TestRetryHints(t *testing.T) {
 			}
 		}
 		check("ok", []string{"1", "1", "1", "1", "1", "1", "1", "1"}, []string{"250", "281", "312", "343", "375", "406", "437", "468"})
-		if rep := r.run(t, 1000, 500, 0.2); !rep.Blown {
+		var rep Report
+		for range defaultFusePolicy.Melts {
+			rep = r.run(t, 1000, 500, 0.2)
+		}
+		if !rep.Blown {
 			t.Fatalf("%+v, want the fuse blown", rep)
 		}
-		check("blown", []string{"8", "9", "10", "11", "12", "13", "14", "15"}, []string{"8000", "9000", "10000", "11000", "12000", "13000", "14000", "15000"})
+		check("blown", []string{"5", "6", "7", "7", "8", "9", "9", "10"}, []string{"5000", "5625", "6250", "6875", "7500", "8125", "8750", "9375"})
 		r.run(t, 1000, -1, 0.01)
-		check("blown a second", []string{"7", "8", "9", "10", "11", "12", "13", "14"}, []string{"7000", "7875", "8750", "9625", "10500", "11375", "12250", "13125"})
+		check("blown a second", []string{"4", "5", "5", "6", "6", "7", "7", "8"}, []string{"4000", "4500", "5000", "5500", "6000", "6500", "7000", "7500"})
 		// The responses pick each variant.
 		h := r.th.Wrap(http.NotFoundHandler())
 		seen, after := map[string]bool{}, map[string]bool{}
@@ -218,8 +224,8 @@ func TestRetryHints(t *testing.T) {
 				after[ra] = true
 			}
 		}
-		if len(seen) != hintVariants || len(after) != hintVariants {
-			t.Errorf("pushbacks %v, Retry-After %v, want %d variants each", seen, after, hintVariants)
+		if len(seen) != hintVariants || len(after) != 5 {
+			t.Errorf("pushbacks %v, Retry-After %v, want %d and 5 variants", seen, after, hintVariants)
 		}
 	})
 }
@@ -342,31 +348,16 @@ func TestWrapShareShed429AndResourceExhausted(t *testing.T) {
 	})
 }
 
-func TestWrapCustomRejectAndHTTP1UnreadBody(t *testing.T) {
-	var gotDec Decision
-	r := newRig(t, ThrottleConfig{
-		MinLimit: 1e-9, MaxLimit: 1e-9,
-		Reject: func(w http.ResponseWriter, _ *http.Request, dec Decision) {
-			gotDec = dec
-			w.WriteHeader(http.StatusTooManyRequests)
-		},
-	})
+func TestWrapHTTP1UnreadBody(t *testing.T) {
+	// Shedding on HTTP/1.1 with unread body sets Connection: close.
+	r := newRig(t, ThrottleConfig{MinLimit: 1e-9, MaxLimit: 1e-9})
 	h := r.th.Wrap(http.NotFoundHandler())
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
-	if w.Code != http.StatusTooManyRequests || gotDec.Admitted || gotDec.Reason != ReasonLimit || gotDec.RetryAfter <= 0 {
-		t.Errorf("custom Reject: code=%d dec=%+v", w.Code, gotDec)
-	}
-
-	// Default reject on HTTP/1.1 with unread body sets Connection: close.
-	r2 := newRig(t, ThrottleConfig{MinLimit: 1e-9, MaxLimit: 1e-9})
-	h2 := r2.th.Wrap(http.NotFoundHandler())
-	w2 := httptest.NewRecorder()
 	req := httptest.NewRequest("POST", "/upload", strings.NewReader("unread-payload"))
 	req.ProtoMajor = 1
-	h2.ServeHTTP(w2, req)
-	if w2.Code != http.StatusServiceUnavailable || w2.Header().Get("Connection") != "close" {
-		t.Errorf("HTTP/1 unread body shed: code=%d connection=%q", w2.Code, w2.Header().Get("Connection"))
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Connection") != "close" {
+		t.Errorf("HTTP/1 unread body shed: code=%d connection=%q", w.Code, w.Header().Get("Connection"))
 	}
 }
 
@@ -470,4 +461,84 @@ func TestWrapClassifyPanicHEADUntrustedMediaAndGRPCErrorGoodput(t *testing.T) {
 			t.Errorf("gRPC goodput = %v, want 4 (excluding Grpc-Status=13)", rep.Throughput)
 		}
 	})
+}
+
+type fullTestWriter struct {
+	statusWriter
+	flushed   bool
+	hijacked  bool
+	readFromN int64
+	wroteStr  string
+	buf       bytes.Buffer
+}
+
+func (w *fullTestWriter) Write(p []byte) (int, error) { return w.buf.Write(p) }
+func (w *fullTestWriter) WriteString(s string) (int, error) {
+	w.wroteStr += s
+	return w.buf.WriteString(s)
+}
+func (w *fullTestWriter) Flush() { w.flushed = true }
+func (w *fullTestWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	w.hijacked = true
+	return nil, nil, nil
+}
+func (w *fullTestWriter) ReadFrom(r io.Reader) (int64, error) {
+	n, err := w.buf.ReadFrom(r)
+	w.readFromN += n
+	return n, err
+}
+
+func TestWrapWriterInterfaces(t *testing.T) {
+	th := notch.Must(NewThrottle(nil, ThrottleConfig{}))
+
+	// Plain statusWriter: must NOT implement Flusher or Hijacker, must support
+	// Unwrap, WriteString, and ReadFrom fallback.
+	sw := &statusWriter{h: http.Header{}}
+	th.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if _, ok := w.(http.Flusher); ok {
+			t.Error("plain writer unexpectedly implements http.Flusher")
+		}
+		if _, ok := w.(http.Hijacker); ok {
+			t.Error("plain writer unexpectedly implements http.Hijacker")
+		}
+		if u, ok := w.(interface{ Unwrap() http.ResponseWriter }); !ok || u.Unwrap() != sw {
+			t.Errorf("Unwrap() did not return underlying writer")
+		}
+		if _, err := io.WriteString(w, "hi"); err != nil {
+			t.Errorf("WriteString: %v", err)
+		}
+		if n, err := io.Copy(w, struct{ io.Reader }{strings.NewReader("copy")}); err != nil || n != 4 {
+			t.Errorf("ReadFrom fallback: n=%d err=%v, want 4, nil", n, err)
+		}
+	})).ServeHTTP(sw, httptest.NewRequest("GET", "/", nil))
+
+	// Full writer: must preserve Flusher, Hijacker, ReaderFrom, StringWriter, Unwrap.
+	fw := &fullTestWriter{statusWriter: statusWriter{h: http.Header{}}}
+	th.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fl, ok := w.(http.Flusher)
+		if !ok {
+			t.Fatal("full writer missing http.Flusher")
+		}
+		fl.Flush()
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Fatal("full writer missing http.Hijacker")
+		}
+		if _, _, err := hj.Hijack(); err != nil {
+			t.Errorf("Hijack: %v", err)
+		}
+		if _, err := io.WriteString(w, "hello "); err != nil {
+			t.Errorf("WriteString: %v", err)
+		}
+		if n, err := io.Copy(w, struct{ io.Reader }{strings.NewReader("world")}); err != nil || n != 5 {
+			t.Errorf("ReadFrom: n=%d err=%v, want 5, nil", n, err)
+		}
+		if u, ok := w.(interface{ Unwrap() http.ResponseWriter }); !ok || u.Unwrap() != fw {
+			t.Errorf("Unwrap() did not return underlying fullTestWriter")
+		}
+	})).ServeHTTP(fw, httptest.NewRequest("GET", "/", nil))
+	if !fw.flushed || !fw.hijacked || fw.wroteStr != "hello " || fw.readFromN != 5 || fw.buf.String() != "hello world" {
+		t.Errorf("full writer state: flushed=%v hijacked=%v wroteStr=%q readFromN=%d buf=%q",
+			fw.flushed, fw.hijacked, fw.wroteStr, fw.readFromN, fw.buf.String())
+	}
 }

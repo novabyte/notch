@@ -41,11 +41,12 @@ func soakDuration() time.Duration {
 }
 
 // TestSoak runs a real HTTP/Connect/gRPC server protected by Throttle.Wrap,
-// httpmetrics.Server, and Pool under concurrent fault waves (pool saturation,
-// slow downstream stalls, server 500s, gRPC UNAVAILABLE, Classify panics,
-// context cancellations, abusive fair-share keys, Low/Normal/Critical
-// priorities, live SetMode toggles, and concurrent Prometheus scrapes), then
-// verifies strict zero-leak, full-open recovery on calm traffic.
+// httpmetrics.Server, and a bounded worker semaphore under concurrent fault
+// waves (pool saturation, slow downstream stalls, server 500s, gRPC
+// UNAVAILABLE, Classify panics, context cancellations, abusive fair-share
+// keys, Low/Normal/Critical priorities, live SetMode toggles, and concurrent
+// Prometheus scrapes), then verifies strict zero-leak, full-open recovery on
+// calm traffic.
 func TestSoak(t *testing.T) {
 	dur := soakDuration()
 	seed := *soakSeed
@@ -64,9 +65,34 @@ func TestSoak(t *testing.T) {
 	reg := notch.NewRegistry()
 	scope := reg.Scope()
 
-	pool, err := overload.NewPool(scope, "db", 8)
-	if err != nil {
-		t.Fatal(err)
+	dbWait := notch.Must(scope.Histogram("db_wait_seconds", "Time requests waited for a DB slot.",
+		notch.DurationBuckets(time.Millisecond, 2*time.Millisecond, 5*time.Millisecond, 10*time.Millisecond, 25*time.Millisecond, 50*time.Millisecond, 100*time.Millisecond),
+		notch.WithUnit("seconds"),
+	))
+	dbInFlight := notch.Must(scope.IntGauge("db_requests", "Requests waiting for or holding a DB slot."))
+	dbSem := make(chan struct{}, 8)
+	var dbActive atomic.Int64
+	acquireDB := func(ctx context.Context) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		dbInFlight.Add(1)
+		start := time.Now()
+		select {
+		case dbSem <- struct{}{}:
+			dbActive.Add(1)
+			dbWait.ObserveDuration(time.Since(start))
+			return nil
+		case <-ctx.Done():
+			dbInFlight.Add(-1)
+			dbWait.ObserveDuration(time.Since(start))
+			return ctx.Err()
+		}
+	}
+	releaseDB := func() {
+		<-dbSem
+		dbActive.Add(-1)
+		dbInFlight.Add(-1)
 	}
 
 	hm, err := httpmetrics.NewServer(scope, httpmetrics.ServerConfig{
@@ -85,12 +111,11 @@ func TestSoak(t *testing.T) {
 	var scrapeCount atomic.Int64
 
 	th, err := overload.NewThrottle(scope, overload.ThrottleConfig{
-		Heuristics:  pool.Heuristics(15 * time.Millisecond),
+		Heuristics:  overload.SaturationHeuristics(15*time.Millisecond, "db_wait_seconds", "db_requests"),
 		Throughput:  overload.HTTPThroughput(),
 		Interval:    50 * time.Millisecond,
 		MinLimit:    2,
 		MaxInFlight: 64,
-		Fuse:        overload.FusePolicy{Melts: 2, Window: 4, Reset: 150 * time.Millisecond},
 		Logger:      slog.New(slog.DiscardHandler),
 		Classify: func(r *http.Request) overload.Request {
 			if r.Header.Get("X-Panic-Classify") == "1" {
@@ -119,11 +144,11 @@ func TestSoak(t *testing.T) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/work", func(w http.ResponseWriter, r *http.Request) {
-		if err := pool.Acquire(r.Context()); err != nil {
+		if err := acquireDB(r.Context()); err != nil {
 			http.Error(w, "canceled", http.StatusRequestTimeout)
 			return
 		}
-		defer pool.Release()
+		defer releaseDB()
 
 		if chaos.Load() {
 			switch r.Header.Get("X-Fault") {
@@ -347,8 +372,8 @@ func TestSoak(t *testing.T) {
 	if got := th.InFlight(); got != 0 {
 		t.Fatalf("Throttle.InFlight leaked after soak: %d", got)
 	}
-	if got := pool.Len(); got != 0 {
-		t.Fatalf("Pool.Len leaked after soak: %d", got)
+	if got := dbActive.Load(); got != 0 {
+		t.Fatalf("DB semaphore leaked after soak: %d", got)
 	}
 
 	// Mandatory post-soak calm recovery verification: force ModeEnforce, clear
@@ -358,7 +383,7 @@ func TestSoak(t *testing.T) {
 	chaos.Store(false)
 	th.SetMode(overload.ModeEnforce)
 
-	deadline := time.Now().Add(4 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	recovered := false
 	for time.Now().Before(deadline) {
 		if !th.Blown() && math.IsInf(th.Limit(), 1) {
@@ -424,8 +449,8 @@ func TestSoak(t *testing.T) {
 	if got := th.InFlight(); got != 0 {
 		t.Fatalf("Throttle.InFlight non-zero after shutdown: %d", got)
 	}
-	if got := pool.Len(); got != 0 {
-		t.Fatalf("Pool.Len non-zero after shutdown: %d", got)
+	if got := dbActive.Load(); got != 0 {
+		t.Fatalf("DB semaphore non-zero after shutdown: %d", got)
 	}
 
 	t.Logf("soak stats: shed=%d classify_panics=%d critical=%d low=%d mode_flips=%d scrapes=%d",

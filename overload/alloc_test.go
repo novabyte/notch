@@ -4,8 +4,10 @@
 package overload
 
 import (
+	"bufio"
 	"context"
 	"math"
+	"net"
 	"net/http"
 	"testing"
 	"testing/synctest"
@@ -15,6 +17,15 @@ import (
 	"github.com/novabyte/notch/collectors"
 	"github.com/novabyte/notch/internal/race"
 )
+
+type flushHijackStatusWriter struct {
+	statusWriter
+}
+
+func (w *flushHijackStatusWriter) Flush() {}
+func (w *flushHijackStatusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return nil, nil, nil
+}
 
 // TestAdmitAllocations checks that the per-request paths don't allocate:
 // admission while unlimited, admitted and shed, of a known client or of any
@@ -82,6 +93,8 @@ func TestAdmitAllocations(t *testing.T) {
 		openH := openRig.th.Wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 		req, _ := http.NewRequest("GET", "/", nil)
 		check("Wrap admitted", func() { openH.ServeHTTP(w, req) })
+		fhw := &flushHijackStatusWriter{statusWriter: statusWriter{h: http.Header{}}}
+		check("Wrap admitted Flusher+Hijacker", func() { openH.ServeHTTP(fhw, req) })
 		// Verify Wrap shed path allocates 0 across every protocol, Classify, and OPTIONS.
 		for _, tc := range []struct {
 			name   string

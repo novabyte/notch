@@ -9,7 +9,7 @@ import (
 )
 
 func TestFuseMeltsOneHeal(t *testing.T) {
-	p := FusePolicy{Melts: 1, Window: 1, Reset: 2 * time.Second}
+	p := fusePolicy{Melts: 1, Window: 1, Reset: 2 * time.Second}
 	if err := p.defaults(); err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +42,7 @@ func TestFuseMeltsOneHeal(t *testing.T) {
 }
 
 func TestFusePolicyValidation(t *testing.T) {
-	for _, p := range []FusePolicy{
+	for _, p := range []fusePolicy{
 		{Melts: -1},
 		{Window: -1},
 		{Melts: 5, Window: 3},
@@ -51,6 +51,21 @@ func TestFusePolicyValidation(t *testing.T) {
 	} {
 		if err := p.defaults(); err == nil {
 			t.Errorf("defaults(%+v) = nil, want error", p)
+		}
+	}
+	for _, c := range []struct {
+		in, want fusePolicy
+	}{
+		{fusePolicy{}, fusePolicy{Melts: 19, Window: 20, Reset: 5 * time.Second}},
+		{fusePolicy{Reset: time.Second}, fusePolicy{Melts: 19, Window: 20, Reset: time.Second}},
+		{fusePolicy{Melts: 3}, fusePolicy{Melts: 3, Window: 20, Reset: 5 * time.Second}},
+		{fusePolicy{Window: 8}, fusePolicy{Melts: 7, Window: 8, Reset: 5 * time.Second}},
+		{fusePolicy{Window: 1}, fusePolicy{Melts: 1, Window: 1, Reset: 5 * time.Second}},
+		{fusePolicy{Melts: 30}, fusePolicy{Melts: 30, Window: 30, Reset: 5 * time.Second}},
+	} {
+		got := c.in
+		if err := got.defaults(); err != nil || got != c.want {
+			t.Errorf("fuse policy %+v: %+v, %v, want %+v", c.in, got, err, c.want)
 		}
 	}
 }

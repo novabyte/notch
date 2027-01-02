@@ -283,9 +283,6 @@ func (o *observer) eval(n *node) (float64, bool) {
 		}
 		v = dsTotal / dcTotal
 	case opQuantile:
-		if !cur.hist {
-			return 0, false
-		}
 		if sel.seriesLen > 0 && sel.series[0].native {
 			var ok bool
 			if v, ok = o.nativeQuantileSeries(n, sel); !ok {

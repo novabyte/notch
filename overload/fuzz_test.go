@@ -478,9 +478,6 @@ func (w *world) signal(in *fuzzInput) Signal {
 	if len(where) > 0 {
 		s = s.Where(where)
 	}
-	if len(f.labels) > 0 && in.intn(4) == 0 {
-		s = s.WhereNot(notch.Labels{f.labels[in.intn(len(f.labels))]: in.labelValue()})
-	}
 	if strings.HasSuffix(name, "_bucket") && in.intn(2) == 0 {
 		le := "+Inf"
 		if i := in.intn(len(f.bounds) + 2); i < len(f.bounds) {
@@ -504,8 +501,6 @@ func FuzzStep(f *testing.F) {
 			in := &fuzzInput{data}
 			var waitVal, poolVal, schedVal, tputVal float64
 			var waitOK, poolOK, schedOK, tputOK bool
-			melts := 1 + in.intn(5)
-			window := melts + in.intn(5)
 			cfg := ThrottleConfig{
 				Heuristics: []Heuristic{
 					{Name: "wait", Signal: Func(func() (float64, bool) { return waitVal, waitOK }), Threshold: 0.05, Binary: true, Group: "pool"},
@@ -515,7 +510,6 @@ func FuzzStep(f *testing.F) {
 				Throughput: Func(func() (float64, bool) { return tputVal, tputOK }),
 				MinLimit:   1,
 				MaxLimit:   10000,
-				Fuse:       FusePolicy{Melts: melts, Window: window, Reset: time.Second},
 			}
 			th, err := NewThrottle(nil, cfg)
 			if err != nil {
@@ -569,8 +563,8 @@ func (h fuzzPanicHandler) Handle(ctx context.Context, r slog.Record) error {
 }
 
 // FuzzThrottleLiveness drives Throttle through arbitrary combinations of
-// callback panics (Func, OnStep, Logger), canceled steps and stale
-// policies, fair-share/priority/MaxInFlight/SetMode churn, and idle/NaN/Inf
+// callback panics (Func, Logger), canceled steps and stale fail-open,
+// fair-share/priority/MaxInFlight/SetMode churn, and idle/NaN/Inf
 // anomalies, then asserts strict monotonic recovery back to full admission.
 func FuzzThrottleLiveness(f *testing.F) {
 	f.Add([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
@@ -601,20 +595,12 @@ func checkThrottleLiveness(t *testing.T, data []byte) {
 
 		var waitVal, poolVal, schedVal, tputVal float64
 		var waitOK, poolOK, schedOK, tputOK bool
-		var panicFunc, panicOnStep, panicLogger atomic.Bool
+		var panicFunc, panicLogger atomic.Bool
 
-		melts := 1 + in.intn(5)
-		window := melts + in.intn(5)
-		resetDur := []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second}[in.intn(3)]
 		minLimit := []float64{0.5, 1, 5, 20}[in.intn(4)]
 		maxLimit := math.Inf(1)
 		if in.intn(2) == 0 {
 			maxLimit = []float64{100, 500, 5000}[in.intn(3)]
-		}
-		stalePolicy := []StalePolicy{StaleFailOpen, StaleFallbackLimit, StaleHoldLast}[in.intn(3)]
-		fallbackLimit := 0.0
-		if stalePolicy == StaleFallbackLimit {
-			fallbackLimit = 50
 		}
 		maxInFlight := []int{0, 4, 16}[in.intn(3)]
 
@@ -636,20 +622,12 @@ func checkThrottleLiveness(t *testing.T, data []byte) {
 				{Name: "pool", Signal: Func(func() (float64, bool) { return poolVal, poolOK }), Threshold: 0.05, Group: "pool"},
 				{Name: "sched", Signal: Func(func() (float64, bool) { return schedVal, schedOK }), Threshold: 0.1, Binary: true, Group: "cpu"},
 			},
-			Throughput:    Func(func() (float64, bool) { return tputVal, tputOK }),
-			Interval:      250 * time.Millisecond,
-			MinLimit:      minLimit,
-			MaxLimit:      maxLimit,
-			MaxInFlight:   maxInFlight,
-			StalePolicy:   stalePolicy,
-			FallbackLimit: fallbackLimit,
-			Fuse:          FusePolicy{Melts: melts, Window: window, Reset: resetDur},
-			Logger:        slog.New(fuzzPanicHandler{Handler: discard, shouldPanic: &panicLogger}),
-			OnStep: func(Report) {
-				if panicOnStep.Load() {
-					panic("injected OnStep panic")
-				}
-			},
+			Throughput:  Func(func() (float64, bool) { return tputVal, tputOK }),
+			Interval:    250 * time.Millisecond,
+			MinLimit:    minLimit,
+			MaxLimit:    maxLimit,
+			MaxInFlight: maxInFlight,
+			Logger:      slog.New(fuzzPanicHandler{Handler: discard, shouldPanic: &panicLogger}),
 		}
 
 		th, err := NewThrottle(nil, cfg)
@@ -718,10 +696,10 @@ func checkThrottleLiveness(t *testing.T, data []byte) {
 				time.Sleep(dt)
 			}
 
-			action := in.intn(11)
+			action := in.intn(10)
 			switch action {
 			case 0:
-				// Canceled context step must not wedge or advance stepped.
+				// Canceled context step must not wedge or advance lastStepped.
 				th.stepContext(canceledCtx)
 			case 1:
 				// Signal panic (optionally combined with panicking logger).
@@ -746,29 +724,17 @@ func checkThrottleLiveness(t *testing.T, data []byte) {
 					}
 				}
 			case 2:
-				// OnStep panic must fail open without deadlocking stepMu.
-				panicOnStep.Store(true)
-				th.Step()
-				panicOnStep.Store(false)
-				if th.Mode() != ModeOff {
-					if th.Blown() || !math.IsInf(th.Limit(), 1) || !th.Allow() {
-						t.Fatalf("did not fail open after OnStep panic: limit=%v blown=%v", th.Limit(), th.Blown())
-					}
-				}
-			case 3:
-				// Advance past openAfter without stepping and verify StalePolicy.
+				// Advance past openAfter without stepping and verify fail-open.
 				time.Sleep(time.Duration(openIntervals+2) * cfg.Interval)
 				if th.Mode() != ModeOff {
 					if got := th.stateName(); got != "stale" {
 						t.Fatalf("stateName = %q past openAfter, want stale", got)
 					}
-					if stalePolicy == StaleFailOpen {
-						if !th.Admit(Request{Key: "quiet", Priority: Normal}).Admitted {
-							t.Fatalf("StaleFailOpen rejected Normal request while stale")
-						}
-						if !th.Admit(Request{Key: "quiet", Priority: Low}).Admitted {
-							t.Fatalf("StaleFailOpen rejected Low request while stale")
-						}
+					if !th.Admit(Request{Key: "quiet", Priority: Normal}).Admitted {
+						t.Fatalf("stale throttle rejected Normal request")
+					}
+					if !th.Admit(Request{Key: "quiet", Priority: Low}).Admitted {
+						t.Fatalf("stale throttle rejected Low request")
 					}
 				}
 			default:
@@ -792,7 +758,7 @@ func checkThrottleLiveness(t *testing.T, data []byte) {
 		schedVal, schedOK = 0.001, true
 		tputVal, tputOK = 50, true
 
-		maxSteps := int(resetDur/cfg.Interval) + 150
+		maxSteps := int(defaultFusePolicy.Reset/cfg.Interval) + 150
 		recovered := false
 		prevLimit := 0.0
 		haveCoolUnblown := false

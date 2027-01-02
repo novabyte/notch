@@ -49,21 +49,24 @@ func ExampleThrottle() {
 }
 
 // ExampleThrottle_Wrap protects a server instrumented with httpmetrics,
-// an overload.Pool, and the Go runtime collectors. Its health checks and
-// metrics are Critical, so the throttle never sheds them, and its clients
-// are the API keys of their requests.
+// a bounded worker semaphore, and the Go runtime collectors. Its health checks
+// are Critical, so the throttle never sheds them, and its clients are the API
+// keys of their requests.
 func ExampleThrottle_Wrap() {
 	reg := notch.NewRegistry()
-	if err := collectors.RegisterGo(reg.Scope()); err != nil {
+	scope := reg.Scope()
+	if err := collectors.RegisterGo(scope); err != nil {
 		panic(err)
 	}
-	if err := collectors.RegisterGoRuntimeMetrics(reg.Scope()); err != nil {
+	if err := collectors.RegisterGoRuntimeMetrics(scope); err != nil {
 		panic(err)
 	}
-	pool := notch.Must(overload.NewPool(reg.Scope(), "worker", 16))
-	server := notch.Must(httpmetrics.NewServer(reg.Scope(), httpmetrics.ServerConfig{}))
-	throttle := notch.Must(overload.NewThrottle(reg.Scope(), overload.ThrottleConfig{
-		Heuristics: pool.Heuristics(100 * time.Millisecond),
+	wait := notch.Must(scope.Histogram("worker_wait_seconds", "Time requests waited for a worker.", notch.DefaultBuckets()))
+	inPool := notch.Must(scope.IntGauge("worker_requests", "Requests waiting for a worker or holding one."))
+	workers := make(chan struct{}, 16)
+	server := notch.Must(httpmetrics.NewServer(scope, httpmetrics.ServerConfig{}))
+	throttle := notch.Must(overload.NewThrottle(scope, overload.ThrottleConfig{
+		Heuristics: overload.SaturationHeuristics(100*time.Millisecond, "worker_wait_seconds", "worker_requests"),
 		Throughput: overload.HTTPThroughput(),
 		Classify: func(r *http.Request) overload.Request {
 			if r.URL.Path == "/healthz" {
@@ -84,11 +87,18 @@ func ExampleThrottle_Wrap() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /hello", func(w http.ResponseWriter, r *http.Request) {
-		if err := pool.Acquire(r.Context()); err != nil {
+		inPool.Inc()
+		defer inPool.Dec()
+		start := time.Now()
+		select {
+		case workers <- struct{}{}:
+			wait.ObserveSince(start)
+			defer func() { <-workers }()
+		case <-r.Context().Done():
+			wait.ObserveSince(start)
 			http.Error(w, "canceled", http.StatusServiceUnavailable)
 			return
 		}
-		defer pool.Release()
 		fmt.Fprintln(w, "hello")
 	})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {})

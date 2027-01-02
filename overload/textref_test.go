@@ -39,11 +39,10 @@ type textNode struct {
 }
 
 type textSelector struct {
-	name     string
-	where    []labelPair
-	notWhere []labelPair
-	cur      textSample
-	series   map[string]*textSeries
+	name   string
+	where  []labelPair
+	cur    textSample
+	series map[string]*textSeries
 }
 
 type textSeries struct {
@@ -93,20 +92,17 @@ func (o *textObserver) compile(s Signal) (*textNode, error) {
 	if s.op == opRate || s.op == opMean || s.op == opQuantile {
 		n.seriesBase = map[string]*textSeries{}
 	}
-	var where, notWhere []labelPair
+	var where []labelPair
 	for _, p := range s.where {
 		where = append(where, labelPair{p.name, escapeLabelValue(p.value)})
 	}
-	for _, p := range s.notWhere {
-		notWhere = append(notWhere, labelPair{p.name, escapeLabelValue(p.value)})
-	}
 	for _, sel := range o.sels {
-		if sel.name == s.name && slices.Equal(sel.where, where) && slices.Equal(sel.notWhere, notWhere) {
+		if sel.name == s.name && slices.Equal(sel.where, where) {
 			n.sel = sel
 			return n, nil
 		}
 	}
-	n.sel = &textSelector{name: s.name, where: where, notWhere: notWhere, series: map[string]*textSeries{}}
+	n.sel = &textSelector{name: s.name, where: where, series: map[string]*textSeries{}}
 	o.sels = append(o.sels, n.sel)
 	return n, nil
 }
@@ -163,7 +159,7 @@ func (o *textObserver) parseLine(line []byte) {
 	var v float64
 	for _, s := range o.sels {
 		suffix, ok := s.match(name)
-		if !ok || !matchLabels(labels, s.where) || matchesAnyLabel(labels, s.notWhere) {
+		if !ok || !matchLabels(labels, s.where) {
 			continue
 		}
 		if !parsed {
@@ -459,13 +455,4 @@ func matchLabels(labels []byte, where []labelPair) bool {
 		}
 	}
 	return true
-}
-
-func matchesAnyLabel(labels []byte, notWhere []labelPair) bool {
-	for _, p := range notWhere {
-		if v, ok := labelValue(labels, p.name); ok && string(v) == p.value {
-			return true
-		}
-	}
-	return false
 }

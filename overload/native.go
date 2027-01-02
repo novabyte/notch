@@ -10,27 +10,6 @@ import (
 	"github.com/novabyte/notch/internal/link"
 )
 
-// addNative merges the native buckets of s into those of c, at the lower of
-// their schemas.
-func (o *registryReader) addNative(c *sample, s *link.Series) {
-	if !c.native {
-		c.native = true
-		c.schema, c.zt, c.zero = s.Schema, s.ZeroThreshold, s.ZeroCount
-		c.pos = append(c.pos, s.Positive...)
-		c.neg = append(c.neg, s.Negative...)
-		return
-	}
-	for c.schema > s.Schema {
-		c.pos, c.neg = link.Downscale(c.pos), link.Downscale(c.neg)
-		c.schema--
-	}
-	c.zt = max(c.zt, s.ZeroThreshold)
-	c.zero += s.ZeroCount
-	shift := s.Schema - c.schema
-	c.pos, o.merged = mergeBuckets(o.merged[:0], c.pos, s.Positive, shift), c.pos
-	c.neg, o.merged = mergeBuckets(o.merged[:0], c.neg, s.Negative, shift), c.neg
-}
-
 // mergeNativeDelta folds a per-series native delta (schema, zt, zero, count,
 // sum, pos, neg) into the aggregated native delta acc, downscaling either
 // side to the lower schema.

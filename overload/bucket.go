@@ -36,7 +36,6 @@ type bucket struct {
 	interval  atomic.Int64
 	tolerance atomic.Int64
 	nshards   atomic.Int32
-	stepped   atomic.Int64
 	base      time.Time
 	_         [64]byte
 	shards    [bucketShards]bucketShard

@@ -16,7 +16,7 @@ import (
 
 // A Signal is a value a Throttle reads at each step: the value a function
 // returns (Func), or a value read from the metrics of a registry, summed
-// over the series of the family (see Where and WhereNot), or a combination
+// over the series of the family (see Where), or a combination
 // of others (Ratio, InFlight).
 //
 // The name of a registry signal is that of the samples it reads, as
@@ -37,15 +37,14 @@ import (
 // of the last scrape, so read such a value with a Func signal instead. A
 // throttle whose signals are all funcs doesn't read the registry.
 type Signal struct {
-	op       signalOp
-	name     string
-	q        float64
-	min      float64
-	floor    float64
-	where    []labelPair
-	notWhere []labelPair
-	args     []Signal
-	fn       func() (float64, bool)
+	op    signalOp
+	name  string
+	q     float64
+	min   float64
+	floor float64
+	where []labelPair
+	args  []Signal
+	fn    func() (float64, bool)
 }
 
 type signalOp uint8
@@ -81,8 +80,8 @@ func canonicalizePairs(pairs []labelPair) []labelPair {
 // signal the registry doesn't have, such as the length of a queue the
 // server keeps. A value that isn't finite (NaN or ±Inf) is none. The
 // throttle calls fn from the goroutine that steps it, once per step, and fn
-// must not call the throttle's Step. Where, WhereNot, In and MinSamples
-// don't apply to it.
+// must not call the throttle's Step. Where, In and MinSamples don't apply
+// to it.
 func Func(fn func() (float64, bool)) Signal {
 	return Signal{op: opFunc, fn: fn}
 }
@@ -167,28 +166,6 @@ func (s Signal) Where(labels notch.Labels) Signal {
 	return s
 }
 
-// WhereNot returns the signal excluding any series that matches any of the
-// given label name/value pairs. Multiple calls accumulate exclusions, so
-// callers can exclude several values of the same label (for example,
-// streaming routes or 5xx status codes). Unlike Where, a family that lacks
-// an excluded label name is not rejected. On a Ratio or InFlight, it
-// applies to both of its signals.
-func (s Signal) WhereNot(labels notch.Labels) Signal {
-	if len(labels) == 0 {
-		return s
-	}
-	if s.op == opRatio || s.op == opInFlight {
-		s.args = []Signal{s.args[0].WhereNot(labels), s.args[1].WhereNot(labels)}
-		return s
-	}
-	notWhere := slices.Clone(s.notWhere)
-	for _, name := range slices.Sorted(maps.Keys(labels)) {
-		notWhere = append(notWhere, labelPair{name, labels[name]})
-	}
-	s.notWhere = canonicalizePairs(notWhere)
-	return s
-}
-
 // In binds s to the name prefix and constant labels of scope, allowing
 // signals built from unprefixed metric names (such as HTTPThroughput) to
 // read metrics registered in a Sub or Tagged scope. A nil or root scope
@@ -260,22 +237,13 @@ func (s Signal) String() string {
 		return "none"
 	}
 	b.WriteString(s.name)
-	if len(s.where) > 0 || len(s.notWhere) > 0 {
+	if len(s.where) > 0 {
 		b.WriteByte('{')
-		wrote := 0
-		for _, p := range s.where {
-			if wrote > 0 {
+		for i, p := range s.where {
+			if i > 0 {
 				b.WriteByte(',')
 			}
 			fmt.Fprintf(&b, "%s=\"%s\"", p.name, escapeLabelValue(p.value))
-			wrote++
-		}
-		for _, p := range s.notWhere {
-			if wrote > 0 {
-				b.WriteByte(',')
-			}
-			fmt.Fprintf(&b, "%s!=\"%s\"", p.name, escapeLabelValue(p.value))
-			wrote++
 		}
 		b.WriteByte('}')
 	}
