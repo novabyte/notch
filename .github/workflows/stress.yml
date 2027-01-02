@@ -28,6 +28,30 @@ jobs:
         -   name: 'Race-enabled soak'
             run: 'go test -race -count=1 -run "^TestSoak$" -timeout 65m -v . -args -soak=1h'
 
+    soak-overload:
+        runs-on: 'ubuntu-latest'
+        timeout-minutes: 40
+        steps:
+        -   uses: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' # v7.0.1
+        -   uses: 'actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5' # v7.1.0
+            with:
+                go-version-file: 'go.mod'
+                cache: false
+        -   name: 'Race-enabled overload soak'
+            run: 'go test -race -count=1 -run "^TestSoak$" -timeout 35m -v ./overload -args -soak=30m'
+
+    sim-property:
+        runs-on: 'ubuntu-latest'
+        timeout-minutes: 15
+        steps:
+        -   uses: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' # v7.0.1
+        -   uses: 'actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5' # v7.1.0
+            with:
+                go-version-file: 'go.mod'
+                cache: false
+        -   name: 'Randomized overload liveness simulation (500 seeds)'
+            run: 'go test -count=1 -run "^TestSimLivenessProperty$" -timeout 10m -v ./overload/internal/sim -args -sim.seeds=500'
+
     fuzz:
         runs-on: 'ubuntu-latest'
         timeout-minutes: 30

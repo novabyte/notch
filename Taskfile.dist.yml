@@ -30,7 +30,8 @@ tasks:
             SOAKTIME: '{{.SOAKTIME | default "1h"}}'
         cmds:
         - go test -race -run '^TestSoak$' -timeout 0 -v . -args -soak={{.SOAKTIME}}
-        desc: 'Run the soak test with the race detector for SOAKTIME (default 1h), for example task soak SOAKTIME=10m.'
+        - go test -race -run '^TestSoak$' -timeout 0 -v ./overload -args -soak={{.SOAKTIME}}
+        desc: 'Run the core and overload soak tests with the race detector for SOAKTIME (default 1h), for example task soak SOAKTIME=10m.'
 
     fuzz:
         vars:

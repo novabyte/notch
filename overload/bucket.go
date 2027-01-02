@@ -113,6 +113,27 @@ func (b *bucket) set(now time.Time, limit float64, burst time.Duration) {
 	}
 }
 
+// clamp lowers any shard TAT exceeding t + iv + tol back to the empty-bucket
+// boundary so a non-monotonic clock jump between steps cannot leave the bucket
+// wedged waiting for a future TAT. On monotonic clocks this is a load-only no-op.
+func (b *bucket) clamp(t int64) {
+	if b.open.Load() {
+		return
+	}
+	iv := b.interval.Load()
+	tol := b.tolerance.Load()
+	empty := addClamped(addClamped(t, iv), tol)
+	n := int(b.nshards.Load())
+	for i := range n {
+		for {
+			tat := b.shards[i].tat.Load()
+			if tat <= empty || b.shards[i].tat.CompareAndSwap(tat, empty) {
+				break
+			}
+		}
+	}
+}
+
 // maxInterval and maxTolerance bound a bucket's interval and tolerance, in
 // nanoseconds (146 and 36 years), so that a theoretical arrival time, at
 // most an interval and a tolerance ahead of a throttle's uptime, doesn't

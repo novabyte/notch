@@ -6,10 +6,13 @@ package overload
 import (
 	"context"
 	"fmt"
+	"io"
+	"log/slog"
 	"math"
 	"math/rand/v2"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -551,6 +554,361 @@ func FuzzStep(f *testing.F) {
 			}
 		}
 	})
+}
+
+type fuzzPanicHandler struct {
+	slog.Handler
+	shouldPanic *atomic.Bool
+}
+
+func (h fuzzPanicHandler) Handle(ctx context.Context, r slog.Record) error {
+	if h.shouldPanic.Load() {
+		panic("injected logger panic")
+	}
+	return h.Handler.Handle(ctx, r)
+}
+
+// FuzzThrottleLiveness drives Throttle through arbitrary combinations of
+// callback panics (Func, OnStep, Now, Logger), canceled steps and stale
+// policies, fair-share/priority/MaxInFlight/SetMode churn, and clock/NaN/Inf
+// anomalies, then asserts strict monotonic recovery back to full admission.
+func FuzzThrottleLiveness(f *testing.F) {
+	f.Add([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+	f.Add([]byte{0xff, 0x00, 0x80, 0x7f, 0x01, 0xfe, 0x02, 0xfd, 0x55, 0xaa})
+	f.Add([]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		checkThrottleLiveness(t, data)
+	})
+}
+
+// TestThrottleLiveness runs checkThrottleLiveness on 100 deterministic random
+// chaos scripts under normal go test (including -race).
+func TestThrottleLiveness(t *testing.T) {
+	r := rand.New(rand.NewPCG(42, 99))
+	for range 100 {
+		data := make([]byte, 64+r.IntN(256))
+		for j := range data {
+			data[j] = byte(r.Uint32())
+		}
+		checkThrottleLiveness(t, data)
+	}
+}
+
+func checkThrottleLiveness(t *testing.T, data []byte) {
+	t.Helper()
+	in := &fuzzInput{data}
+	c := newClock()
+
+	var waitVal, poolVal, schedVal, tputVal float64
+	var waitOK, poolOK, schedOK, tputOK bool
+	var panicFunc, panicOnStep, panicNow, panicLogger atomic.Bool
+
+	melts := 1 + in.intn(5)
+	window := melts + in.intn(5)
+	resetDur := []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second}[in.intn(3)]
+	minLimit := []float64{0.5, 1, 5, 20}[in.intn(4)]
+	maxLimit := math.Inf(1)
+	if in.intn(2) == 0 {
+		maxLimit = []float64{100, 500, 5000}[in.intn(3)]
+	}
+	stalePolicy := []StalePolicy{StaleFailOpen, StaleFallbackLimit, StaleHoldLast}[in.intn(3)]
+	fallbackLimit := 0.0
+	if stalePolicy == StaleFallbackLimit {
+		fallbackLimit = 50
+	}
+	maxInFlight := []int{0, 4, 16}[in.intn(3)]
+
+	discard := slog.NewTextHandler(io.Discard, nil)
+	cfg := ThrottleConfig{
+		Heuristics: []Heuristic{
+			{
+				Name: "wait",
+				Signal: Func(func() (float64, bool) {
+					if panicFunc.Load() {
+						panic("injected signal panic")
+					}
+					return waitVal, waitOK
+				}),
+				Threshold: 0.05,
+				Binary:    true,
+				Group:     "pool",
+			},
+			{Name: "pool", Signal: Func(func() (float64, bool) { return poolVal, poolOK }), Threshold: 0.05, Group: "pool"},
+			{Name: "sched", Signal: Func(func() (float64, bool) { return schedVal, schedOK }), Threshold: 0.1, Binary: true, Group: "cpu"},
+		},
+		Throughput:    Func(func() (float64, bool) { return tputVal, tputOK }),
+		Interval:      250 * time.Millisecond,
+		MinLimit:      minLimit,
+		MaxLimit:      maxLimit,
+		MaxInFlight:   maxInFlight,
+		StalePolicy:   stalePolicy,
+		FallbackLimit: fallbackLimit,
+		Fuse:          FusePolicy{Melts: melts, Window: window, Reset: resetDur},
+		Logger:        slog.New(fuzzPanicHandler{Handler: discard, shouldPanic: &panicLogger}),
+		Now: func() time.Time {
+			if panicNow.Load() {
+				panic("injected clock panic")
+			}
+			return c.Now()
+		},
+		OnStep: func(Report) {
+			if panicOnStep.Load() {
+				panic("injected OnStep panic")
+			}
+		},
+	}
+
+	th, err := NewThrottle(nil, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer th.Close()
+
+	vals := []float64{0, 0.01, 0.04, 0.06, 0.2, 1.0, -1.0, math.NaN(), math.Inf(1), math.Inf(-1)}
+	tputs := []float64{0, 1, 10, 100, 1000, -5, math.NaN(), math.Inf(1)}
+	keys := []string{"", "hot", "quiet", "k0", "k1", "k2", "k3"}
+	dts := []time.Duration{
+		0,
+		50 * time.Millisecond,
+		250 * time.Millisecond,
+		500 * time.Millisecond,
+		-time.Second,
+		-10 * time.Second,
+		2 * time.Hour,
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	var held []Lease
+	releaseHeld := func() {
+		for _, l := range held {
+			l.Done()
+		}
+		held = held[:0]
+	}
+
+	// Phase 1: Fuzzer-driven chaos across all fault classes.
+	for range 1 + in.intn(32) {
+		waitVal, waitOK = vals[in.intn(len(vals))], in.intn(4) != 0
+		poolVal, poolOK = vals[in.intn(len(vals))], in.intn(4) != 0
+		schedVal, schedOK = vals[in.intn(len(vals))], in.intn(4) != 0
+		tputVal, tputOK = tputs[in.intn(len(tputs))], in.intn(4) != 0
+
+		if in.intn(10) == 0 {
+			th.SetMode(Mode(in.intn(3)))
+		}
+		if in.intn(8) == 0 {
+			releaseHeld()
+		}
+
+		for range in.intn(24) {
+			req := Request{
+				Key:      keys[in.intn(len(keys))],
+				Priority: Priority(in.intn(3) - 1),
+			}
+			lease, dec := th.Acquire(req)
+			if dec.Admitted {
+				switch in.intn(5) {
+				case 0:
+					held = append(held, lease)
+				case 1:
+					lease.DoneError()
+				default:
+					lease.Done()
+				}
+			}
+		}
+
+		c.Add(dts[in.intn(len(dts))])
+
+		action := in.intn(12)
+		switch action {
+		case 0:
+			// Canceled context step must not wedge or advance stepped.
+			th.stepContext(canceledCtx)
+		case 1:
+			// Signal panic (optionally combined with panicking logger).
+			// Advance by Interval so stepLocked actually evaluates signals.
+			c.Add(cfg.Interval)
+			panicFunc.Store(true)
+			panicLogger.Store(in.intn(2) == 0)
+			func() {
+				defer func() { _ = recover() }()
+				th.Step()
+			}()
+			panicFunc.Store(false)
+			panicLogger.Store(false)
+			if th.Mode() != ModeOff {
+				if th.Blown() {
+					t.Fatalf("fuse remained blown after signal panic")
+				}
+				if !math.IsInf(th.Limit(), 1) {
+					t.Fatalf("limit = %v after signal panic, want +Inf fail-open", th.Limit())
+				}
+				if !th.Allow() {
+					t.Fatalf("Allow() = false immediately after signal panic")
+				}
+			}
+		case 2:
+			// OnStep panic must fail open without deadlocking stepMu.
+			panicOnStep.Store(true)
+			th.Step()
+			panicOnStep.Store(false)
+			if th.Mode() != ModeOff {
+				if th.Blown() || !math.IsInf(th.Limit(), 1) || !th.Allow() {
+					t.Fatalf("did not fail open after OnStep panic: limit=%v blown=%v", th.Limit(), th.Blown())
+				}
+			}
+		case 3:
+			// Clock panic must fail open cleanly.
+			panicNow.Store(true)
+			th.Step()
+			panicNow.Store(false)
+			if th.Mode() != ModeOff {
+				if th.Blown() || !math.IsInf(th.Limit(), 1) || !th.Allow() {
+					t.Fatalf("did not fail open after Now panic: limit=%v blown=%v", th.Limit(), th.Blown())
+				}
+			}
+		case 4:
+			// Advance past openAfter beyond the last completed step and verify
+			// StalePolicy.
+			steppedAt := th.lim.base.Add(time.Duration(th.lim.stepped.Load()))
+			target := steppedAt.Add(time.Duration(openIntervals+2) * cfg.Interval)
+			if d := target.Sub(c.Now()); d > 0 {
+				c.Add(d)
+			}
+			if th.Mode() != ModeOff {
+				if got := th.stateName(); got != "stale" {
+					t.Fatalf("stateName = %q past openAfter, want stale", got)
+				}
+				if stalePolicy == StaleFailOpen {
+					if !th.Admit(Request{Key: "quiet", Priority: Normal}).Admitted {
+						t.Fatalf("StaleFailOpen rejected Normal request while stale")
+					}
+					if !th.Admit(Request{Key: "quiet", Priority: Low}).Admitted {
+						t.Fatalf("StaleFailOpen rejected Low request while stale")
+					}
+				}
+			}
+		default:
+			rep := th.Step()
+			if math.IsNaN(rep.Limit) || rep.Limit < cfg.MinLimit || (!math.IsInf(rep.Limit, 1) && rep.Limit > cfg.MaxLimit) {
+				t.Fatalf("invalid Limit %v (want [%v, %v] or +Inf)", rep.Limit, cfg.MinLimit, cfg.MaxLimit)
+			}
+		}
+	}
+
+	// Phase 2: Release in-flight leases, disarm faults, switch to ModeEnforce,
+	// cool all signals, and assert strict monotonic recovery within a bounded
+	// number of steps.
+	releaseHeld()
+	if got := th.InFlight(); got != 0 {
+		t.Fatalf("InFlight leaked after releasing all leases: %d", got)
+	}
+	th.SetMode(ModeEnforce)
+	waitVal, waitOK = 0.001, true
+	poolVal, poolOK = 0.001, true
+	schedVal, schedOK = 0.001, true
+	tputVal, tputOK = 50, true
+
+	maxSteps := int(resetDur/cfg.Interval) + 150
+	recovered := false
+	prevLimit := 0.0
+	haveCoolUnblown := false
+
+	for step := range maxSteps {
+		c.Add(cfg.Interval)
+		rep := th.Step()
+		if rep.Skipped {
+			t.Fatalf("cool recovery step %d unexpectedly skipped (limit=%v)", step, rep.Limit)
+		}
+		if math.IsNaN(rep.Limit) || rep.Limit < cfg.MinLimit {
+			t.Fatalf("cool recovery step %d produced invalid limit %v", step, rep.Limit)
+		}
+		if !rep.Blown {
+			if haveCoolUnblown && prevLimit < cfg.MaxLimit && rep.Limit < prevLimit {
+				t.Fatalf("non-monotonic cool recovery at step %d: limit fell from %v to %v", step, prevLimit, rep.Limit)
+			}
+			prevLimit = rep.Limit
+			haveCoolUnblown = true
+		} else {
+			haveCoolUnblown = false
+		}
+		if !rep.Blown && rep.Limit == cfg.MaxLimit {
+			recovered = true
+			break
+		}
+	}
+	if !recovered {
+		t.Fatalf("throttle wedged after chaos: did not recover to MaxLimit=%v in %d cool steps (limit=%v blown=%v state=%s)",
+			cfg.MaxLimit, maxSteps, th.Limit(), th.Blown(), th.stateName())
+	}
+
+	// Step once more with zero traffic so any residual lastShed/fair-share state
+	// is cleared, then verify 100% admission of Normal and Low across keys.
+	c.Add(cfg.Interval)
+	rep := th.Step()
+	if rep.Blown || rep.Limit != cfg.MaxLimit {
+		t.Fatalf("post-recovery step regressed: limit=%v blown=%v (want %v, false)", rep.Limit, rep.Blown, cfg.MaxLimit)
+	}
+	if math.IsInf(cfg.MaxLimit, 1) {
+		if got := th.stateName(); got != "open" {
+			t.Fatalf("post-recovery stateName = %q, want open", got)
+		}
+		for _, key := range []string{"", "hot", "quiet"} {
+			for _, prio := range []Priority{Normal, Low} {
+				if dec := th.Admit(Request{Key: key, Priority: prio}); !dec.Admitted {
+					t.Fatalf("post-recovery open throttle shed key=%q prio=%v: %+v", key, prio, dec)
+				}
+			}
+		}
+	} else {
+		if got := th.stateName(); got == "blown" || got == "stale" || got == "off" {
+			t.Fatalf("post-recovery finite-MaxLimit stateName = %q", got)
+		}
+		for _, prio := range []Priority{Normal, Low} {
+			if dec := th.Admit(Request{Key: "quiet", Priority: prio}); !dec.Admitted {
+				t.Fatalf("post-recovery finite-MaxLimit throttle shed first quiet prio=%v request: %+v", prio, dec)
+			}
+		}
+	}
+
+	// Phase 3: Idle recovery after a hot burst.
+	waitVal, waitOK = 0.5, true
+	poolVal, poolOK = 0.5, true
+	tputVal, tputOK = 5, true
+	for range 4 {
+		for range 8 {
+			if l, d := th.Acquire(Request{Key: "hot", Priority: Normal}); d.Admitted {
+				l.Done()
+			}
+		}
+		c.Add(cfg.Interval)
+		th.Step()
+	}
+	waitVal, waitOK = 0, false
+	poolVal, poolOK = 0, false
+	schedVal, schedOK = 0, false
+	tputVal, tputOK = 0, false
+	idleRecovered := false
+	for range maxSteps {
+		c.Add(cfg.Interval)
+		rep := th.Step()
+		if !rep.Blown && rep.Limit == cfg.MaxLimit {
+			idleRecovered = true
+			break
+		}
+	}
+	if !idleRecovered {
+		t.Fatalf("throttle wedged on idle: limit=%v blown=%v state=%s (want MaxLimit=%v)",
+			th.Limit(), th.Blown(), th.stateName(), cfg.MaxLimit)
+	}
+	for _, prio := range []Priority{Normal, Low} {
+		if dec := th.Admit(Request{Key: "quiet", Priority: prio}); !dec.Admitted {
+			t.Fatalf("post-idle throttle shed first quiet prio=%v request: %+v", prio, dec)
+		}
+	}
 }
 
 // FuzzNativeQuantile exercises native histogram per-series delta quantiles

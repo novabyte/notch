@@ -97,6 +97,16 @@ func (f *fuse) healsIn(now time.Time) time.Duration {
 	return max(0, f.healAt.Sub(now))
 }
 
+// clamp caps a blown fuse's heal time at now + Reset so a backward clock
+// step cannot wedge the fuse blown.
+func (f *fuse) clamp(now time.Time) {
+	if f.blown.Load() {
+		if maxHeal := now.Add(f.policy.Reset); f.healAt.After(maxHeal) {
+			f.healAt = maxHeal
+		}
+	}
+}
+
 // reset heals the fuse and forgets its melts.
 func (f *fuse) reset() {
 	f.melts = 0

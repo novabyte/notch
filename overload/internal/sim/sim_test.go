@@ -4,8 +4,10 @@
 package sim
 
 import (
+	"flag"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"reflect"
 	"strings"
 	"testing"
@@ -14,6 +16,8 @@ import (
 	"github.com/novabyte/notch/internal/race"
 	"github.com/novabyte/notch/overload"
 )
+
+var simSeeds = flag.Int("sim.seeds", 30, "number of randomized chaos seeds for TestSimLivenessProperty")
 
 const slo = 100 * time.Millisecond
 
@@ -533,5 +537,176 @@ func TestFairShareWithLowPriority(t *testing.T) {
 	}
 	if rs[1].LowServed < 0.5*rs[1].LowOffered {
 		t.Errorf("low-priority legitimate traffic starved during bot attack: %.1f/%.1f", rs[1].LowServed, rs[1].LowOffered)
+	}
+}
+
+// TestSimLivenessProperty runs randomized multi-phase chaos schedules
+// (spikes, retry storms, brownouts, total hangs, heavy attackers, botnets,
+// slow clients, idle lulls) across Protection/Saturation, classic/native
+// histograms, fair-share, Low priority, MaxInFlight, and varied FusePolicy,
+// then asserts that every schedule fully recovers to open (+Inf limit, 0
+// shedding, 0 blown steps, >=99% Normal and Low goodput).
+func TestSimLivenessProperty(t *testing.T) {
+	if race.Enabled {
+		t.Skip("a simulation runs on one goroutine")
+	}
+	seeds := *simSeeds
+	if testing.Short() && seeds == 30 {
+		seeds = 10
+	}
+	for i := range seeds {
+		seed := uint64(i + 1)
+		r := rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
+		workers := []int{8, 16}[r.IntN(2)]
+		serviceBase := 10 * time.Millisecond
+		capacity := float64(workers) / serviceBase.Seconds()
+		normalRate := capacity * (0.25 + 0.30*r.Float64())
+
+		fair := r.IntN(2) == 0
+		clients := 0
+		if fair {
+			clients = 20 + r.IntN(40)
+		}
+		lowShare := 0.0
+		if r.IntN(2) == 0 {
+			lowShare = 0.2
+		}
+
+		useSaturation := r.IntN(2) == 0
+		var th *overload.ThrottleConfig
+		flavor := "protection"
+		if useSaturation {
+			th = Saturation(slo)
+			flavor = "saturation"
+		} else {
+			th = Protection(slo)
+		}
+		melts := 1 + r.IntN(5)
+		th.Fuse = overload.FusePolicy{
+			Melts:  melts,
+			Window: melts + r.IntN(5),
+			Reset:  time.Duration(2+r.IntN(4)) * time.Second,
+		}
+		th.MinLimit = []float64{1, 5, 20}[r.IntN(3)]
+		if r.IntN(2) == 0 {
+			th.MaxInFlight = workers * (3 + r.IntN(3))
+		}
+
+		phases := []Phase{
+			{
+				Name:     "normal",
+				Duration: 4 * time.Second,
+				Rate:     normalRate,
+				Service:  serviceBase,
+				Clients:  clients,
+				LowShare: lowShare,
+			},
+		}
+
+		numChaos := 1 + r.IntN(3)
+		for k := range numChaos {
+			dur := time.Duration(6+r.IntN(7)) * time.Second
+			p := Phase{
+				Duration: dur,
+				Rate:     normalRate,
+				Service:  serviceBase,
+				Clients:  clients,
+				LowShare: lowShare,
+			}
+			switch r.IntN(8) {
+			case 0:
+				p.Name = fmt.Sprintf("spike-%d", k)
+				p.Rate = capacity * (2.0 + 2.0*r.Float64())
+			case 1:
+				p.Name = fmt.Sprintf("retry-%d", k)
+				p.Rate = capacity * (1.5 + 1.5*r.Float64())
+				p.RetryProb = 0.3 + 0.4*r.Float64()
+				p.RetryDelay = time.Duration(50+r.IntN(150)) * time.Millisecond
+			case 2:
+				p.Name = fmt.Sprintf("brownout-%d", k)
+				p.Service = time.Duration(120+r.IntN(130)) * time.Millisecond
+			case 3:
+				p.Name = fmt.Sprintf("hang-%d", k)
+				p.Service = time.Duration(3+r.IntN(3)) * time.Second
+			case 4:
+				p.Name = fmt.Sprintf("heavy-%d", k)
+				p.Heavy = capacity * 2.0
+			case 5:
+				p.Name = fmt.Sprintf("botnet-%d", k)
+				p.BotRate = capacity * 2.0
+				p.Bots = 20 + r.IntN(60)
+			case 6:
+				p.Name = fmt.Sprintf("slow-%d", k)
+				p.SlowShare = 0.15 + 0.15*r.Float64()
+				p.SlowFor = time.Duration(500+r.IntN(1000)) * time.Millisecond
+			case 7:
+				p.Name = fmt.Sprintf("idle-%d", k)
+				p.Rate = 0
+			}
+			phases = append(phases, p)
+		}
+
+		// Drain allows hung requests (<=5s), blown fuses (<=5s), and limit climb
+		// to settle cleanly before steady-state recovery verification.
+		phases = append(phases,
+			Phase{
+				Name:     "drain",
+				Duration: 20 * time.Second,
+				Rate:     normalRate,
+				Service:  serviceBase,
+				Clients:  clients,
+				LowShare: lowShare,
+			},
+			Phase{
+				Name:     "steady",
+				Duration: 10 * time.Second,
+				Rate:     normalRate,
+				Service:  serviceBase,
+				Clients:  clients,
+				LowShare: lowShare,
+			},
+		)
+
+		var steadyStart time.Duration
+		for _, p := range phases[:len(phases)-1] {
+			steadyStart += p.Duration
+		}
+		steadyNonOpen := 0
+		steadyBlown := 0
+
+		cfg := Config{
+			Workers:  workers,
+			Timeout:  2 * time.Second,
+			SLO:      slo,
+			Seed:     seed,
+			Native:   r.IntN(2) == 0,
+			Fair:     fair,
+			Phases:   phases,
+			Throttle: th,
+			Trace: func(at time.Duration, rep overload.Report) {
+				if at >= steadyStart {
+					if rep.Blown {
+						steadyBlown++
+					}
+					if !math.IsInf(rep.Limit, 1) {
+						steadyNonOpen++
+					}
+				}
+			},
+		}
+
+		rs, err := Run(cfg)
+		if err != nil {
+			t.Fatalf("seed %d (%s): Run failed: %v", seed, flavor, err)
+		}
+		steady := rs[len(rs)-1]
+		if steady.Shed > 0 || steady.Blown > 0 || !math.IsInf(steady.Limit, 1) ||
+			steadyNonOpen > 0 || steadyBlown > 0 ||
+			steady.Good < 0.99*steady.Offered ||
+			(lowShare > 0 && steady.LowOffered > 0 && steady.LowServed < 0.99*steady.LowOffered) {
+			t.Fatalf("seed %d (%s native=%v fair=%v maxIF=%d fuse=%+v minLimit=%v) failed liveness recovery (nonOpen=%d blown=%d):\n%s",
+				seed, flavor, cfg.Native, cfg.Fair, th.MaxInFlight, th.Fuse, th.MinLimit,
+				steadyNonOpen, steadyBlown, table(rs))
+		}
 	}
 }

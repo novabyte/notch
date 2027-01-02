@@ -290,9 +290,8 @@ func (cs *clients) step(dt, limit float64, t int64) float64 {
 		cs.interval.Store(iv)
 		if math.IsInf(math.Float64frombits(cs.share.Load()), 1) {
 			cs.spend(addClamped(t, tol))
-		} else {
-			cs.clamp(addClamped(addClamped(t, iv), tol))
 		}
+		cs.clamp(addClamped(addClamped(t, iv), tol))
 	}
 	cs.share.Store(math.Float64bits(share))
 	return share
