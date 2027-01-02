@@ -362,7 +362,7 @@ func checkParsedStarts(t *testing.T, x *expected, fams map[string]*dto.MetricFam
 }
 
 // checkParsedCollectors checks some families of the collectors, and on
-// Linux, macOS and Windows that the counters of the Go runtime and process
+// Linux that the counters of the Go runtime and process
 // collectors start when the process did (checkParsedStarts checks that the
 // cgroup's have no start).
 func checkParsedCollectors(t *testing.T, fams map[string]*dto.MetricFamily) {
@@ -384,9 +384,7 @@ func checkParsedCollectors(t *testing.T, fams map[string]*dto.MetricFamily) {
 			t.Errorf("%s: %v, want a %v", tc.name, f, tc.typ)
 		}
 	}
-	switch runtime.GOOS {
-	case "linux", "windows":
-	default:
+	if runtime.GOOS != "linux" {
 		return
 	}
 	if f := fams["process_cpu_seconds_total"]; f.GetType() != dto.MetricType_COUNTER || len(f.GetMetric()) == 0 {

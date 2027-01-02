@@ -38,10 +38,9 @@
 //
 //	go -C internal/e2e test -count=1 -run TestOpenMetrics2Parser ./scrape/
 //
-// The checks of the cgroup collector run only on Linux, and those of the
-// process collector on Linux and Windows. On another system, or to
-// cover the cgroup collector, run the test in a Linux container that
-// publishes the handlers' port:
+// The checks of the cgroup and process collectors run only on Linux. On
+// another system, or to cover the cgroup collector, run the test in a
+// Linux container that publishes the handlers' port:
 //
 //	docker run --rm -p 18080:18080 --add-host host.docker.internal:host-gateway \
 //		-v "$PWD":/src:ro -w /src -e NOTCH_E2E=1 -e NOTCH_E2E_SCRAPE_HOST=host.docker.internal \

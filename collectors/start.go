@@ -13,9 +13,9 @@ import (
 var initTime = time.Now()
 
 // processStartTime returns when the process started, read once, and
-// whether it's the time process_start_time_seconds reports: on Linux and
-// Windows, the time the system reports (see readProcessStart), and
-// elsewhere, or if it can't be read, when the package was initialized.
+// whether it's the time process_start_time_seconds reports: on Linux,
+// the time the system reports (see readProcessStart), and elsewhere, or if
+// it can't be read, when the package was initialized.
 var processStartTime = sync.OnceValues(func() (time.Time, bool) {
 	if t, ok := readProcessStart(); ok {
 		return t, true

@@ -247,6 +247,7 @@ func (r *Registry) appendExposition(ctx context.Context, stop func() bool, b []b
 		} else {
 			for _, s := range list {
 				r.labelBuf = appendRenamedLabels(r.labelBuf[:0], s.labels, f.keys(), n.labelNames)
+				r.maxLabelBuf = max(r.maxLabelBuf, len(r.labelBuf))
 				// labelBuf doesn't change while the string is in use.
 				labels := unsafe.String(unsafe.SliceData(r.labelBuf), len(r.labelBuf))
 				b = w.appendSeries(b, s, labels)
@@ -261,6 +262,36 @@ func (r *Registry) appendExposition(ctx context.Context, stop func() bool, b []b
 		b = append(lb.take(b), "# EOF\n"...)
 	}
 	return b, true
+}
+
+// appendTextFamilies appends the Prometheus text exposition of r to dst
+// for the families whose raw names are keys in found (or every family if
+// found is nil), marking each emitted family as true in found.
+func (r *Registry) appendTextFamilies(dst []byte, found map[string]bool) []byte {
+	r.scrapeFamilies(context.Background(), nil, nil, func(f *family, list []*series) {
+		if found != nil {
+			if _, ok := found[f.name]; !ok {
+				return
+			}
+			found[f.name] = true
+		}
+		n := f.names(escapeUnderscores)
+		w := newSeriesWriter(f, n, FormatText, false)
+		dst = append(dst, n.header(FormatText)...)
+		if n.labelNames == nil {
+			for _, s := range list {
+				dst = w.appendSeries(dst, s, s.labels)
+			}
+		} else {
+			for _, s := range list {
+				r.labelBuf = appendRenamedLabels(r.labelBuf[:0], s.labels, f.keys(), n.labelNames)
+				r.maxLabelBuf = max(r.maxLabelBuf, len(r.labelBuf))
+				labels := unsafe.String(unsafe.SliceData(r.labelBuf), len(r.labelBuf))
+				dst = w.appendSeries(dst, s, labels)
+			}
+		}
+	})
+	return dst
 }
 
 // seriesWriter writes the series of a family f in the format fm (see

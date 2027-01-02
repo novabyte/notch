@@ -14,115 +14,119 @@ import (
 )
 
 func TestFullFamilyWithoutScrapes(t *testing.T) {
-	reg := NewRegistry()
-	now := fakeClock(reg)
-	vec := Must(reg.Scope().CounterVec("requests_total", "", []string{"route"}, WithMaxSeries(2), WithIdleTimeout(time.Minute)))
-	active, idle := vec.With("active"), vec.With("idle")
-	idle.Add(3)
-	now.Add(int64(time.Minute))
-	overflow := vec.With(overflowValue)
-	if vec.With("first") != overflow {
-		t.Fatal("the first sampling dropped a touched series")
-	}
-	active.Inc()
-	now.Add(int64(time.Minute - 1))
-	if vec.With("early") != overflow {
-		t.Fatal("reclaimed a slot before the timeout")
-	}
-	now.Add(1)
-	fresh, err := vec.TryWith("fresh")
-	if err != nil || fresh == overflow {
-		t.Fatalf("lookup after idle timeout: got %p, %v, want a new series", fresh, err)
-	}
-	if vec.With("active") != active || vec.With("idle") != overflow {
-		t.Fatal("expected only the idle series to lose its slot")
-	}
-	if got := vec.v.fam.overflows.Load(); got != 3 {
-		t.Errorf("got %d overflow lookups, want 3", got)
-	}
-	idle.Inc()
-	if vec.With("idle") != idle || idle.Value() != 4 {
-		t.Fatal("updating a retained handle did not restore its series")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		reg := NewRegistry()
+		vec := Must(reg.Scope().CounterVec("requests_total", "", []string{"route"}, WithMaxSeries(2), WithIdleTimeout(time.Minute)))
+		active, idle := vec.With("active"), vec.With("idle")
+		idle.Add(3)
+		time.Sleep(time.Minute)
+		overflow := vec.With(overflowValue)
+		if vec.With("first") != overflow {
+			t.Fatal("the first sampling dropped a touched series")
+		}
+		active.Inc()
+		time.Sleep(time.Minute - time.Nanosecond)
+		if vec.With("early") != overflow {
+			t.Fatal("reclaimed a slot before the timeout")
+		}
+		time.Sleep(time.Nanosecond)
+		fresh, err := vec.TryWith("fresh")
+		if err != nil || fresh == overflow {
+			t.Fatalf("lookup after idle timeout: got %p, %v, want a new series", fresh, err)
+		}
+		if vec.With("active") != active || vec.With("idle") != overflow {
+			t.Fatal("expected only the idle series to lose its slot")
+		}
+		if got := vec.v.fam.overflows.Load(); got != 3 {
+			t.Errorf("got %d overflow lookups, want 3", got)
+		}
+		idle.Inc()
+		if vec.With("idle") != idle || idle.Value() != 4 {
+			t.Fatal("updating a retained handle did not restore its series")
+		}
+	})
 }
 
 func TestUnscrapedPopulationStaysBounded(t *testing.T) {
-	reg := NewRegistry()
-	reg.sweepFloor = 64
-	now := fakeClock(reg)
-	vec := Must(reg.Scope().CounterVec("requests_total", "", []string{"route"}, WithMaxSeries(0), WithIdleTimeout(time.Second)))
-	active := vec.With("active")
-	for seq := range 10000 {
-		if seq%8 == 0 {
-			now.Add(int64(time.Second))
-			active.Inc()
+	synctest.Test(t, func(t *testing.T) {
+		reg := NewRegistry()
+		reg.sweepFloor = 64
+		vec := Must(reg.Scope().CounterVec("requests_total", "", []string{"route"}, WithMaxSeries(0), WithIdleTimeout(time.Second)))
+		active := vec.With("active")
+		for seq := range 10000 {
+			if seq%8 == 0 {
+				time.Sleep(time.Second)
+				active.Inc()
+			}
+			vec.With(strconv.Itoa(seq)).Inc()
+			if live := vec.v.fam.live.Load(); live > 2*reg.sweepFloor {
+				t.Fatalf("after %d creations, %d series still live", seq+1, live)
+			}
 		}
-		vec.With(strconv.Itoa(seq)).Inc()
-		if live := vec.v.fam.live.Load(); live > 2*reg.sweepFloor {
-			t.Fatalf("after %d creations, %d series still live", seq+1, live)
+		if seriesOf(active).is(flagDetached) || vec.With("active") != active {
+			t.Fatal("active series expired during churn")
 		}
-	}
-	if seriesOf(active).is(flagDetached) || vec.With("active") != active {
-		t.Fatal("active series expired during churn")
-	}
+	})
 }
 
 func TestUnscrapedBurstThenTrickle(t *testing.T) {
-	reg := NewRegistry()
-	now := fakeClock(reg)
-	vec := Must(reg.Scope().CounterVec("requests_total", "", []string{"route"}, WithMaxSeries(0), WithIdleTimeout(time.Second)))
-	const burst = 4096
-	for seq := range burst {
-		vec.With(strconv.Itoa(seq)).Inc()
-	}
-	for seq := range 1 + burst/4 {
-		now.Add(int64(time.Second))
-		vec.With(strconv.Itoa(burst + seq)).Inc()
-	}
-	if expired := vec.v.fam.expired.Load(); expired != 0 {
-		t.Fatalf("expired %d series before growth reached 25%%", expired)
-	}
-	now.Add(int64(time.Second))
-	vec.With("next").Inc()
-	if live := vec.v.fam.live.Load(); live != burst/4+2 {
-		t.Fatalf("after 25%% growth, got %d live series, want %d", live, burst/4+2)
-	}
-	vec.Reset()
-	if pending := vec.v.fam.changes.Load(); pending != nil && len(*pending) != 0 {
-		t.Errorf("reset retained %d series awaiting their first scrape", len(*pending))
-	}
+	synctest.Test(t, func(t *testing.T) {
+		reg := NewRegistry()
+		vec := Must(reg.Scope().CounterVec("requests_total", "", []string{"route"}, WithMaxSeries(0), WithIdleTimeout(time.Second)))
+		const burst = 4096
+		for seq := range burst {
+			vec.With(strconv.Itoa(seq)).Inc()
+		}
+		for seq := range 1 + burst/4 {
+			time.Sleep(time.Second)
+			vec.With(strconv.Itoa(burst + seq)).Inc()
+		}
+		if expired := vec.v.fam.expired.Load(); expired != 0 {
+			t.Fatalf("expired %d series before growth reached 25%%", expired)
+		}
+		time.Sleep(time.Second)
+		vec.With("next").Inc()
+		if live := vec.v.fam.live.Load(); live != burst/4+2 {
+			t.Fatalf("after 25%% growth, got %d live series, want %d", live, burst/4+2)
+		}
+		vec.Reset()
+		if pending := vec.v.fam.changes.Load(); pending != nil && len(*pending) != 0 {
+			t.Errorf("reset retained %d series awaiting their first scrape", len(*pending))
+		}
+	})
 }
 
 func TestIdleBurstReleasesStorage(t *testing.T) {
-	reg := NewRegistry()
-	now := fakeClock(reg)
-	vec := Must(reg.Scope().CounterVec("requests_total", "", []string{"route"}, WithMaxSeries(0), WithIdleTimeout(time.Second)))
-	fam := vec.v.fam
-	active := vec.With("active")
-	for seq := range 4096 {
-		vec.With(strconv.Itoa(seq)).Inc()
-	}
-	held := vec.With("0")
-	reg.AppendText(nil)
-	now.Add(int64(time.Second))
-	active.Inc()
-	if got := samplesOnly(scrape(reg)); got != "requests_total{route=\"active\"} 1\n" {
-		t.Fatalf("after expiry: %q", got)
-	}
-	if slots := len(fam.index.table.Load().slots); slots > 64 {
-		t.Errorf("retained %d index slots for one series", slots)
-	}
-	if capacity := cap(fam.sorted); capacity > 64 {
-		t.Errorf("retained %d sorted slots for one series", capacity)
-	}
-	held.Inc()
-	if vec.With("0") != held || held.Value() != 2 {
-		t.Fatal("compaction lost the detached handle")
-	}
-	vec.Reset()
-	if fam.detached != nil {
-		t.Errorf("reset retained the detached map with %d keys", len(fam.detached))
-	}
+	synctest.Test(t, func(t *testing.T) {
+		reg := NewRegistry()
+		vec := Must(reg.Scope().CounterVec("requests_total", "", []string{"route"}, WithMaxSeries(0), WithIdleTimeout(time.Second)))
+		fam := vec.v.fam
+		active := vec.With("active")
+		for seq := range 4096 {
+			vec.With(strconv.Itoa(seq)).Inc()
+		}
+		held := vec.With("0")
+		reg.AppendText(nil)
+		time.Sleep(time.Second)
+		active.Inc()
+		if got := samplesOnly(scrape(reg)); got != "requests_total{route=\"active\"} 1\n" {
+			t.Fatalf("after expiry: %q", got)
+		}
+		if slots := len(fam.index.table.Load().slots); slots > 64 {
+			t.Errorf("retained %d index slots for one series", slots)
+		}
+		if capacity := cap(fam.sorted); capacity > 64 {
+			t.Errorf("retained %d sorted slots for one series", capacity)
+		}
+		held.Inc()
+		if vec.With("0") != held || held.Value() != 2 {
+			t.Fatal("compaction lost the detached handle")
+		}
+		vec.Reset()
+		if fam.detached != nil {
+			t.Errorf("reset retained the detached map with %d keys", len(fam.detached))
+		}
+	})
 }
 
 func TestMergeChangesDuplicateSeries(t *testing.T) {

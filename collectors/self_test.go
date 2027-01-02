@@ -7,6 +7,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/novabyte/notch"
@@ -25,45 +26,32 @@ func selfSamples(out string) string {
 	return b.String()
 }
 
-// tick waits until the clock of r moves on. Windows' clock moves on only
-// every few milliseconds.
-func tick(r *notch.Registry) {
-	_, start := link.Clock(r)
-	for {
-		if _, now := link.Clock(r); now > start {
-			return
-		}
-		time.Sleep(100 * time.Microsecond)
-	}
-}
-
 func TestSelfCollector(t *testing.T) {
-	r := notch.NewRegistry()
-	// Scrapes are timed on the registry's clock, so each one lasts until
-	// it moves on.
-	r.Scope().OnCollect(func(context.Context) { tick(r) })
-	capped := notch.Must(r.Scope().CounterVec("capped_total", "", []string{"k"}, notch.WithMaxSeries(1)))
-	idle := notch.Must(r.Scope().GaugeVec("idle", "", []string{"k"}, notch.WithIdleTimeout(time.Nanosecond), notch.WithMaxSeries(0)))
-	plain := notch.Must(r.Scope().Tagged(notch.Labels{"t": "1"}).CounterVec("plain_total", "", []string{"k"}))
-	notch.Must(r.Scope().Tagged(notch.Labels{"t": "1"}).Counter("fixed_total", ""))
-	if _, err := r.Scope().GaugeFunc("func", "", func(context.Context) float64 { return 1 }); err != nil {
-		t.Fatal(err)
-	}
-	if err := RegisterBuildInfo(r.Scope()); err != nil {
-		t.Fatal(err)
-	}
-	capped.With("a").Inc()
-	capped.With("b").Inc()
-	capped.With("c").Inc()
-	plain.With("a").Inc()
-	plain.With("b").Inc()
-	idle.With("a").Set(0)
-	if err := RegisterSelf(r.Scope()); err != nil {
-		t.Fatal(err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		r := notch.NewRegistry()
+		r.Scope().OnCollect(func(context.Context) { time.Sleep(time.Millisecond) })
+		capped := notch.Must(r.Scope().CounterVec("capped_total", "", []string{"k"}, notch.WithMaxSeries(1)))
+		idle := notch.Must(r.Scope().GaugeVec("idle", "", []string{"k"}, notch.WithIdleTimeout(time.Nanosecond), notch.WithMaxSeries(0)))
+		plain := notch.Must(r.Scope().Tagged(notch.Labels{"t": "1"}).CounterVec("plain_total", "", []string{"k"}))
+		notch.Must(r.Scope().Tagged(notch.Labels{"t": "1"}).Counter("fixed_total", ""))
+		if _, err := r.Scope().GaugeFunc("func", "", func(context.Context) float64 { return 1 }); err != nil {
+			t.Fatal(err)
+		}
+		if err := RegisterBuildInfo(r.Scope()); err != nil {
+			t.Fatal(err)
+		}
+		capped.With("a").Inc()
+		capped.With("b").Inc()
+		capped.With("c").Inc()
+		plain.With("a").Inc()
+		plain.With("b").Inc()
+		idle.With("a").Set(0)
+		if err := RegisterSelf(r.Scope()); err != nil {
+			t.Fatal(err)
+		}
 
-	out := scrape(r)
-	want := `notch_callback_panics_total 0
+		out := scrape(r)
+		want := `notch_callback_panics_total 0
 notch_invalid_samples_total 0
 notch_overflow_lookups_total{family="capped_total"} 2
 notch_overflow_lookups_total{family="plain_total"} 0
@@ -77,20 +65,20 @@ notch_series{family="notch_series_expired_total"} 1
 notch_series{family="plain_total"} 2
 notch_series_expired_total{family="idle"} 0
 `
-	if got := selfSamples(out); got != want {
-		t.Errorf("first scrape: got:\n%s\nwant:\n%s", got, want)
-	}
-	if !strings.Contains(out, "# HELP notch_scrape_duration_seconds_total ") || !strings.Contains(out, "\nnotch_scrape_duration_seconds_total 0\n") {
-		t.Errorf("no scrape duration of 0 in the first scrape:\n%s", out)
-	}
+		if got := selfSamples(out); got != want {
+			t.Errorf("first scrape: got:\n%s\nwant:\n%s", got, want)
+		}
+		if !strings.Contains(out, "# HELP notch_scrape_duration_seconds_total ") || !strings.Contains(out, "\nnotch_scrape_duration_seconds_total 0\n") {
+			t.Errorf("no scrape duration of 0 in the first scrape:\n%s", out)
+		}
 
-	// The first scrape kept the idle series, the second removes it, and
-	// the third shows it.
-	time.Sleep(time.Millisecond)
-	scrape(r)
-	plain.Delete("b")
-	out = scrape(r)
-	want = `notch_callback_panics_total 0
+		// The first scrape kept the idle series, the second removes it, and
+		// the third shows it.
+		time.Sleep(time.Millisecond)
+		scrape(r)
+		plain.Delete("b")
+		out = scrape(r)
+		want = `notch_callback_panics_total 0
 notch_invalid_samples_total 0
 notch_overflow_lookups_total{family="capped_total"} 2
 notch_overflow_lookups_total{family="plain_total"} 0
@@ -104,23 +92,24 @@ notch_series{family="notch_series_expired_total"} 1
 notch_series{family="plain_total"} 1
 notch_series_expired_total{family="idle"} 1
 `
-	if got := selfSamples(out); got != want {
-		t.Errorf("third scrape: got:\n%s\nwant:\n%s", got, want)
-	}
-	if v := scrapeSamples(t, r).value(t, "notch_scrape_duration_seconds_total"); !(v > 0) {
-		t.Errorf("notch_scrape_duration_seconds_total = %v after 2 scrapes, want more than 0", v)
-	}
-
-	// In another scope, the self metrics count each other's families.
-	if err := RegisterSelf(r.Scope().Sub("app")); err != nil {
-		t.Fatal(err)
-	}
-	vals := scrapeSamples(t, r)
-	for _, s := range []string{`notch_series{family="app_notch_series"}`, `app_notch_series{family="notch_series"}`} {
-		if v := vals.value(t, s); v != 9 {
-			t.Errorf("%s = %v, want 9", s, v)
+		if got := selfSamples(out); got != want {
+			t.Errorf("third scrape: got:\n%s\nwant:\n%s", got, want)
 		}
-	}
+		if v := scrapeSamples(t, r).value(t, "notch_scrape_duration_seconds_total"); !(v > 0) {
+			t.Errorf("notch_scrape_duration_seconds_total = %v after 2 scrapes, want more than 0", v)
+		}
+
+		// In another scope, the self metrics count each other's families.
+		if err := RegisterSelf(r.Scope().Sub("app")); err != nil {
+			t.Fatal(err)
+		}
+		vals := scrapeSamples(t, r)
+		for _, s := range []string{`notch_series{family="app_notch_series"}`, `app_notch_series{family="notch_series"}`} {
+			if v := vals.value(t, s); v != 9 {
+				t.Errorf("%s = %v, want 9", s, v)
+			}
+		}
+	})
 }
 
 // TestSelfCollectorFamilyLabel checks that the self metrics, which have a

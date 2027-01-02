@@ -666,10 +666,8 @@ func (e *env) checkStartTimestamps(t *testing.T) {
 }
 
 func (e *env) checkCollectorStarts(t *testing.T) {
-	switch runtime.GOOS {
-	case "linux", "windows":
-	default:
-		t.Skip("the collectors' counters start at process_start_time_seconds only on Linux and Windows")
+	if runtime.GOOS != "linux" {
+		t.Skip("the collectors' counters start at process_start_time_seconds only on Linux")
 	}
 	counters := []string{"process_cpu_seconds_total", "go_gc_cycles_total_gc_cycles_total", "go_memstats_alloc_bytes_total", "go_sync_mutex_wait_total_seconds_total"}
 	srv := e.servers[e.mustJob(t, "v2-created").server]
@@ -686,12 +684,11 @@ func (e *env) checkCollectorStarts(t *testing.T) {
 		}
 	}
 	// Prometheus keeps start times in whole milliseconds, truncated,
-	// and the process start is in whole microseconds on macOS and
-	// Windows.
+	// and the process start is in whole clock ticks on Linux.
 	for _, j := range []string{"st-proto", "st-om-created", "st-om2"} {
-		srv := e.servers[e.mustJob(t, j).server]
+		s := e.servers[e.mustJob(t, j).server]
 		for _, c := range counters {
-			rs, err := srv.query("start_timestamp(" + selector(c, j) + ")")
+			rs, err := s.query("start_timestamp(" + selector(c, j) + ")")
 			if err != nil || len(rs) != 1 || math.Abs(rs[0].value()-want) >= 0.001 {
 				t.Errorf("start_timestamp(%s{job=%q}) = %v (%v), want %.6f to the millisecond", c, j, rs, err, want)
 			}
@@ -890,25 +887,18 @@ func (e *env) checkCollectorsJob(t *testing.T, j job) {
 			t.Errorf("%s: %v (%v), documented as left out", absent, rs, err)
 		}
 	}
-	switch runtime.GOOS {
-	case "linux", "windows":
-	default:
+	if runtime.GOOS != "linux" {
 		return
 	}
 	check("process_max_fds"+sel, "a positive value", positive)
 	check("process_open_fds"+sel, "a positive value", positive)
 	check("rate(process_cpu_seconds_total"+sel+w+")", "a positive rate", positive)
-	if runtime.GOOS == "linux" {
-		check("process_virtual_memory_max_bytes"+sel, "a positive value", positive)
-	}
+	check("process_virtual_memory_max_bytes"+sel, "a positive value", positive)
 	check("process_resident_memory_bytes"+sel, "more than 1e6", func(v float64) bool { return v > 1e6 })
 	check("process_virtual_memory_bytes"+sel, "a positive value", positive)
 	check("process_start_time_seconds"+sel, fmt.Sprintf("in the hour up to %d", e.start.Unix()+1), func(v float64) bool {
 		return v <= float64(e.start.Unix()+1) && v > float64(e.start.Add(-time.Hour).Unix())
 	})
-	if runtime.GOOS != "linux" {
-		return
-	}
 	dir, cgroup2 := cgroupDir()
 	switch {
 	case !cgroup2:

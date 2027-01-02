@@ -66,7 +66,7 @@ var grpcCodeNames = [...]string{
 // GRPCStatusCode returns the canonical status code name for a numeric gRPC
 // status code (0..16), or "_OTHER" for any other value.
 func GRPCStatusCode(code uint32) string {
-	if int(code) < len(grpcCodeNames) {
+	if code < uint32(len(grpcCodeNames)) {
 		return grpcCodeNames[code]
 	}
 	return other

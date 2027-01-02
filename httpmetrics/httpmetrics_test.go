@@ -918,6 +918,9 @@ func TestServerAllocations(t *testing.T) {
 	reg := notch.NewRegistry()
 	s := notch.Must(NewServer(reg.Scope(), ServerConfig{}))
 	routed := notch.Must(NewServer(reg.Scope(), ServerConfig{Route: contextRoute}))
+	procd := notch.Must(NewServer(reg.Scope(), ServerConfig{Procedures: []string{"/acme.v1.Svc/Call"}}))
+	filtered := notch.Must(NewServer(reg.Scope(), ServerConfig{Filter: func(*http.Request) bool { return true }}))
+	captured := notch.Must(NewServer(reg.Scope(), ServerConfig{CapturePattern: true}))
 	// Exemplars are part of the histogram's identity: they need another
 	// registry.
 	exReg := notch.NewRegistry()
@@ -944,22 +947,27 @@ func TestServerAllocations(t *testing.T) {
 	rreq := withRouteContext(httptest.NewRequest("GET", "/items/1", nil), &routeContext{route: "/items/{id}"})
 	treq := httptest.NewRequest("GET", "/users/1", nil)
 	treq.Header.Set(traceKey, "a")
+	preq := httptest.NewRequest("POST", "/acme.v1.Svc/Call", nil)
 	for _, tc := range []struct {
 		name string
 		h    http.Handler
 		req  *http.Request
+		want float64
 	}{
-		{"pattern", s.Wrap(handler), req},
-		{"ReadFrom", s.Wrap(copier), req},
-		{"WithRoute", routed.Wrap(handler), rreq},
-		{"WithExemplars", exemplared.Wrap(handler), treq},
-		{"NewDiscard", discarded.Wrap(handler), req},
+		{"pattern", s.Wrap(handler), req, 1},
+		{"ReadFrom", s.Wrap(copier), req, 1},
+		{"WithRoute", routed.Wrap(handler), rreq, 1},
+		{"Procedures", procd.Wrap(handler), preq, 1},
+		{"Filter", filtered.Wrap(handler), req, 1},
+		{"CapturePattern", captured.Wrap(handler), req, 4},
+		{"WithExemplars", exemplared.Wrap(handler), treq, 1},
+		{"NewDiscard", discarded.Wrap(handler), req, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, w := range []http.ResponseWriter{&plainWriter{}, &hijackFlushWriter{}, &unwrapWriter{&hijackFlushWriter{}}} {
 				tc.h.ServeHTTP(w, tc.req)
-				if n := testing.AllocsPerRun(1000, func() { tc.h.ServeHTTP(w, tc.req) }); n != 1 {
-					t.Errorf("%T: %v allocations per request, want 1 (the writer)", w, n)
+				if n := testing.AllocsPerRun(1000, func() { tc.h.ServeHTTP(w, tc.req) }); n != tc.want {
+					t.Errorf("%T: %v allocations per request, want %v", w, n, tc.want)
 				}
 			}
 		})

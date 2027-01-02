@@ -1,7 +1,7 @@
 // Copyright 2026 Chris Molozian, and Notch Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build linux || windows
+//go:build linux
 
 package collectors
 
@@ -111,8 +111,11 @@ func (c *processCollector) update() {
 	} else {
 		got = c.r.read(&s, c.has) & c.has
 	}
-	if c.has&(processCPU|processMemory) != 0 && got&(processCPU|processMemory) == 0 {
-		c.readErrors.With("process", "stat").Inc()
+	if c.has&processCPU != 0 && got&processCPU == 0 {
+		c.readErrors.With("process", "cpu").Inc()
+	}
+	if c.has&processMemory != 0 && got&processMemory == 0 {
+		c.readErrors.With("process", "memory").Inc()
 	}
 	if c.has&processOpenFds != 0 && got&processOpenFds == 0 {
 		c.readErrors.With("process", "fds").Inc()

@@ -248,6 +248,15 @@ func TestProcessCollectorRlimits(t *testing.T) {
 	}
 }
 
+func TestFdStatMatches(t *testing.T) {
+	if !fdStatMatches(10, 10, 10) || !fdStatMatches(10, 12, 11) {
+		t.Error("fdStatMatches rejected matching counts")
+	}
+	if fdStatMatches(4096, 4096, 12) || fdStatMatches(0, 0, 1) || fdStatMatches(10, 10, 0) {
+		t.Error("fdStatMatches accepted non-count size")
+	}
+}
+
 func TestProcessStartFromTicks(t *testing.T) {
 	// Valid ticks (including uptime > 292 years where ticks*1e7 would overflow int64).
 	largeTicks := uint64(math.MaxInt64/10_000_000) + 12345

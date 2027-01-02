@@ -1,7 +1,7 @@
 // Copyright 2026 Chris Molozian, and Notch Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build !linux && !windows
+//go:build !linux
 
 package collectors
 

@@ -17,6 +17,7 @@ type states struct {
 	// series' encoded attributes.
 	series map[string]*seriesState
 	key    []byte
+	maxKey int
 	// fams numbers the families by name from 1, and fam is the number of
 	// the family being encoded.
 	fams map[string]uint32
@@ -61,6 +62,8 @@ func (c *states) begin() {
 	c.gen++
 	c.seen = 0
 	c.added = 0
+	c.maxKey = 0
+	c.key = c.key[:0]
 }
 
 func (c *states) family(name string) {
@@ -72,7 +75,7 @@ func (c *states) family(name string) {
 }
 
 func (c *states) end(completed bool) {
-	if cap(c.key) > largeScratchBytes && len(c.key) <= cap(c.key)/8 {
+	if cap(c.key) > largeScratchBytes && c.maxKey <= cap(c.key)/8 {
 		c.key = nil
 	}
 	if !completed {
@@ -145,6 +148,7 @@ func firstValue(v []string) *string {
 func (c *states) lookup(f *link.Family, s *link.Series, num int) *seriesState {
 	c.key = binary.LittleEndian.AppendUint32(c.key[:0], c.fam)
 	c.key = appendAttributes(c.key, num, f.LabelNames, s.LabelValues)
+	c.maxKey = max(c.maxKey, len(c.key))
 	st := c.series[string(c.key)]
 	if st == nil {
 		st = &seriesState{

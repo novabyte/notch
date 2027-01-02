@@ -66,12 +66,12 @@ func sameValue(a, b float64) bool {
 	return a == b || math.IsNaN(a) && math.IsNaN(b)
 }
 
-// FuzzParseSample checks that parseSample and normalizeSampleLine handle
-// arbitrary malformed lines without panicking, and that valid parsed samples
-// round-trip through Sample.String().
-func FuzzParseSample(f *testing.F) {
+// FuzzNormalizeSampleLine checks that normalizeSampleLine handles arbitrary
+// malformed lines without panicking and is idempotent on accepted lines.
+func FuzzNormalizeSampleLine(f *testing.F) {
 	for _, s := range []string{
 		"",
+		"# HELP a help",
 		"a 1",
 		`a{b="c",d="e"} 1.5`,
 		`a{b="1",b="2"} 1`,
@@ -83,17 +83,13 @@ func FuzzParseSample(f *testing.F) {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, line string) {
-		_, _ = normalizeSampleLine(line)
-		s, err := parseSample(line)
-		if err != nil {
+		norm, ok := normalizeSampleLine(line)
+		if !ok {
 			return
 		}
-		roundTrip, err := parseSample(s.String())
-		if err != nil {
-			t.Fatalf("parseSample(%q) succeeded (%+v) but reparsing %q failed: %v", line, s, s.String(), err)
-		}
-		if roundTrip.Name != s.Name || !sameValue(roundTrip.Value, s.Value) || len(roundTrip.Labels) != len(s.Labels) {
-			t.Fatalf("round-trip mismatch: %+v vs %+v", s, roundTrip)
+		again, ok := normalizeSampleLine(norm)
+		if !ok || again != norm {
+			t.Fatalf("normalizeSampleLine(%q) = %q, but second pass = (%q, %v)", line, norm, again, ok)
 		}
 	})
 }

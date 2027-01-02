@@ -42,14 +42,14 @@ tasks:
                 for target in $targets; do
                     case $target in
                     Fuzz*)
-                        go test -run '^$' -fuzz "^$target\$" -fuzztime '{{.FUZZTIME}}' "$pkg" || exit 1
+                        go test -timeout 0 -run '^$' -fuzz "^$target\$" -fuzztime '{{.FUZZTIME}}' "$pkg" || exit 1
                         ;;
                     esac
                 done
             done
         # The differential test against the Prometheus Go client, whose
         # inputs take long to minimize.
-        - go -C internal/e2e test -run '^$' -fuzz '^FuzzDifferential$' -fuzztime '{{.FUZZTIME}}' -fuzzminimizetime 5s ./diff/
+        - go -C internal/e2e test -timeout 0 -run '^$' -fuzz '^FuzzDifferential$' -fuzztime '{{.FUZZTIME}}' -fuzzminimizetime 5s ./diff/
         desc: 'Run each fuzz test for FUZZTIME (default 1m), for example task fuzz FUZZTIME=10m.'
 
     lint:
@@ -71,7 +71,7 @@ tasks:
                 echo "Root go.mod must not require third-party dependencies."
                 exit 1
             fi
-            deps=$(go list -mod=readonly -deps -test -f '{{if not .Standard}}{{.ImportPath}}{{end}}' ./... | grep -v '^github\.com/novabyte/notch' || true)
+            deps=$(go list -mod=readonly -deps -test -f '{{`{{if not .Standard}}{{.ImportPath}}{{end}}`}}' ./... | grep -v '^github\.com/novabyte/notch' || true)
             if [ -n "$deps" ]; then
                 echo "Unexpected third-party dependencies in root module:"
                 echo "$deps"

@@ -6,6 +6,7 @@ package notch
 import (
 	"context"
 	"hash/maphash"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -343,8 +344,17 @@ func (f *family) recordOverflow() {
 		f.overflows.Add(1)
 	}
 	if fn := f.reg.onOverflow; fn != nil && !f.overflowNotified.Load() && f.overflowNotified.CompareAndSwap(false, true) {
-		fn(f.name)
+		f.callOnOverflow(fn)
 	}
+}
+
+func (f *family) callOnOverflow(fn func(string)) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			f.reg.reportCallbackPanic(f.name, rec)
+		}
+	}()
+	fn(f.name)
 }
 
 func (f *family) overflowSeries(overflowHash uint64, cv []string) *series {
@@ -566,9 +576,7 @@ func (f *family) compactDetached() {
 		return
 	}
 	m := make(map[uint64][]weak.Pointer[series], len(f.detached))
-	for h, ws := range f.detached {
-		m[h] = ws
-	}
+	maps.Copy(m, f.detached)
 	f.detached = m
 	f.detachedPeak = len(m)
 }

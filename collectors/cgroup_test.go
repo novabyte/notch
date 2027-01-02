@@ -473,3 +473,38 @@ func TestRegisterCgroup(t *testing.T) {
 	}
 	t.Logf("\n%s", out)
 }
+
+func TestCgroupParseErrorsAndReadLimit(t *testing.T) {
+	dir := t.TempDir()
+	collectorWriteFiles(t, dir, map[string]string{
+		"cpu.stat":      "usage_usec 1000\nnr_periods 10\nnr_throttled 1\nthrottled_usec 50\n",
+		"memory.events": "oom_kill 2\n",
+		"cpu.pressure":  "some avg10=0.00 avg60=0.00 avg300=0.00 total=100\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=50\n",
+	})
+	r := notch.NewRegistry()
+	if err := registerCgroupAt(r.Scope(), dir); err != nil {
+		t.Fatal(err)
+	}
+	_ = scrapeSamples(t, r)
+	// Corrupt files on subsequent scrape: parse failures must increment read errors.
+	collectorWriteFiles(t, dir, map[string]string{
+		"cpu.stat":      "usage_usec bad\n",
+		"memory.events": "other 1\n",
+		"cpu.pressure":  "garbage\n",
+	})
+	vals := scrapeSamples(t, r)
+	for _, src := range []string{"cpu_stat", "memory_events", "pressure_cpu"} {
+		k := `notch_collector_read_errors_total{collector="cgroup",source="` + src + `"}`
+		if got := vals.value(t, k); got != 1 {
+			t.Errorf("%s = %v, want 1", k, got)
+		}
+	}
+	// Oversized file must fail readFileLimit without unbounded allocation.
+	big := filepath.Join(dir, "big")
+	if err := os.WriteFile(big, make([]byte, 2048), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readFileLimit(big, nil, 1024); !errors.Is(err, errFileTooLarge) {
+		t.Errorf("readFileLimit = %v, want errFileTooLarge", err)
+	}
+}

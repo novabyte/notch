@@ -75,7 +75,9 @@ func labelKey(labels map[string]string) string {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		b.WriteString(k + "=" + strconv.Quote(labels[k]))
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(strconv.Quote(labels[k]))
 	}
 	return b.String()
 }

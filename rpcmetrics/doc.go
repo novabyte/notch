@@ -52,6 +52,26 @@
 //	// 	call.End(ctx, rpcmetrics.GRPCStatusCode(uint32(status.Code(err))))
 //	// 	return resp, err
 //	// }
+//	//
+//	// grpc-go stream server interceptor recipe (pair with overload.Acquire
+//	// before srv.Start if you want adaptive admission control on native gRPC):
+//	//
+//	// func streamInterceptor(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+//	// 	call := metrics.Start(info.FullMethod)
+//	// 	panicked := true
+//	// 	defer func() {
+//	// 		if panicked {
+//	// 			call.EndPanic(ss.Context())
+//	// 		}
+//	// 	}()
+//	// 	err := handler(srv, ss)
+//	// 	panicked = false
+//	// 	call.End(ss.Context(), rpcmetrics.GRPCStatusCode(uint32(status.Code(err))))
+//	// 	return err
+//	// }
+//	//
+//	// Pair with overload.RPCThroughput() when using package overload to
+//	// measure successful RPC server completion rate (error_type="").
 //
 // The metrics registered are:
 //

@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -262,5 +263,45 @@ func TestAllocations(t *testing.T) {
 		call.End(ctx, CodeUnavailable)
 	}); n != 0 {
 		t.Errorf("client Start+End: %v allocs/op, want 0", n)
+	}
+
+	// EndPanic, Exemplars, and NewDiscard must also be 0 allocs/op.
+	exReg := notch.NewRegistry()
+	tc := notch.TraceContext{TraceID: [16]byte{1}, SpanID: [8]byte{2}}
+	exSrv := notch.Must(NewServer(exReg.Scope(), ServerConfig{
+		System:     SystemConnect,
+		Procedures: []string{"/acme.users.v1.UserService/GetUser"},
+		Exemplars:  func(context.Context) notch.TraceContext { return tc },
+	}))
+	exCall := exSrv.Start("/acme.users.v1.UserService/GetUser")
+	exCall.End(ctx, CodeOK)
+	exCall = exSrv.Start("/acme.users.v1.UserService/GetUser")
+	exCall.EndPanic(ctx)
+	if n := testing.AllocsPerRun(1000, func() {
+		call := exSrv.Start("/acme.users.v1.UserService/GetUser")
+		call.End(ctx, CodeOK)
+	}); n != 0 {
+		t.Errorf("server Start+End with Exemplars: %v allocs/op, want 0", n)
+	}
+	if n := testing.AllocsPerRun(1000, func() {
+		call := exSrv.Start("/acme.users.v1.UserService/GetUser")
+		call.EndPanic(ctx)
+	}); n != 0 {
+		t.Errorf("server Start+EndPanic: %v allocs/op, want 0", n)
+	}
+	discSrv := notch.Must(NewServer(notch.NewDiscard(), ServerConfig{System: SystemGRPC}))
+	if n := testing.AllocsPerRun(1000, func() {
+		call := discSrv.Start("/acme.users.v1.UserService/GetUser")
+		call.End(ctx, CodeOK)
+	}); n != 0 {
+		t.Errorf("discard server Start+End: %v allocs/op, want 0", n)
+	}
+}
+
+func TestGRPCStatusCodeHighBitSafe(t *testing.T) {
+	for _, code := range []uint32{17, 1 << 31, math.MaxUint32} {
+		if got := GRPCStatusCode(code); got != other {
+			t.Errorf("GRPCStatusCode(%d) = %q, want %q", code, got, other)
+		}
 	}
 }

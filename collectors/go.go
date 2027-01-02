@@ -134,8 +134,10 @@ func (cfg *goConfig) matches(name string) bool {
 //
 // The values are read when the collector is registered, then on each
 // scrape with a single runtime/metrics.Read call, ReadGCStats and
-// ThreadCreateProfile, none of which allocates. Registering the collector
-// again in the same scope does nothing.
+// ThreadCreateProfile, none of which allocates. Calling RegisterGo again
+// in the same scope adds any newly requested runtime metrics and
+// deduplicates those already registered by RegisterGo or
+// RegisterGoRuntimeMetrics.
 func RegisterGo(s *notch.Scope, opts ...GoOption) error {
 	var cfg goConfig
 	for _, opt := range opts {
@@ -143,7 +145,13 @@ func RegisterGo(s *notch.Scope, opts ...GoOption) error {
 			opt(&cfg)
 		}
 	}
-	return addGoCollector(s, "go", false, cfg)
+	if err := addGoBaseCollector(s); err != nil {
+		return err
+	}
+	if cfg.hasSelection() {
+		return addGoRuntimeMetrics(s, cfg)
+	}
+	return nil
 }
 
 // RegisterGoRuntimeMetrics registers in s the metrics of the
@@ -183,7 +191,9 @@ func RegisterGo(s *notch.Scope, opts ...GoOption) error {
 //
 // The values are read when the collector is registered, then on each
 // scrape with a single runtime/metrics.Read call, which doesn't allocate.
-// Registering the collector again in the same scope does nothing.
+// Calling RegisterGoRuntimeMetrics again in the same scope adds any newly
+// requested runtime metrics and deduplicates those already registered by
+// RegisterGo or RegisterGoRuntimeMetrics.
 func RegisterGoRuntimeMetrics(s *notch.Scope, opts ...GoOption) error {
 	var cfg goConfig
 	for _, opt := range opts {
@@ -191,14 +201,12 @@ func RegisterGoRuntimeMetrics(s *notch.Scope, opts ...GoOption) error {
 			opt(&cfg)
 		}
 	}
-	return addGoCollector(s, "goruntime", true, cfg)
+	return addGoRuntimeMetrics(s, cfg)
 }
 
-// addGoCollector adds the Go collector name to s: RegisterGo's metrics,
-// or with runtimeMetrics RegisterGoRuntimeMetrics'.
-func addGoCollector(s *notch.Scope, name string, runtimeMetrics bool, cfg goConfig) error {
-	_, err := link.AddCollector(s, name, nil, func(register link.Registrar) (func(), error) {
-		c, err := newGoCollector(register, runtimeMetrics, cfg)
+func addGoBaseCollector(s *notch.Scope) error {
+	_, err := link.AddCollector(s, "go", nil, func(register link.Registrar) (func(), error) {
+		c, err := newGoBaseCollector(register)
 		if err != nil {
 			return nil, err
 		}
@@ -207,11 +215,29 @@ func addGoCollector(s *notch.Scope, name string, runtimeMetrics bool, cfg goConf
 	return err
 }
 
+func addGoRuntimeMetrics(s *notch.Scope, cfg goConfig) error {
+	return link.ExtendCollector(s, "goruntime", func(existing any, register link.Registrar) (any, func(), error) {
+		var c *goCollector
+		if existing != nil {
+			c = existing.(*goCollector)
+		}
+		c, err := extendGoRuntimeCollector(c, register, cfg)
+		if err != nil {
+			return nil, nil, err
+		}
+		if c == nil || len(c.samples) == 0 {
+			return c, nil, nil
+		}
+		return c, c.update, nil
+	})
+}
+
 // goCollector mirrors runtime metrics, one sample per metric. memStats and
 // the fields after it are empty for RegisterGoRuntimeMetrics' collector.
 type goCollector struct {
 	samples    []rtmetrics.Sample
 	targets    []goTarget
+	seen       map[string]bool
 	memStats   []goMemStat
 	goroutines *notch.Gauge
 	threads    *notch.Gauge
@@ -241,79 +267,26 @@ type goHistogram struct {
 	counts []uint64
 }
 
-func newGoCollector(register link.Registrar, runtimeMetrics bool, cfg goConfig) (*goCollector, error) {
+func newGoBaseCollector(register link.Registrar) (*goCollector, error) {
 	c := &goCollector{}
 	var descs []rtmetrics.Description
-	hasHist := false
-	hasSelection := cfg.hasSelection()
 	for _, d := range rtmetrics.All() {
-		switch {
-		case strings.HasPrefix(d.Name, "/godebug/"), strings.HasPrefix(d.Description, "Deprecated"):
+		if !slices.Contains(goDefaultMetrics, d.Name) {
 			continue
-		case d.Kind != rtmetrics.KindUint64 && d.Kind != rtmetrics.KindFloat64 && d.Kind != rtmetrics.KindFloat64Histogram:
-			continue
-		case d.Kind == rtmetrics.KindFloat64Histogram && !d.Cumulative:
-			// Prometheus/Notch histograms are cumulative distributions.
-			continue
-		}
-		isDefault := slices.Contains(goDefaultMetrics, d.Name)
-		if runtimeMetrics {
-			if isDefault {
-				continue
-			}
-			if hasSelection && !cfg.matches(d.Name) {
-				continue
-			}
-		} else {
-			if !isDefault && (!hasSelection || !cfg.matches(d.Name)) {
-				continue
-			}
-		}
-		if d.Kind == rtmetrics.KindFloat64Histogram {
-			hasHist = true
 		}
 		descs = append(descs, d)
 		c.samples = append(c.samples, rtmetrics.Sample{Name: d.Name})
 	}
 	p := plan{start: processStart()}
-	if !runtimeMetrics {
-		c.memStats, c.samples = newGoMemStats(&p, c.samples)
-	}
-	// Ensure exact sum dependencies for selected histograms are included in
-	// c.samples even when a filter selected only the histogram itself.
-	for _, d := range descs {
-		if d.Kind != rtmetrics.KindFloat64Histogram {
-			continue
-		}
-		if exact, ok := goExactSums[d.Name]; ok && sampleIndex(c.samples, exact) < 0 {
-			c.samples = append(c.samples, rtmetrics.Sample{Name: exact})
-		}
-	}
+	c.memStats, c.samples = newGoMemStats(&p, c.samples)
 	c.targets = make([]goTarget, len(c.samples))
-	// Histogram bounds come from the runtime's buckets, which only a read
-	// reveals. Retain the read sample so the immediate first update reuses it.
-	if hasHist && len(c.samples) > 0 {
-		rtmetrics.Read(c.samples)
-		c.primed = true
-	}
-
 	for i, d := range descs {
-		hist := d.Kind == rtmetrics.KindFloat64Histogram
-		name, ok := goMetricName(d.Name, d.Cumulative && !hist)
+		name, ok := goMetricName(d.Name, d.Cumulative)
 		if !ok {
 			continue
 		}
 		t := &c.targets[i]
 		switch {
-		case hist:
-			v := c.samples[i].Value
-			if v.Kind() != rtmetrics.KindFloat64Histogram {
-				continue
-			}
-			t.hist = newGoHistogram(&p, name, d.Description, v.Float64Histogram())
-			if exact, ok := goExactSums[d.Name]; ok && t.hist != nil {
-				t.hist.sum = sampleIndex(c.samples, exact)
-			}
 		case d.Kind == rtmetrics.KindUint64 && d.Cumulative:
 			p.counter(&t.counter, name, d.Description)
 		case d.Kind == rtmetrics.KindFloat64 && d.Cumulative:
@@ -323,21 +296,124 @@ func newGoCollector(register link.Registrar, runtimeMetrics bool, cfg goConfig) 
 		}
 	}
 	var info *notch.Gauge
-	if !runtimeMetrics {
-		c.gcStats = debug.GCStats{
-			Pause:    make([]time.Duration, 0, 2*maxGCPauses+3),
-			PauseEnd: make([]time.Time, 0, maxGCPauses),
-		}
-		p.gauge(&c.goroutines, "go_goroutines", "Number of goroutines that currently exist.")
-		p.gauge(&c.threads, "go_threads", "Number of OS threads created.")
-		p.gauge(&c.lastGC, "go_memstats_last_gc_time_seconds", "Number of seconds since 1970 of last garbage collection.")
-		p.labeledGauge(&info, "go_info", "Information about the Go environment.", map[string]string{"version": runtime.Version()})
+	c.gcStats = debug.GCStats{
+		Pause:    make([]time.Duration, 0, 2*maxGCPauses+3),
+		PauseEnd: make([]time.Time, 0, maxGCPauses),
 	}
+	p.gauge(&c.goroutines, "go_goroutines", "Number of goroutines that currently exist.")
+	p.gauge(&c.threads, "go_threads", "Number of OS threads created.")
+	p.gauge(&c.lastGC, "go_memstats_last_gc_time_seconds", "Number of seconds since 1970 of last garbage collection.")
+	p.labeledGauge(&info, "go_info", "Information about the Go environment.", map[string]string{"version": runtime.Version()})
 	if err := p.register(register); err != nil {
 		return nil, err
 	}
 	if info != nil {
 		info.Set(1)
+	}
+	return c, nil
+}
+
+func extendGoRuntimeCollector(existing *goCollector, register link.Registrar, cfg goConfig) (*goCollector, error) {
+	hasSelection := cfg.hasSelection()
+	var descs []rtmetrics.Description
+	var addSamples []rtmetrics.Sample
+	hasHist := false
+	for _, d := range rtmetrics.All() {
+		switch {
+		case strings.HasPrefix(d.Name, "/godebug/"), strings.HasPrefix(d.Description, "Deprecated"):
+			continue
+		case d.Kind != rtmetrics.KindUint64 && d.Kind != rtmetrics.KindFloat64 && d.Kind != rtmetrics.KindFloat64Histogram:
+			continue
+		case d.Kind == rtmetrics.KindFloat64Histogram && !d.Cumulative:
+			// Prometheus/Notch histograms are cumulative distributions.
+			continue
+		case slices.Contains(goDefaultMetrics, d.Name):
+			continue
+		case existing != nil && existing.seen[d.Name]:
+			continue
+		case hasSelection && !cfg.matches(d.Name):
+			continue
+		}
+		if d.Kind == rtmetrics.KindFloat64Histogram {
+			hasHist = true
+		}
+		descs = append(descs, d)
+		addSamples = append(addSamples, rtmetrics.Sample{Name: d.Name})
+	}
+	if len(descs) == 0 {
+		return existing, nil
+	}
+	baseLen := 0
+	var existingSamples []rtmetrics.Sample
+	if existing != nil {
+		baseLen = len(existing.samples)
+		existingSamples = existing.samples
+	}
+	findSample := func(name string) int {
+		if idx := sampleIndex(existingSamples, name); idx >= 0 {
+			return idx
+		}
+		if idx := sampleIndex(addSamples, name); idx >= 0 {
+			return baseLen + idx
+		}
+		return -1
+	}
+	// Ensure exact sum dependencies for selected histograms are included in
+	// samples even when a filter selected only the histogram itself.
+	for _, d := range descs {
+		if d.Kind != rtmetrics.KindFloat64Histogram {
+			continue
+		}
+		if exact, ok := goExactSums[d.Name]; ok && findSample(exact) < 0 {
+			addSamples = append(addSamples, rtmetrics.Sample{Name: exact})
+		}
+	}
+	addTargets := make([]goTarget, len(addSamples))
+	if hasHist && len(addSamples) > 0 {
+		rtmetrics.Read(addSamples)
+	}
+	p := plan{start: processStart()}
+	for i, d := range descs {
+		hist := d.Kind == rtmetrics.KindFloat64Histogram
+		name, ok := goMetricName(d.Name, d.Cumulative && !hist)
+		if !ok {
+			continue
+		}
+		t := &addTargets[i]
+		switch {
+		case hist:
+			v := addSamples[i].Value
+			if v.Kind() != rtmetrics.KindFloat64Histogram {
+				continue
+			}
+			t.hist = newGoHistogram(&p, name, d.Description, v.Float64Histogram())
+			if exact, ok := goExactSums[d.Name]; ok && t.hist != nil {
+				t.hist.sum = findSample(exact)
+			}
+		case d.Kind == rtmetrics.KindUint64 && d.Cumulative:
+			p.counter(&t.counter, name, d.Description)
+		case d.Kind == rtmetrics.KindFloat64 && d.Cumulative:
+			p.floatCounter(&t.floatCounter, name, d.Description)
+		default:
+			p.gauge(&t.gauge, name, d.Description)
+		}
+	}
+	if err := p.register(register); err != nil {
+		return nil, err
+	}
+	c := existing
+	if c == nil {
+		c = &goCollector{seen: make(map[string]bool, len(descs))}
+		c.samples = addSamples
+		c.targets = addTargets
+		c.primed = hasHist
+	} else {
+		c.samples = append(c.samples, addSamples...)
+		c.targets = append(c.targets, addTargets...)
+		c.primed = false
+	}
+	for _, d := range descs {
+		c.seen[d.Name] = true
 	}
 	return c, nil
 }

@@ -120,7 +120,8 @@ type encoder struct {
 	metric, data int
 	points       int
 	// bounds is the explicit_bounds field of the open Metric's points.
-	bounds []byte
+	bounds    []byte
+	maxBounds int
 
 	// states caches the encoded attributes of labeled series.
 	states states
@@ -161,7 +162,8 @@ func (e *encoder) begin(b []byte, reg any, now time.Time) {
 	} else {
 		e.now, e.lazyTime = uint64(now.UnixNano()), false
 	}
-	e.tooLarge, e.padding = false, 0
+	e.tooLarge, e.padding, e.maxBounds = false, 0, 0
+	e.bounds = e.bounds[:0]
 	e.states.begin()
 }
 
@@ -179,9 +181,10 @@ func (e *encoder) stopped() bool {
 	return e.ctx.Err() != nil || e.tooLarge || (e.metric != 0 && e.full(0))
 }
 
-// collect stops an export between callbacks. AppendRequest always reads
-// the whole registry. An oversized header matters only if a family has
-// series, so don't skip the hooks or reject an empty registry.
+// collect stops an export between callbacks when stoppable is true, and
+// honors ctx cancellation during both Export and AppendRequest. An
+// oversized header matters only if a family has series, so don't skip the
+// hooks or reject an empty registry.
 func (e *encoder) collect(ctx context.Context, reg any, v link.Visitor, stoppable bool) {
 	if stoppable {
 		e.ctx = ctx
@@ -194,8 +197,20 @@ func (e *encoder) collect(ctx context.Context, reg any, v link.Visitor, stoppabl
 // end releases the scrape's references, even if a callback panicked.
 func (e *encoder) end(completed bool) {
 	e.states.end(completed)
-	if cap(e.bounds) > largeScratchBytes && len(e.bounds) <= cap(e.bounds)/8 {
+	if cap(e.bounds) > largeScratchBytes && e.maxBounds <= cap(e.bounds)/8 {
 		e.bounds = nil
+	}
+	if cap(e.series.Counts) > largeStateOrder && len(e.series.Counts) <= cap(e.series.Counts)/8 {
+		e.series.Counts = nil
+	}
+	if cap(e.series.Positive) > largeStateOrder && len(e.series.Positive) <= cap(e.series.Positive)/8 {
+		e.series.Positive = nil
+	}
+	if cap(e.series.Negative) > largeStateOrder && len(e.series.Negative) <= cap(e.series.Negative)/8 {
+		e.series.Negative = nil
+	}
+	if cap(e.series.Exemplars) > largeStateOrder && len(e.series.Exemplars) <= cap(e.series.Exemplars)/8 {
+		e.series.Exemplars = nil
 	}
 	e.ctx, e.reg, e.b, e.series.LabelValues = nil, nil, nil, nil
 }
@@ -327,6 +342,7 @@ func (e *encoder) Family(f *link.Family) {
 			for _, v := range f.Bounds {
 				e.bounds = binary.LittleEndian.AppendUint64(e.bounds, math.Float64bits(v))
 			}
+			e.maxBounds = max(e.maxBounds, len(e.bounds))
 		}
 		e.b, e.data = wire.OpenLong(e.b, data)
 		e.b = wire.AppendVarint(e.b, aggregationTemporality, temporalityCumulative)

@@ -86,39 +86,24 @@ func (r *Registry) scrapeFamilies(ctx context.Context, stop func() bool, want fu
 		hooks := r.hooks
 		r.mu.Unlock()
 		for _, h := range hooks {
-			if stop != nil && stop() {
+			if ctx.Err() != nil || (stop != nil && stop()) {
 				return false
 			}
 			if h.collect != nil {
 				r.runOnCollect(ctx, h.collect)
 			}
 		}
-		if stop != nil && stop() {
+		if ctx.Err() != nil || (stop != nil && stop()) {
 			return false
 		}
 	}
 
-	if want == nil {
-		if stop != nil {
-			if !acquireSlot(ctx, r.scrapeSlot) {
-				return false
-			}
-			defer func() { <-r.scrapeSlot }()
-			if stop() {
-				return false
-			}
-		} else {
-			r.scrapeSlot <- struct{}{}
-			defer func() { <-r.scrapeSlot }()
-		}
-	} else {
-		if !acquireSlot(ctx, r.scrapeSlot) {
-			return false
-		}
-		defer func() { <-r.scrapeSlot }()
-		if ctx.Err() != nil {
-			return false
-		}
+	if !acquireSlot(ctx, r.scrapeSlot) {
+		return false
+	}
+	defer func() { <-r.scrapeSlot }()
+	if ctx.Err() != nil || (stop != nil && stop()) {
+		return false
 	}
 	r.resyncWall()
 
@@ -132,7 +117,7 @@ func (r *Registry) scrapeFamilies(ctx context.Context, stop func() bool, want fu
 		}
 	}()
 	for _, h := range hooks {
-		if stop != nil && stop() {
+		if ctx.Err() != nil || (stop != nil && stop()) {
 			return false
 		}
 		if h.collect != nil {
@@ -151,7 +136,7 @@ func (r *Registry) scrapeFamilies(ctx context.Context, stop func() bool, want fu
 		}
 	}
 
-	if stop != nil && stop() {
+	if ctx.Err() != nil || (stop != nil && stop()) {
 		return false
 	}
 	r.mu.Lock()
@@ -161,12 +146,19 @@ func (r *Registry) scrapeFamilies(ctx context.Context, stop func() bool, want fu
 	// leaves the series of a longer one after it. The clear is deferred so
 	// a panicking fn doesn't leave them either.
 	shown := 0 // the longest list of shown series
+	r.maxLabelBuf = 0
 	defer func() {
 		clear(r.fams)
 		clear(r.shown[:shown])
+		if cap(r.shown) > largeSeriesList && shown <= cap(r.shown)/8 {
+			r.shown = nil
+		}
+		if cap(r.labelBuf) > 64<<10 && r.maxLabelBuf <= cap(r.labelBuf)/8 {
+			r.labelBuf = nil
+		}
 	}()
 	for _, f := range r.fams {
-		if stop != nil && stop() {
+		if ctx.Err() != nil || (stop != nil && stop()) {
 			return false
 		}
 		if want != nil && !want(f.name) {
@@ -205,7 +197,7 @@ func (r *Registry) scrapeFamilies(ctx context.Context, stop func() bool, want fu
 			if hasScalar {
 				r.shown = r.shown[:0]
 				for _, s := range list {
-					if stop != nil && stop() {
+					if ctx.Err() != nil || (stop != nil && stop()) {
 						return false
 					}
 					if s.extra != nil && s.extra.more != nil {

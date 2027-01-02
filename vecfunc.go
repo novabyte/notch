@@ -6,6 +6,7 @@ package notch
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sync"
@@ -123,9 +124,7 @@ func (vf *vecFunc) collect(ctx context.Context) (panicked bool) {
 	}
 	if vf.cellsPeak >= largeSeriesList && len(vf.cells) <= vf.cellsPeak/8 {
 		m := make(map[*series]uint64, len(vf.cells))
-		for s, gen := range vf.cells {
-			m[s] = gen
-		}
+		maps.Copy(m, vf.cells)
 		vf.cells = m
 		vf.cellsPeak = len(m)
 	}

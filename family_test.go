@@ -4,6 +4,7 @@
 package notch
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -738,5 +739,30 @@ func TestIndexChurnAndMapShrink(t *testing.T) {
 	sc := r.Scope()
 	if sc.Tagged(nil) != sc || sc.Tagged(Labels{}) != sc {
 		t.Error("Tagged with empty labels allocated a new Scope")
+	}
+}
+
+func TestOnOverflowPanicIsolatedAndScrapeCancel(t *testing.T) {
+	r := NewRegistry(WithOnOverflow(func(string) { panic("overflow-cb-boom") }))
+	cv := Must(r.Scope().CounterVec("ov_total", "", []string{"k"}, WithMaxSeries(1)))
+	cv.With("a").Inc()
+	// Overflow must not crash With even though onOverflow panics.
+	cv.With("b").Inc()
+	if r.callbackPanics.Load() != 1 {
+		t.Errorf("callbackPanics = %d, want 1", r.callbackPanics.Load())
+	}
+	if !strings.Contains(scrape(r), `ov_total{k="__overflow__"} 1`) {
+		t.Errorf("overflow series missing:\n%s", scrape(r))
+	}
+
+	// scrapeFamilies with stop == nil must honor ctx cancellation while waiting on scrapeSlot.
+	r.scrapeSlot <- struct{}{}
+	defer func() { <-r.scrapeSlot }()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if completed := r.scrapeFamilies(ctx, nil, nil, func(*family, []*series) {
+		t.Error("visitor ran for canceled scrape")
+	}); completed {
+		t.Error("scrapeFamilies completed despite canceled ctx")
 	}
 }

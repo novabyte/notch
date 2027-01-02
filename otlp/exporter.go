@@ -174,9 +174,11 @@ func (g gate) LockContext(ctx context.Context) bool {
 
 // NewExporter returns an Exporter of the metrics of reg, configured by cfg.
 // Its error wraps notch.ErrInvalid if reg is nil or if, in cfg, the
-// endpoint isn't an http or https URL, a header's name or value is invalid,
-// the timeout, interval or maximum request size is negative, or the
-// compression isn't one of the Compression constants.
+// endpoint isn't a valid http or https URL with a non-empty host (no
+// fragment, no surrounding whitespace, and valid numeric port 1..65535 if
+// present), a header's name or value is invalid, the timeout, interval or
+// maximum request size is negative, or the compression isn't one of the
+// Compression constants.
 func NewExporter(reg *notch.Registry, cfg Config) (*Exporter, error) {
 	if reg == nil {
 		return nil, fmt.Errorf("%w: nil registry", notch.ErrInvalid)
@@ -337,9 +339,11 @@ func (e *Exporter) Export(ctx context.Context) error {
 // called, and passes the error of each failed export to onError, if it
 // isn't nil. Non-rejection warnings (HTTP 2xx with 0 rejected data points)
 // are passed to Config.OnWarning instead. The deadline for each export,
-// including retries, is one interval after it starts. A func or OnCollect
-// function that panics fails the export, and Run passes the panic on as an
-// error. With Config.ExportAtStart, Run exports once as it starts too.
+// including retries, is one interval after it starts. Panics inside
+// registry callbacks (OnCollect or *Func metrics) are isolated by the
+// registry rather than aborting exports; unexpected panics elsewhere during
+// an export are recovered and passed to onError. With Config.ExportAtStart,
+// Run exports once as it starts too.
 //
 // If the Retry-After header of a 429, 502, 503 or 504 response asked to
 // wait past the time an export is due, Run waits for it, or if it's past

@@ -8,6 +8,7 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1135,3 +1136,68 @@ func TestLazyPostHookTimestamp(t *testing.T) {
 		}
 	})
 }
+
+func TestRedactErrorNestedAndZeroPointsBufferShrink(t *testing.T) {
+	u := &url.URL{
+		Scheme:   "https",
+		User:     url.UserPassword("alice", "pwvalue"),
+		Host:     "collector.example:4318",
+		Path:     "/v1/metrics",
+		RawQuery: "k=qvalue",
+	}
+	inner := &url.Error{Op: "Post", URL: u.String(), Err: context.DeadlineExceeded}
+
+	// Wrapped *url.Error preserves wrapper text, errors.Is, and redacts *url.Error.
+	wrapped := fmt.Errorf("transport failure: %w", inner)
+	red := redactError(wrapped)
+	if strings.Contains(red.Error(), "pwvalue") || strings.Contains(red.Error(), "qvalue") || strings.Contains(red.Error(), "alice") {
+		t.Errorf("wrapped redactError leaked credentials: %q", red.Error())
+	}
+	if !errors.Is(red, context.DeadlineExceeded) {
+		t.Errorf("wrapped redactError lost DeadlineExceeded: %v", red)
+	}
+	if ue, ok := errors.AsType[*url.Error](red); !ok || strings.Contains(ue.URL, "pwvalue") {
+		t.Errorf("wrapped redactError *url.Error = %v (ok=%v)", ue, ok)
+	}
+
+	// errors.Join with nested *url.Error redacts every child.
+	joined := errors.Join(errors.New("other"), inner)
+	redJ := redactError(joined)
+	if strings.Contains(redJ.Error(), "pwvalue") || strings.Contains(redJ.Error(), "qvalue") {
+		t.Errorf("joined redactError leaked credentials: %q", redJ.Error())
+	}
+
+	// Response body read error is redacted too.
+	r := notch.NewRegistry()
+	notch.Must(r.Scope().Counter("c_total", "")).Inc()
+	tr := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {protobufContentType}},
+			Body:       io.NopCloser(errReader{err: inner}),
+			Request:    req,
+		}, nil
+	})
+	e := mustExporter(t, r, Config{Transport: tr})
+	err := e.Export(t.Context())
+	if err == nil || strings.Contains(err.Error(), "pwvalue") || strings.Contains(err.Error(), "qvalue") {
+		t.Errorf("body read error leaked credentials: %v", err)
+	}
+
+	// Zero-point exports must still trigger buffer shrinking.
+	emptyReg := notch.NewRegistry()
+	e2 := mustExporter(t, emptyReg, Config{Transport: memTransport{new(receiver)}})
+	e2.buf = make([]byte, 0, maxRetainedBuffer*2)
+	for range bufferShrinkExports {
+		if err := e2.Export(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if e2.buf != nil {
+		t.Errorf("e2.buf cap=%d after %d empty exports, want nil (shrunk)", cap(e2.buf), bufferShrinkExports)
+	}
+}
+
+type errReader struct{ err error }
+
+func (r errReader) Read([]byte) (int, error) { return 0, r.err }

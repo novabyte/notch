@@ -23,7 +23,7 @@ func registerCgroup(register link.Registrar) (update func(), err error) {
 // cgroupDir returns the directory of the process's cgroup v2, and that of
 // the cgroup2 mount it's under.
 func cgroupDir() (dir, root string, err error) {
-	cgroup, err := os.ReadFile("/proc/self/cgroup")
+	cgroup, err := readFile("/proc/self/cgroup", nil)
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", "", fmt.Errorf("notch: cgroup collector: no /proc/self/cgroup: %w", errors.ErrUnsupported)
 	}
@@ -31,7 +31,7 @@ func cgroupDir() (dir, root string, err error) {
 		return "", "", fmt.Errorf("notch: cgroup collector: %w", err)
 	}
 	// Without mountinfo, resolveCgroupDirWithCheck falls back to /sys/fs/cgroup.
-	mountinfo, _ := os.ReadFile("/proc/self/mountinfo")
+	mountinfo, _ := readFileLimit("/proc/self/mountinfo", nil, maxMountinfoBytes)
 	return resolveCgroupDirWithCheck(cgroup, mountinfo, func(dir string) bool {
 		info, err := os.Stat(dir)
 		return err == nil && info.IsDir()

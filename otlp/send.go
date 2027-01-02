@@ -91,6 +91,7 @@ func (e *Exporter) exportLocked(ctx context.Context, final, respectNotBefore boo
 		e.buf, e.zbuf, e.open = nil, bytes.Buffer{}, new(atomic.Int32)
 		e.bufShrinkStreak, e.zbufShrinkStreak = 0, 0
 	}
+	defer e.maybeShrinkBuffers()
 	points, err := e.encodeRequest(ctx)
 	if err != nil || points == 0 {
 		return "", err
@@ -103,7 +104,6 @@ func (e *Exporter) exportLocked(ctx context.Context, final, respectNotBefore boo
 		_ = e.zw.Close()
 		body = e.zbuf.Bytes()
 	}
-	defer e.maybeShrinkBuffers()
 	deadline, _ := ctx.Deadline()
 	var last error
 	for attempt := 1; ; attempt++ {
@@ -157,8 +157,8 @@ func (e *Exporter) maybeShrinkBuffers() {
 }
 
 // encodeRequest encodes the request of an export into e.buf, and returns
-// its number of data points. The encoding runs the OnCollect functions
-// and the funcs of the registry, which may panic.
+// its number of data points. The encoding runs the registry's OnCollect
+// hooks and *Func callbacks (whose panics are isolated by the registry).
 func (e *Exporter) encodeRequest(ctx context.Context) (points int, err error) {
 	if !e.mu.LockContext(ctx) {
 		return 0, fmt.Errorf("notch: otlp: waiting for encoder: %w", ctx.Err())
@@ -229,7 +229,7 @@ func (e *Exporter) send(ctx context.Context, body []byte) (retry bool, delay tim
 
 	resBody, readErr := io.ReadAll(io.LimitReader(res.Body, maxResponse))
 	if readErr != nil {
-		return false, 0, "", fmt.Errorf("notch: otlp: reading %d response: %w", res.StatusCode, readErr)
+		return false, 0, "", fmt.Errorf("notch: otlp: reading %d response: %w", res.StatusCode, redactError(readErr))
 	}
 	var rejected int64
 	var msg string
@@ -378,19 +378,66 @@ func transient(err error) bool {
 	return true
 }
 
-// redactError returns err, from an HTTP client, with the URL of its
-// *url.Error, if it has one, without its password and query values. It
-// does not mutate the original *url.Error.
+// redactError returns err with any *url.Error anywhere in its error tree
+// redacted so passwords and query values are never leaked, without mutating
+// the original *url.Error or discarding wrapper context.
 func redactError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if ue, ok := err.(*url.Error); ok {
+		redacted := redactURL(ue.URL)
+		inner := redactError(ue.Err)
+		if redacted == ue.URL && inner == ue.Err {
+			return err
+		}
+		cp := *ue
+		cp.URL = redacted
+		cp.Err = inner
+		return &cp
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := multi.Unwrap()
+		var out []error
+		for i, sub := range errs {
+			r := redactError(sub)
+			if r != sub {
+				if out == nil {
+					out = make([]error, len(errs))
+					copy(out, errs)
+				}
+				out[i] = r
+			}
+		}
+		if out != nil {
+			return errors.Join(out...)
+		}
+		return err
+	}
 	if ue, ok := errors.AsType[*url.Error](err); ok {
-		if redacted := redactURL(ue.URL); redacted != ue.URL {
+		redacted := redactURL(ue.URL)
+		inner := redactError(ue.Err)
+		if redacted != ue.URL || inner != ue.Err {
 			cp := *ue
 			cp.URL = redacted
-			return &cp
+			cp.Err = inner
+			msg := err.Error()
+			if redacted != ue.URL {
+				msg = strings.ReplaceAll(msg, ue.URL, redacted)
+			}
+			return &redactedWrapper{msg: msg, err: &cp}
 		}
 	}
 	return err
 }
+
+type redactedWrapper struct {
+	msg string
+	err error
+}
+
+func (e *redactedWrapper) Error() string { return e.msg }
+func (e *redactedWrapper) Unwrap() error { return e.err }
 
 // backoffDelay returns the delay before the retry that follows the
 // attempt: firstBackoff doubled for each attempt before it, up to
@@ -443,7 +490,7 @@ func parseResponse(b []byte) (rejected int64, msg string, ok bool) {
 			case g.num == 1 && g.typ == wire.Varint:
 				rejected = int64(g.v)
 			case g.num == 2 && g.typ == wire.Bytes:
-				msg = string(g.data)
+				msg = string(g.data[:min(len(g.data), maxErrorMessage+4)])
 			}
 		}
 	}
@@ -459,7 +506,7 @@ func parseStatus(b []byte) (msg string, ok bool) {
 			return "", false
 		}
 		if f.num == 2 && f.typ == wire.Bytes {
-			msg = string(f.data)
+			msg = string(f.data[:min(len(f.data), maxErrorMessage+4)])
 		}
 	}
 	return msg, true

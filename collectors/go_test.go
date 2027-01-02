@@ -504,3 +504,38 @@ func TestGoHistogram(t *testing.T) {
 		t.Errorf("after a mismatched update:\n%s", out2)
 	}
 }
+
+func TestRegisterGoAdditive(t *testing.T) {
+	r := notch.NewRegistry()
+	if err := RegisterDefaults(r.Scope()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(scrape(r), "go_sched_latencies_seconds") {
+		t.Fatal("RegisterDefaults should not register go_sched_latencies_seconds by default")
+	}
+	if err := RegisterGo(r.Scope(), WithRuntimeMetrics("/sched/latencies:seconds")); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(scrape(r), "go_sched_latencies_seconds_count") {
+		t.Fatal("RegisterGo(WithRuntimeMetrics) after RegisterDefaults did not register go_sched_latencies_seconds")
+	}
+	// Adding another runtime metric and then RegisterGoRuntimeMetrics must
+	// append without error or duplicating families.
+	if err := RegisterGo(r.Scope(), WithRuntimeMetrics("/gc/heap/live:bytes")); err != nil {
+		t.Fatal(err)
+	}
+	out := scrape(r)
+	if !strings.Contains(out, "go_gc_heap_live_bytes ") {
+		t.Fatal("missing go_gc_heap_live_bytes after additive RegisterGo")
+	}
+	if err := RegisterGoRuntimeMetrics(r.Scope()); err != nil {
+		t.Fatal(err)
+	}
+	out = scrape(r)
+	if strings.Count(out, "# TYPE go_sched_latencies_seconds histogram") != 1 {
+		t.Fatalf("go_sched_latencies_seconds emitted %d times, want 1", strings.Count(out, "# TYPE go_sched_latencies_seconds histogram"))
+	}
+	if !strings.Contains(out, "go_gc_cycles_total_gc_cycles_total ") {
+		t.Fatal("missing remaining runtime metrics after RegisterGoRuntimeMetrics")
+	}
+}

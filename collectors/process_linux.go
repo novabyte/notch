@@ -47,16 +47,35 @@ func newProcessReader() processReader {
 		pageSize: uint64(os.Getpagesize()),
 	}
 	var sfs syscall.Statfs_t
-	var st syscall.Stat_t
-	if syscall.Statfs("/proc/self/fd", &sfs) == nil && sfs.Type == procSuperMagic &&
-		statRetry("/proc/self/fd", &st) == nil && st.Size > 0 {
+	var st1, st2 syscall.Stat_t
+	if statfsRetry("/proc/self/fd", &sfs) == nil && sfs.Type == procSuperMagic &&
+		statRetry("/proc/self/fd", &st1) == nil && st1.Size > 0 {
 		// Cross-check against directory count once so a non-count size is never
 		// mistaken for open FDs.
-		if n, err := r.countFdDir("/proc/self/fd"); err == nil && n > 0 {
+		if n, err := r.countFdDir("/proc/self/fd"); err == nil && n > 0 &&
+			statRetry("/proc/self/fd", &st2) == nil && fdStatMatches(st1.Size, st2.Size, n) {
 			r.statFds = true
 		}
 	}
 	return r
+}
+
+func fdStatMatches(before, after int64, count int) bool {
+	if before <= 0 || after <= 0 || count <= 0 {
+		return false
+	}
+	lo, hi := min(before, after), max(before, after)
+	c := int64(count)
+	return c >= lo-2 && c <= hi+2
+}
+
+func statfsRetry(path string, st *syscall.Statfs_t) error {
+	for {
+		err := syscall.Statfs(path, st)
+		if err != syscall.EINTR {
+			return err
+		}
+	}
 }
 
 func statRetry(path string, st *syscall.Stat_t) error {
@@ -177,7 +196,7 @@ func (r *processReader) countFdDir(dir string) (int, error) {
 // bootTime returns the btime of /proc/stat, when the system booted in Unix
 // seconds.
 func bootTime() (uint64, bool) {
-	data, err := os.ReadFile("/proc/stat")
+	data, err := readFile("/proc/stat", nil)
 	if err != nil {
 		return 0, false
 	}
@@ -190,7 +209,7 @@ func bootTime() (uint64, bool) {
 // nanoseconds. Whole clock ticks are whole microseconds (see
 // startSeconds).
 func readProcessStart() (time.Time, bool) {
-	data, err := os.ReadFile("/proc/self/stat")
+	data, err := readFile("/proc/self/stat", nil)
 	if err != nil {
 		return time.Time{}, false
 	}

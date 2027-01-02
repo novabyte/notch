@@ -161,7 +161,7 @@ func testSoakCore(t *testing.T, d time.Duration, seed uint64) {
 		wg                                sync.WaitGroup
 	)
 	failed := newSoakFailed(t, &stop)
-	native := startNativeSoak(t, r, clock, &wg, newRand, failed)
+	native := startNativeSoak(t, r, &wg, newRand, failed)
 	exemplars := startExemplarSoak(t, r, clock, &wg, newRand, failed)
 	om2 := startOpenMetrics2Soak(t, r, clock, &wg, newRand, failed)
 	vecFuncs := startVecFuncSoak(t, r, &wg, newRand, failed)
@@ -686,7 +686,7 @@ func at(m map[int32]uint64, s int32) map[int32]uint64 {
 	return out
 }
 
-func startNativeSoak(t *testing.T, r *Registry, clock *atomic.Int64, wg *sync.WaitGroup, newRand func() *rand.Rand, failed func() bool) *nativeSoak {
+func startNativeSoak(t *testing.T, r *Registry, wg *sync.WaitGroup, newRand func() *rand.Rand, failed func() bool) *nativeSoak {
 	const churnMax, churnKeys = 8, 8
 	ns := &nativeSoak{
 		all:   Must(r.Scope().HistogramVec("native_seconds", "", []string{"k"}, nil, WithNativeBucketFactor(schemaFactor(8)), WithNativeMaxBuckets(20))),

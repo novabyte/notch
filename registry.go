@@ -84,7 +84,8 @@ type Registry struct {
 	series link.Series
 	// labelBuf holds the label pairs of a series whose label names a
 	// scrape escapes (see nameSet).
-	labelBuf []byte
+	labelBuf    []byte
+	maxLabelBuf int
 	// sizes are the sizes of the last output in each format, which the
 	// next scrape's buffer is grown to once (see grow). sizeScrapes tracks
 	// the scrape sequence number when each format was last scraped so stale

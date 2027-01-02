@@ -169,7 +169,7 @@ func (c *familyCollector) Family(f *link.Family) {
 		LabelNames: slices.Clone(f.LabelNames),
 		Bounds:     slices.Clone(f.Bounds),
 		Native:     f.Native,
-		NoStart:    f.NoStart,
+		NoStart:    f.NoStart || f.Func,
 	})
 	c.cur = &c.families[len(c.families)-1]
 }
@@ -610,97 +610,32 @@ func normalizeSampleLine(line string) (string, bool) {
 
 // scrape returns the lines, trimmed, of reg's text format output in the
 // families named, or in every family if none is, and an error if a family
-// named isn't in the output.
+// named isn't in the output. Selection matches exact registered family names
+// so UTF-8 names that escape to the same classic name never collide.
 func scrape(reg *notch.Registry, families []string) ([]string, error) {
 	if reg == nil {
 		return nil, fmt.Errorf("%w: nil registry", notch.ErrInvalid)
 	}
-	// found maps the names of the families as AppendText writes them to
-	// whether the output has them.
-	found := make(map[string]bool, len(families))
-	for _, f := range families {
-		found[link.EscapeUnderscores(f, false)] = false
-	}
-	out := reg.AppendText(nil)
-	var lines []string
-	keep := len(families) == 0
-	for line := range strings.Lines(string(out)) {
-		if name, ok := familyName(line); ok && len(families) > 0 {
-			if _, keep = found[name]; keep {
-				found[name] = true
-			}
-		}
-		if line = strings.TrimSpace(line); keep && line != "" {
-			lines = append(lines, line)
+	var found map[string]bool
+	if len(families) > 0 {
+		found = make(map[string]bool, len(families))
+		for _, f := range families {
+			found[f] = false
 		}
 	}
+	out := link.AppendTextFamilies(reg, nil, found)
 	for _, f := range families {
-		if !found[link.EscapeUnderscores(f, false)] {
+		if !found[f] {
 			return nil, fmt.Errorf("notchtest: no family %q in the output (not registered, or without series)", f)
 		}
 	}
+	var lines []string
+	for line := range strings.Lines(string(out)) {
+		if line = strings.TrimSpace(line); line != "" {
+			lines = append(lines, line)
+		}
+	}
 	return lines, nil
-}
-
-// familyName returns the family name of a # HELP or # TYPE line.
-func familyName(line string) (string, bool) {
-	for _, prefix := range [...]string{"# HELP ", "# TYPE "} {
-		if rest, ok := strings.CutPrefix(line, prefix); ok {
-			name, _, _ := strings.Cut(strings.TrimRight(rest, "\n"), " ")
-			return name, true
-		}
-	}
-	return "", false
-}
-
-// parseSample parses a sample line of the text format, without
-// timestamps, which AppendText doesn't write. Duplicate label names are
-// rejected.
-func parseSample(line string) (Sample, error) {
-	var s Sample
-	sample := line
-	i := strings.IndexAny(line, "{ ")
-	if i <= 0 {
-		return s, syntaxError(sample)
-	}
-	s.Name, line = line[:i], line[i:]
-	if rest, ok := strings.CutPrefix(line, "{"); ok {
-		s.Labels = notch.Labels{}
-		for {
-			if rest, ok = strings.CutPrefix(rest, "}"); ok {
-				break
-			}
-			name, value, ok := strings.Cut(rest, `="`)
-			if !ok || name == "" || strings.ContainsAny(name, `,}" `) {
-				return s, syntaxError(sample)
-			}
-			if _, dup := s.Labels[name]; dup {
-				return s, syntaxError(sample)
-			}
-			v, after, ok := unquote(value)
-			if !ok {
-				return s, syntaxError(sample)
-			}
-			s.Labels[name] = v
-			if r, ok := strings.CutPrefix(after, ","); ok {
-				after = r
-			} else if !strings.HasPrefix(after, "}") {
-				return s, syntaxError(sample)
-			}
-			rest = after
-		}
-		line = rest
-	}
-	value, ok := strings.CutPrefix(line, " ")
-	if !ok {
-		return s, syntaxError(sample)
-	}
-	v, err := strconv.ParseFloat(value, 64)
-	if err != nil {
-		return s, syntaxError(sample)
-	}
-	s.Value = v
-	return s, nil
 }
 
 // unquote returns the label value at the start of s, up to its closing
@@ -730,10 +665,6 @@ func unquote(s string) (value, rest string, ok bool) {
 		}
 	}
 	return "", "", false
-}
-
-func syntaxError(line string) error {
-	return fmt.Errorf("notchtest: can't parse sample %q", line)
 }
 
 // appendSeries appends name and labels, sorted by name, as the text format

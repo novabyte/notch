@@ -68,8 +68,9 @@ type ServerConfig struct {
 
 	// Filter reports whether a request should be instrumented. When non-nil and
 	// Filter(r) returns false, Wrap calls the next handler directly without
-	// wrapping the ResponseWriter or recording metrics (useful to skip /metrics,
-	// health checks, or long-lived streams).
+	// wrapping the ResponseWriter or recording metrics (useful to skip health
+	// checks, readiness probes, or long-lived streams; serve /metrics on a
+	// separate internal listener).
 	Filter func(*http.Request) bool
 
 	// CapturePattern attaches an atomic pattern slot to r.Context() inside Wrap
@@ -113,7 +114,7 @@ func NewServer(scope *notch.Scope, cfg ServerConfig) (*Server, error) {
 			if p[0] != '/' {
 				p = "/" + p
 			}
-			if strings.Count(p, "/") < 2 || strings.HasSuffix(p, "/") {
+			if strings.Count(p, "/") < 2 || strings.HasSuffix(p, "/") || strings.Contains(p, "//") {
 				return nil, fmt.Errorf("%w: invalid procedure %q", notch.ErrInvalid, p)
 			}
 			procs[p] = p
@@ -306,7 +307,11 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case rw.hijacked:
 			// Hijacked without sending headers: leave status and error_type empty.
 		case nextReq.Context().Err() != nil:
-			errType = "canceled"
+			if errors.Is(nextReq.Context().Err(), context.DeadlineExceeded) {
+				errType = "timeout"
+			} else {
+				errType = "canceled"
+			}
 		default:
 			c = code(http.StatusOK)
 		}

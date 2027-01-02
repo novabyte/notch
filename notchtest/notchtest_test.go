@@ -4,6 +4,7 @@
 package notchtest
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -310,39 +311,32 @@ func TestEscape(t *testing.T) {
 	}
 }
 
-func TestParseSample(t *testing.T) {
+func TestNormalizeSampleLine(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		line string
-		want Sample
+		want string
 	}{
-		{"a 1", Sample{"a", nil, 1}},
-		{"a{} 1", Sample{"a", notch.Labels{}, 1}},
-		{`a{b="",c="d,e} f"} -2.5`, Sample{"a", notch.Labels{"b": "", "c": "d,e} f"}, -2.5}},
-		{`a{b="\\\"\n"} 1e+30`, Sample{"a", notch.Labels{"b": "\\\"\n"}, 1e30}},
-		{`a:b{c="=\""} +Inf`, Sample{"a:b", notch.Labels{"c": `="`}, math.Inf(1)}},
-		{"a NaN", Sample{"a", nil, math.NaN()}},
-		{"a 18446744073709551615", Sample{"a", nil, 18446744073709551615}},
-		{"a{b=\"花火 \u00e9\"} 0.000001", Sample{"a", notch.Labels{"b": "花火 é"}, 1e-6}},
-		{"a{b=\"c\",} 1", Sample{"a", notch.Labels{"b": "c"}, 1}},
+		{"# HELP a help", "# HELP a help"},
+		{"a 1", "a 1"},
+		{"a{} 1", "a 1"},
+		{`a{c="d,e} f",b=""} -2.5`, `a{b="",c="d,e} f"} -2.5`},
+		{`a{b="\\\"\n"} 1e+30`, `a{b="\\\"\n"} 1e+30`},
+		{`a:b{c="=\""} +Inf`, `a:b{c="=\""} +Inf`},
+		{"a{b=\"c\",} 1", `a{b="c"} 1`},
 	} {
-		if got, err := parseSample(tc.line); err != nil || !equalSample(got, tc.want) || !sameNilness(got.Labels, tc.want.Labels) {
-			t.Errorf("parseSample(%q) = %v, %v, want %v", tc.line, got, err, tc.want)
+		if got, ok := normalizeSampleLine(tc.line); !ok || got != tc.want {
+			t.Errorf("normalizeSampleLine(%q) = (%q, %v), want (%q, true)", tc.line, got, ok, tc.want)
 		}
 	}
 	for _, line := range []string{
-		"", " 1", "a", "a  1", "a 1 2", "a x", "a{ 1", `a{b} 1`, `a{b="c} 1`, `a{b="c"d="e"} 1`,
+		"", " 1", "a", "a{ 1", `a{b} 1`, `a{b="c} 1`, `a{b="c"d="e"} 1`,
 		`a{="c"} 1`, `a{b="\x"} 1`, `a{b="c\`, `a{b="c"}1`, `a{b c="d"} 1`, `a{b="1",b="2"} 1`,
 	} {
-		if got, err := parseSample(line); err == nil {
-			t.Errorf("parseSample(%q) = %v, want an error", line, got)
+		if got, ok := normalizeSampleLine(line); ok {
+			t.Errorf("normalizeSampleLine(%q) = (%q, true), want false", line, got)
 		}
 	}
-}
-
-// sameNilness reports whether a and b are both nil or both not nil.
-func sameNilness(a, b notch.Labels) bool {
-	return (a == nil) == (b == nil)
 }
 
 func TestSampleString(t *testing.T) {
@@ -379,6 +373,35 @@ func TestDiff(t *testing.T) {
 	} {
 		if got := diff(tc.want, tc.got); got != tc.diff {
 			t.Errorf("diff(%q, %q) = %q, want %q", tc.want, tc.got, got, tc.diff)
+		}
+	}
+}
+
+func TestCounterFuncNoStartAndUTF8CompareExactSelection(t *testing.T) {
+	t.Parallel()
+	reg := notch.NewRegistry(notch.WithUTF8Names())
+	notch.Must(reg.Scope().CounterFunc("fn_total", "Fn.", func(context.Context) float64 { return 5 }))
+	fams, err := Families(reg, "fn_total")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fams) != 1 || !fams[0].NoStart || !fams[0].Series[0].Created.IsZero() {
+		t.Errorf("CounterFunc family = %+v, want NoStart=true and zero Created", fams)
+	}
+
+	// Registering UTF-8 name "a.b" must match "a.b" in Compare, and must NOT
+	// falsely match "a-b" or "a_b" even though all escape to "a_b" in text format.
+	notch.Must(reg.Scope().Gauge("a.b", "Dot.")).Set(1)
+	wantDot := `# HELP a_b Dot.
+# TYPE a_b gauge
+a_b 1
+`
+	if err := Compare(reg, wantDot, "a.b"); err != nil {
+		t.Errorf("Compare(a.b): %v", err)
+	}
+	for _, wrong := range []string{"a-b", "a_b"} {
+		if err := Compare(reg, wantDot, wrong); err == nil {
+			t.Errorf("Compare(%q) falsely matched family %q via underscore escaping", wrong, "a.b")
 		}
 	}
 }

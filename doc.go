@@ -15,7 +15,8 @@
 //	api := reg.Scope().Sub("myapp").Tagged(notch.Labels{"service": "api"})
 //	requests := notch.Must(api.CounterVec("requests_total", "Requests handled.", []string{"code"}))
 //	latency := notch.Must(api.Histogram("request_duration_seconds", "Request latency.", notch.DefaultBuckets()))
-//	http.Handle("GET /metrics", reg.Handler())
+//	adminMux := http.NewServeMux()
+//	adminMux.Handle("GET /metrics", reg.Handler()) // bind on an internal/admin listener
 //
 //	// In a request's handler:
 //	defer latency.ObserveSince(time.Now())

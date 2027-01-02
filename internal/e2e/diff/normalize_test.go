@@ -60,13 +60,16 @@ func renderMetric(m *dto.Metric) string {
 	}
 	b.WriteByte('}')
 	if m.Counter != nil {
-		b.WriteString(" counter=" + formatFloat(m.Counter.GetValue()))
+		b.WriteString(" counter=")
+		b.WriteString(formatFloat(m.Counter.GetValue()))
 	}
 	if m.Gauge != nil {
-		b.WriteString(" gauge=" + formatFloat(m.Gauge.GetValue()))
+		b.WriteString(" gauge=")
+		b.WriteString(formatFloat(m.Gauge.GetValue()))
 	}
 	if m.Untyped != nil {
-		b.WriteString(" untyped=" + formatFloat(m.Untyped.GetValue()))
+		b.WriteString(" untyped=")
+		b.WriteString(formatFloat(m.Untyped.GetValue()))
 	}
 	if m.Summary != nil {
 		b.WriteString(" summary")
@@ -230,14 +233,20 @@ func lineDiff(want, got string) string {
 	for i < len(a) || j < len(b) {
 		switch {
 		case i < len(a) && j < len(b) && a[i] == b[j]:
-			out.WriteString("  " + a[i] + "\n")
+			out.WriteString("  ")
+			out.WriteString(a[i])
+			out.WriteByte('\n')
 			i++
 			j++
 		case j == len(b) || i < len(a) && lcs[i+1][j] >= lcs[i][j+1]:
-			out.WriteString("- " + a[i] + "\n")
+			out.WriteString("- ")
+			out.WriteString(a[i])
+			out.WriteByte('\n')
 			i++
 		default:
-			out.WriteString("+ " + b[j] + "\n")
+			out.WriteString("+ ")
+			out.WriteString(b[j])
+			out.WriteByte('\n')
 			j++
 		}
 	}

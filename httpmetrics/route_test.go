@@ -149,11 +149,22 @@ func TestServerProcedures(t *testing.T) {
 		`http_server_request_duration_seconds_count{error_type="",http_request_method="POST",http_response_status_code="200",http_route="/acme.users.v1.UserService/ListUsers"} 1`,
 	})
 
-	for _, bad := range []string{"", " ", "no-slash", "/trailing/"} {
+	for _, bad := range []string{"", " ", "no-slash", "/trailing/", "//svc/m", "/svc//m"} {
 		if _, err := NewServer(notch.NewRegistry().Scope(), ServerConfig{Procedures: []string{bad}}); !errors.Is(err, notch.ErrInvalid) {
 			t.Errorf("Procedures[%q]: got %v, want ErrInvalid", bad, err)
 		}
 	}
+
+	// Handler returning without writing header on expired deadline records error_type="timeout".
+	timeoutReg := notch.NewRegistry()
+	ts := notch.Must(NewServer(timeoutReg.Scope(), ServerConfig{}))
+	th := ts.Wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	th.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil).WithContext(ctx))
+	equalLines(t, samples(t, timeoutReg, "_count"), []string{
+		`http_server_request_duration_seconds_count{error_type="timeout",http_request_method="GET",http_response_status_code="",http_route=""} 1`,
+	})
 }
 
 // TestServerFilter checks that Filter skips recording when it returns false.

@@ -1,15 +1,15 @@
 // Copyright 2026 Chris Molozian, and Notch Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build linux || windows
+//go:build linux
 
 package collectors
 
 import (
+	"errors"
 	"math"
 	"math/big"
 	"os"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -22,13 +22,12 @@ func TestProcessCollector(t *testing.T) {
 	if err := RegisterProcess(r.Scope()); err != nil {
 		t.Fatal(err)
 	}
-	// Registering a metric again returns it, so its value can be read
-	// before the first scrape.
-	if v := notch.Must(r.Scope().Gauge("process_max_fds", helpProcessMaxFds)).Value(); !(v > 0) {
-		t.Errorf("process_max_fds = %v before the first scrape", v)
+	// Collector-owned families cannot be shared with application metrics.
+	if _, err := r.Scope().Gauge("process_max_fds", helpProcessMaxFds); !errors.Is(err, notch.ErrConflict) {
+		t.Errorf("registering process_max_fds after RegisterProcess: %v, want ErrConflict", err)
 	}
-	if v := notch.Must(r.Scope().Gauge("process_start_time_seconds", helpProcessStart, notch.WithUnit("seconds"))).Value(); !(v > 0) {
-		t.Errorf("process_start_time_seconds = %v before the first scrape", v)
+	if _, err := r.Scope().Gauge("process_start_time_seconds", helpProcessStart, notch.WithUnit("seconds")); !errors.Is(err, notch.ErrConflict) {
+		t.Errorf("registering process_start_time_seconds after RegisterProcess: %v, want ErrConflict", err)
 	}
 	out := scrape(r)
 	want := []string{
@@ -38,23 +37,20 @@ func TestProcessCollector(t *testing.T) {
 		"# HELP process_virtual_memory_bytes Virtual memory size in bytes.\n# TYPE process_virtual_memory_bytes gauge\nprocess_virtual_memory_bytes ",
 		"# HELP process_resident_memory_bytes Resident memory size in bytes.\n# TYPE process_resident_memory_bytes gauge\nprocess_resident_memory_bytes ",
 		"# HELP process_start_time_seconds Start time of the process since unix epoch in seconds.\n# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds ",
-	}
-	hasVirtMax := runtime.GOOS != "windows"
-	if hasVirtMax {
-		want = append(want, "# HELP process_virtual_memory_max_bytes Maximum amount of virtual memory available in bytes.\n# TYPE process_virtual_memory_max_bytes gauge\nprocess_virtual_memory_max_bytes ")
+		"# HELP process_virtual_memory_max_bytes Maximum amount of virtual memory available in bytes.\n# TYPE process_virtual_memory_max_bytes gauge\nprocess_virtual_memory_max_bytes ",
 	}
 	for _, w := range want {
 		if !strings.Contains(out, w) {
 			t.Errorf("output lacks %q:\n%s", w, out)
 		}
 	}
-	if !hasVirtMax && strings.Contains(out, "process_virtual_memory_max_bytes") {
-		t.Errorf("address space limit reported on %s", runtime.GOOS)
-	}
 
 	vals := scrapeSamples(t, r)
 	if v := vals.value(t, "process_max_fds"); !(v > 0) {
 		t.Errorf("process_max_fds = %v", v)
+	}
+	if v := vals.value(t, "process_start_time_seconds"); !(v > 0) {
+		t.Errorf("process_start_time_seconds = %v", v)
 	}
 	if v := vals.value(t, "process_resident_memory_bytes"); v < 1<<20 {
 		t.Errorf("process_resident_memory_bytes = %v", v)
@@ -62,10 +58,8 @@ func TestProcessCollector(t *testing.T) {
 	if v := vals.value(t, "process_virtual_memory_bytes"); v < 1<<20 {
 		t.Errorf("process_virtual_memory_bytes = %v", v)
 	}
-	if hasVirtMax {
-		if v := vals.value(t, "process_virtual_memory_max_bytes"); !(v > 0) {
-			t.Errorf("process_virtual_memory_max_bytes = %v", v)
-		}
+	if v := vals.value(t, "process_virtual_memory_max_bytes"); !(v > 0) {
+		t.Errorf("process_virtual_memory_max_bytes = %v", v)
 	}
 
 	// CPU time goes up with work.
@@ -77,33 +71,22 @@ func TestProcessCollector(t *testing.T) {
 		t.Errorf("process_cpu_seconds_total went from %v to %v after 50ms of work", cpu, v)
 	}
 
-	// Opening files shows in the count. On Windows it counts the runtime's
-	// handles too, which may change during a try, so it gets several.
-	tries := 1
-	if runtime.GOOS == "windows" {
-		tries = 100
+	// Opening files shows in the count.
+	before := scrapeSamples(t, r).value(t, "process_open_fds")
+	var files []*os.File
+	for range 3 {
+		f, err := os.Open(os.Args[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, f)
 	}
-	for try := 1; ; try++ {
-		before := scrapeSamples(t, r).value(t, "process_open_fds")
-		var files []*os.File
-		for range 3 {
-			f, err := os.Open(os.Args[0])
-			if err != nil {
-				t.Fatal(err)
-			}
-			files = append(files, f)
-		}
-		after := scrapeSamples(t, r).value(t, "process_open_fds")
-		for _, f := range files {
-			f.Close()
-		}
-		if after == before+3 {
-			break
-		}
-		if try == tries {
-			t.Errorf("process_open_fds went from %v to %v after opening 3 files (try %d)", before, after, try)
-			break
-		}
+	after := scrapeSamples(t, r).value(t, "process_open_fds")
+	for _, f := range files {
+		f.Close()
+	}
+	if after != before+3 {
+		t.Errorf("process_open_fds went from %v to %v after opening 3 files", before, after)
 	}
 }
 

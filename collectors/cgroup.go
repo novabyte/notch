@@ -312,10 +312,13 @@ func (c *cgroupCollector) update() {
 	}
 	if c.cpuUsage != nil || c.cpuPeriods != nil || c.cpuThrottledPeriods != nil || c.cpuThrottled != nil {
 		if b, ok := c.read(c.cpuStat); ok {
-			setMicroseconds(c.cpuUsage, b, "usage_usec")
-			setCount(c.cpuPeriods, b, "nr_periods")
-			setCount(c.cpuThrottledPeriods, b, "nr_throttled")
-			setMicroseconds(c.cpuThrottled, b, "throttled_usec")
+			ok1 := setMicroseconds(c.cpuUsage, b, "usage_usec")
+			ok2 := setCount(c.cpuPeriods, b, "nr_periods")
+			ok3 := setCount(c.cpuThrottledPeriods, b, "nr_throttled")
+			ok4 := setMicroseconds(c.cpuThrottled, b, "throttled_usec")
+			if !ok1 || !ok2 || !ok3 || !ok4 {
+				c.readErrors.With("cgroup", "cpu_stat").Inc()
+			}
 		} else {
 			c.readErrors.With("cgroup", "cpu_stat").Inc()
 		}
@@ -358,7 +361,9 @@ func (c *cgroupCollector) update() {
 	}
 	if c.oomKills != nil {
 		if b, ok := c.read(c.memoryEvents); ok {
-			setCount(c.oomKills, b, "oom_kill")
+			if !setCount(c.oomKills, b, "oom_kill") {
+				c.readErrors.With("cgroup", "memory_events").Inc()
+			}
 		} else {
 			c.readErrors.With("cgroup", "memory_events").Inc()
 		}
@@ -374,11 +379,23 @@ func (c *cgroupCollector) update() {
 			continue
 		}
 		psi := parsePressure(b)
-		if cp.waiting != nil && psi.hasSome {
-			link.SetFloatCounter(cp.waiting, float64(psi.some)/1e6)
+		bad := false
+		if cp.waiting != nil {
+			if psi.hasSome {
+				link.SetFloatCounter(cp.waiting, float64(psi.some)/1e6)
+			} else {
+				bad = true
+			}
 		}
-		if cp.stalled != nil && psi.hasFull {
-			link.SetFloatCounter(cp.stalled, float64(psi.full)/1e6)
+		if cp.stalled != nil {
+			if psi.hasFull {
+				link.SetFloatCounter(cp.stalled, float64(psi.full)/1e6)
+			} else {
+				bad = true
+			}
+		}
+		if bad {
+			c.readErrors.With("cgroup", "pressure_"+cp.name).Inc()
 		}
 	}
 }
@@ -438,22 +455,26 @@ func (c *cgroupCollector) applyInitial() {
 	})
 }
 
-func setMicroseconds(c *notch.FloatCounter, data []byte, key string) {
+func setMicroseconds(c *notch.FloatCounter, data []byte, key string) bool {
 	if c == nil {
-		return
+		return true
 	}
 	if v, ok := keyedValue(data, key); ok {
 		link.SetFloatCounter(c, float64(v)/1e6)
+		return true
 	}
+	return false
 }
 
-func setCount(c *notch.Counter, data []byte, key string) {
+func setCount(c *notch.Counter, data []byte, key string) bool {
 	if c == nil {
-		return
+		return true
 	}
 	if v, ok := keyedValue(data, key); ok {
 		link.SetCounter(c, v)
+		return true
 	}
+	return false
 }
 
 // parseCPUMax parses cpu.max, "<quota> <period>" in microseconds or

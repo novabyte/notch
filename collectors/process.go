@@ -13,33 +13,22 @@ import (
 )
 
 // RegisterProcess registers metrics about the current process in s, with
-// the names the Prometheus client libraries use. Only the metrics the
-// platform reports are registered:
-//
-//   - On Linux, from /proc and getrlimit: process_cpu_seconds_total,
-//     process_open_fds, process_max_fds, process_virtual_memory_bytes,
-//     process_virtual_memory_max_bytes, process_resident_memory_bytes and
-//     process_start_time_seconds. CPU time and the start time are in clock
-//     ticks, assumed to be 100 per second like the Prometheus clients do.
-//   - On Windows: process_cpu_seconds_total (user and kernel time) and
-//     process_start_time_seconds (the creation time, truncated to
-//     microseconds) from GetProcessTimes, process_open_fds from
-//     GetProcessHandleCount (handles of every kind, not only files),
-//     process_max_fds, the 16,777,216 handles Windows allows a process,
-//     and process_virtual_memory_bytes (the private bytes) and
-//     process_resident_memory_bytes (the working set) from
-//     GetProcessMemoryInfo, as the Prometheus Go client reports them.
+// the names the Prometheus client libraries use. On Linux, it reads /proc
+// and getrlimit to report process_cpu_seconds_total, process_open_fds,
+// process_max_fds, process_virtual_memory_bytes,
+// process_virtual_memory_max_bytes, process_resident_memory_bytes and
+// process_start_time_seconds. CPU time and the start time are in clock
+// ticks, assumed to be 100 per second like the Prometheus clients do.
 //
 // The Prometheus Go client's process_network_receive_bytes_total and
 // process_network_transmit_bytes_total are left out: it reads them from
 // /proc/self/net/netstat on Linux, which counts the traffic of every
 // process in the network namespace, not the process's own.
 //
-// Elsewhere (macOS, the BSDs, iOS and the other systems Go supports) it
-// returns an error wrapping errors.ErrUnsupported. An unlimited
-// process_max_fds or process_virtual_memory_max_bytes is
-// 1.8446744073709552e+19, the largest uint64 as a float64, as the
-// Prometheus Go client writes it on Linux.
+// On non-Linux systems (macOS, Windows, the BSDs, etc.) it returns an
+// error wrapping errors.ErrUnsupported. An unlimited process_max_fds or
+// process_virtual_memory_max_bytes is 1.8446744073709552e+19, the largest
+// uint64 as a float64, as the Prometheus Go client writes it on Linux.
 //
 // process_open_fds counts the descriptors without opening one on Linux
 // 6.2 and later, where procfs /proc/self/fd reports their number as its size.

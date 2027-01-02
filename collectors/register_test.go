@@ -256,13 +256,9 @@ func TestPlanUnknownDestination(t *testing.T) {
 // maxProcessScrapeAllocs bounds the allocations of a scrape of the process
 // collector. On Linux, opening /proc/self/stat with os.Open and either
 // stat of /proc/self/fd or, before Linux 6.2, opening it allocate a few
-// times. On Windows there are only system calls, so a scrape doesn't
-// allocate.
+// times.
 func maxProcessScrapeAllocs() float64 {
-	if runtime.GOOS == "linux" {
-		return 5
-	}
-	return 0
+	return 5
 }
 
 // maxCgroupScrapeAllocs bounds the allocations of a scrape of the cgroup
