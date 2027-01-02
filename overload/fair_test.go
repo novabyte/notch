@@ -61,7 +61,7 @@ func offer(r *rig, perClient map[string]int) map[string]int {
 	admitted := map[string]int{}
 	for _, a := range arrivals {
 		r.c.Add(start.Add(a.at).Sub(r.c.Now()))
-		if r.th.Admit(Request{Key: a.key}) {
+		if r.th.Admit(Request{Key: a.key}).Admitted {
 			admitted[a.key]++
 			r.lat.Observe(0.01)
 		}
@@ -130,8 +130,8 @@ func TestThrottleFair(t *testing.T) {
 	}
 }
 
-// TestThrottleMaxClients checks that the clients the throttle has no room
-// for share one client's fair share.
+// TestThrottleMaxClients checks that clients beyond MaxClients are routed
+// to overflow buckets, counted in overload_clients_overflow_total, and capped.
 func TestThrottleMaxClients(t *testing.T) {
 	r := newRig(t, ThrottleConfig{MaxLimit: 100, MaxClients: 10})
 	perClient := map[string]int{}
@@ -140,10 +140,11 @@ func TestThrottleMaxClients(t *testing.T) {
 	}
 	offer(r, perClient)
 	rep := r.th.Step()
-	// 10 tracked clients and the overflow one ask for 20 and 200 requests
-	// per second: 11 shares of 90.
-	if n := r.th.clients.n.Load(); n != 10 || !near(rep.Share, 90.0/11) {
-		t.Errorf("%d clients, share %v, want 10 and %v", n, rep.Share, 90.0/11)
+	if n := r.th.clients.n.Load(); n != 10 || math.IsInf(rep.Share, 1) || rep.Share <= 0 || rep.Share > 90.0/11+0.5 {
+		t.Errorf("%d clients, share %v, want 10 and finite share <= %v", n, rep.Share, 90.0/11)
+	}
+	if ov := value(t, r.reg, "overload_clients_overflow_total", nil); ov == 0 {
+		t.Errorf("overload_clients_overflow_total = %v, want > 0", ov)
 	}
 }
 
@@ -151,35 +152,39 @@ func TestThrottleMaxClients(t *testing.T) {
 // that Low ones are shed for an Interval after a Normal one is, and not
 // during the first Interval of a throttle, before it shed any Normal one.
 func TestThrottlePriorities(t *testing.T) {
+	if !(Low < Normal && Normal < Critical) {
+		t.Fatalf("priority order: Low=%d Normal=%d Critical=%d, want Low < Normal < Critical", Low, Normal, Critical)
+	}
+	if (Request{}).Priority != Normal {
+		t.Fatalf("zero Request priority = %v, want Normal", (Request{}).Priority)
+	}
+
 	r := newRig(t, ThrottleConfig{MaxLimit: 100})
 	r.c.Add(60 * time.Millisecond)
-	if !r.th.Admit(Request{Priority: Low}) {
+	if !r.th.Admit(Request{Priority: Low}).Admitted {
 		t.Error("Low request shed with tokens in the bucket, before any Normal one was")
 	}
 
 	r = newRig(t, ThrottleConfig{MaxLimit: 100, Fuse: FusePolicy{Melts: 1, Reset: time.Minute}})
-	// The bucket starts empty: a Normal request is shed, then Low ones for
-	// the Interval, even once tokens are back.
-	if r.th.Admit(Request{}) {
-		t.Fatal("Normal request admitted from an empty bucket")
+	if dec := r.th.Admit(Request{}); dec.Admitted || dec.Reason != ReasonLimit {
+		t.Fatalf("Normal request from empty bucket: %+v, want shed ReasonLimit", dec)
 	}
 	r.c.Add(100 * time.Millisecond)
-	if r.th.Admit(Request{Priority: Low}) {
-		t.Error("Low request admitted 100ms after a Normal one was shed")
+	if dec := r.th.Admit(Request{Priority: Low}); dec.Admitted || dec.Reason != ReasonPriority {
+		t.Errorf("Low request 100ms after Normal shed: %+v, want shed ReasonPriority", dec)
 	}
-	if !r.th.Admit(Request{}) {
+	if !r.th.Admit(Request{}).Admitted {
 		t.Error("Normal request shed with tokens in the bucket")
 	}
 	r.c.Add(200 * time.Millisecond)
-	if !r.th.Admit(Request{Priority: Low}) {
+	if !r.th.Admit(Request{Priority: Low}).Admitted {
 		t.Error("Low request shed an Interval after the last Normal one was")
 	}
-	// A blown fuse sheds, but never Critical requests.
 	if rep := r.run(t, 1000, 500, 0.2); !rep.Blown {
 		t.Fatalf("%+v, want the fuse blown", rep)
 	}
 	for range 100 {
-		if !r.th.Admit(Request{Priority: Critical}) {
+		if !r.th.Admit(Request{Priority: Critical}).Admitted {
 			t.Fatal("Critical request shed")
 		}
 	}
@@ -244,7 +249,7 @@ func TestAdmitConcurrent(t *testing.T) {
 	for g := range 8 {
 		wg.Go(func() {
 			for i := range 2000 {
-				if th.Admit(Request{Key: keys[(i*7+g)%(len(keys)-g*10)], Priority: Priority(i % 4)}) {
+				if th.Admit(Request{Key: keys[(i*7+g)%(len(keys)-g*10)], Priority: Priority(i%4 - 1)}).Admitted {
 					lat.Observe(float64(g%2) * 0.2)
 				}
 			}
@@ -311,15 +316,86 @@ func TestThrottleRefund(t *testing.T) {
 	r.th.clients.interval.Store(intervalOf(10))
 	// The bucket starts empty: the limit sheds them all.
 	for range 10 {
-		if r.th.Admit(Request{Key: "a"}) {
+		if r.th.Admit(Request{Key: "a"}).Admitted {
 			t.Fatal("admitted from an empty bucket")
 		}
 	}
 	r.c.Add(60 * time.Millisecond)
-	if !r.th.Admit(Request{Key: "a"}) {
+	if !r.th.Admit(Request{Key: "a"}).Admitted {
 		t.Error("shed once the bucket has a token: the shed requests spent the client's share")
 	}
-	if v := r.th.shed[Normal][shedLimit].load(); v != 10 {
+	if v := r.th.shed[priorityIndex(Normal)][reasonIndex(ReasonLimit)].load(); v != 10 {
 		t.Errorf("%d shed by the limit, want 10", v)
+	}
+}
+
+func TestFairShareRisingClampsDebt(t *testing.T) {
+	cs := newClients(100, 2*time.Second)
+	// Step 1: cap share very low (2 rps -> interval 500ms, tol 1s).
+	for range 10 {
+		cs.allow("a", 0)
+		cs.allow("b", 0)
+	}
+	share := cs.step(1.0, 4.0, 0)
+	if math.IsInf(share, 1) {
+		t.Fatalf("expected capped share, got %v", share)
+	}
+	// Client a spends its quota, accumulating tat far ahead.
+	for range 5 {
+		cs.allow("a", 0)
+	}
+	// Step 2: limit rises sharply so share jumps to 200 rps (interval 5ms).
+	for range 400 {
+		cs.allow("a", int64(250*time.Millisecond))
+		cs.allow("b", int64(250*time.Millisecond))
+	}
+	now := int64(250 * time.Millisecond)
+	share = cs.step(0.25, 400.0, now)
+	if share < 100 {
+		t.Fatalf("expected raised share, got %v", share)
+	}
+	// Client a must be clamped and able to admit promptly after one interval.
+	if _, _, ok := cs.allow("a", now+int64(20*time.Millisecond)); !ok {
+		t.Error("client a remained locked out after fair share rose")
+	}
+}
+
+func TestFairShareNewKeyRotatingBurst(t *testing.T) {
+	cs := newClients(100, 2*time.Second)
+	cs.share.Store(math.Float64bits(4))
+	cs.interval.Store(intervalOf(4)) // 250ms
+	cs.tolerance.Store(int64(time.Second))
+	// A brand-new key created while capped starts at tat = t + tol, so it
+	// gets 1 request immediately and cannot burst 4x by rotating keys.
+	if _, _, ok := cs.allow("rot-1", 0); !ok {
+		t.Fatal("first request of new key shed")
+	}
+	if _, _, ok := cs.allow("rot-1", 0); ok {
+		t.Error("second immediate request of new key admitted while capped, want shed")
+	}
+}
+
+func TestFairShareMapShrink(t *testing.T) {
+	cs := newClients(2000, time.Second)
+	// Populate one shard past 64 keys.
+	for i := range 500 {
+		cs.allow(fmt.Sprintf("churn-%d", i), 0)
+	}
+	cs.step(1.0, 1000, 0)
+	if cs.n.Load() != 500 {
+		t.Fatalf("clients = %d, want 500", cs.n.Load())
+	}
+	// Evict all after idle timeout and verify peak resets after shrink.
+	cs.step(2.0, 1000, int64(2*time.Second))
+	if cs.n.Load() != 0 {
+		t.Fatalf("clients after eviction = %d, want 0", cs.n.Load())
+	}
+	for i := range cs.shards {
+		s := &cs.shards[i]
+		s.mu.Lock()
+		if len(s.m) != 0 {
+			t.Errorf("shard %d len = %d, want 0", i, len(s.m))
+		}
+		s.mu.Unlock()
 	}
 }

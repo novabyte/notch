@@ -4,45 +4,48 @@
 package overload
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
 
 	"github.com/novabyte/notch"
+	"github.com/novabyte/notch/internal/link"
 )
 
 // A Signal is a value a Throttle reads at each step: the value a function
 // returns (Func), or a value read from the metrics of a registry, summed
-// over the series of the family (see Where), or a combination of others
-// (Ratio, InFlight).
+// over the series of the family (see Where and WhereNot), or a combination
+// of others (Ratio, InFlight).
 //
 // The name of a registry signal is that of the samples it reads, as
 // Registry.AppendText writes them: a counter's or a gauge's name, a
 // histogram's name for the histogram, or a histogram's name with _count,
 // _sum or _bucket for its count, its sum or its cumulative bucket counts
 // (Where with le selects one bucket). Rate, Quantile and Mean are computed
-// from the change since their previous value, so the first observation has
-// none for them. Their samples that are missing from the registry at one
-// observation and there at the next start from zero, as the series notch
-// creates do.
+// from per-series changes since their previous value, so expiring or
+// deleting one series in a vector does not inflate surviving series, and
+// the first observation has no value for them. Series missing at one
+// observation and present at the next start from zero.
 //
 // A throttle reads the registry signals of all its heuristics with one read
-// of the registry per step, serialized with its scrapes, of only the
+// of the registry per step, bounded by the step's interval, of only the
 // families the signals name. The read runs the funcs and collectors that
 // fill those families, such as the Go runtime's, but no OnCollect function:
 // a family that a program updates in an OnCollect function has the value
 // of the last scrape, so read such a value with a Func signal instead. A
 // throttle whose signals are all funcs doesn't read the registry.
 type Signal struct {
-	op    signalOp
-	name  string
-	q     float64
-	min   float64
-	floor float64
-	where []labelPair
-	args  []Signal
-	fn    func() (float64, bool)
+	op       signalOp
+	name     string
+	q        float64
+	min      float64
+	floor    float64
+	where    []labelPair
+	notWhere []labelPair
+	args     []Signal
+	fn       func() (float64, bool)
 }
 
 type signalOp uint8
@@ -62,12 +65,24 @@ type labelPair struct {
 	name, value string
 }
 
+func compareLabelPair(a, b labelPair) int {
+	if c := cmp.Compare(a.name, b.name); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.value, b.value)
+}
+
+func canonicalizePairs(pairs []labelPair) []labelPair {
+	slices.SortFunc(pairs, compareLabelPair)
+	return slices.Compact(pairs)
+}
+
 // Func is the value fn returns at each step, if it reports one, for a
 // signal the registry doesn't have, such as the length of a queue the
 // server keeps. A value that isn't finite (NaN or ±Inf) is none. The
 // throttle calls fn from the goroutine that steps it, once per step, and fn
-// must not call the throttle's Step. Where and MinSamples don't apply to
-// it.
+// must not call the throttle's Step. Where, WhereNot, In and MinSamples
+// don't apply to it.
 func Func(fn func() (float64, bool)) Signal {
 	return Signal{op: opFunc, fn: fn}
 }
@@ -80,9 +95,9 @@ func Gauge(name string) Signal {
 }
 
 // Rate is the increase per second of the samples named name, such as a
-// counter or a histogram's _count, since the previous observation, as for
-// Gauge. A decrease is taken as a counter reset (and so is a series removed
-// by idle expiry or deletion, which overestimates the rate once).
+// counter or a histogram's _count, since the previous observation, computed
+// per series before summing. A per-series decrease or new Created timestamp
+// is taken as a reset of that series only.
 func Rate(name string) Signal {
 	return Signal{op: opRate, name: name}
 }
@@ -137,6 +152,9 @@ func InFlight(inflight, completed string, floor int) Signal {
 // the constant labels of a Tagged scope included. On a Ratio or InFlight,
 // it applies to both of its signals.
 func (s Signal) Where(labels notch.Labels) Signal {
+	if len(labels) == 0 {
+		return s
+	}
 	if s.op == opRatio || s.op == opInFlight {
 		s.args = []Signal{s.args[0].Where(labels), s.args[1].Where(labels)}
 		return s
@@ -145,7 +163,68 @@ func (s Signal) Where(labels notch.Labels) Signal {
 	for _, name := range slices.Sorted(maps.Keys(labels)) {
 		where = append(where, labelPair{name, labels[name]})
 	}
-	s.where = where
+	s.where = canonicalizePairs(where)
+	return s
+}
+
+// WhereNot returns the signal excluding any series that matches any of the
+// given label name/value pairs. Multiple calls accumulate exclusions, so
+// callers can exclude several values of the same label (for example,
+// streaming routes or 5xx status codes). Unlike Where, a family that lacks
+// an excluded label name is not rejected. On a Ratio or InFlight, it
+// applies to both of its signals.
+func (s Signal) WhereNot(labels notch.Labels) Signal {
+	if len(labels) == 0 {
+		return s
+	}
+	if s.op == opRatio || s.op == opInFlight {
+		s.args = []Signal{s.args[0].WhereNot(labels), s.args[1].WhereNot(labels)}
+		return s
+	}
+	notWhere := slices.Clone(s.notWhere)
+	for _, name := range slices.Sorted(maps.Keys(labels)) {
+		notWhere = append(notWhere, labelPair{name, labels[name]})
+	}
+	s.notWhere = canonicalizePairs(notWhere)
+	return s
+}
+
+// In binds s to the name prefix and constant labels of scope, allowing
+// signals built from unprefixed metric names (such as HTTPThroughput) to
+// read metrics registered in a Sub or Tagged scope. A nil or root scope
+// returns s unchanged. On a Ratio or InFlight, it applies to both signals.
+func (s Signal) In(scope *notch.Scope) Signal {
+	if scope == nil || link.ScopeMeta == nil {
+		return s
+	}
+	prefix, names, values := link.ScopeMeta(scope)
+	if prefix == "" && len(names) == 0 {
+		return s
+	}
+	return s.applyScope(prefix, names, values)
+}
+
+func (s Signal) applyScope(prefix string, names, values []string) Signal {
+	if s.op == opFunc || s.op == opNone {
+		return s
+	}
+	if s.op == opRatio || s.op == opInFlight {
+		s.args = []Signal{
+			s.args[0].applyScope(prefix, names, values),
+			s.args[1].applyScope(prefix, names, values),
+		}
+		return s
+	}
+	if prefix != "" && s.name != "" {
+		s.name = prefix + s.name
+	}
+	if len(names) > 0 {
+		where := slices.Clone(s.where)
+		for i, name := range names {
+			where = append(where, labelPair{name, values[i]})
+		}
+		s.where = canonicalizePairs(where)
+	}
 	return s
 }
 
@@ -153,7 +232,7 @@ func (s Signal) Where(labels notch.Labels) Signal {
 // histogram counted n observations since its previous value: its window
 // grows until it has them, so a few slow requests don't make a quiet server
 // look overloaded, and a server with little traffic is judged over a longer
-// time.
+// time. A negative n is invalid.
 func (s Signal) MinSamples(n int) Signal {
 	s.min = float64(n)
 	return s
@@ -181,13 +260,22 @@ func (s Signal) String() string {
 		return "none"
 	}
 	b.WriteString(s.name)
-	if len(s.where) > 0 {
+	if len(s.where) > 0 || len(s.notWhere) > 0 {
 		b.WriteByte('{')
-		for i, p := range s.where {
-			if i > 0 {
+		wrote := 0
+		for _, p := range s.where {
+			if wrote > 0 {
 				b.WriteByte(',')
 			}
 			fmt.Fprintf(&b, "%s=\"%s\"", p.name, escapeLabelValue(p.value))
+			wrote++
+		}
+		for _, p := range s.notWhere {
+			if wrote > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, "%s!=\"%s\"", p.name, escapeLabelValue(p.value))
+			wrote++
 		}
 		b.WriteByte('}')
 	}
@@ -205,10 +293,17 @@ type Heuristic struct {
 	// Binary marks a signal that stays near 0 until requests queue, such
 	// as the time requests wait for a resource: its value says whether the
 	// server is overloaded, not how far it is from it, so a Throttle leaves
-	// it out of the headroom that sets how fast it raises its limit. Once a
-	// throttle has one, a step where only heuristics that aren't Binary are
-	// hot means slow requests that don't queue (see Report.Slow).
+	// it out of the headroom that sets how fast it raises its limit. Within
+	// a bottleneck Group, a step where only non-Binary heuristics are hot
+	// while a Binary heuristic is known and cool means slow requests that
+	// don't queue (see Report.Slow).
 	Binary bool
+
+	// Group identifies the bottleneck resource this heuristic measures
+	// (such as "pool" or "cpu"). Binary gating applies per Group so that
+	// unrelated resources' Binary signals do not veto one another. Empty
+	// Group puts all ungrouped heuristics in one default group.
+	Group string
 }
 
 // A Reading is the value of a heuristic at an observation. Valid is false

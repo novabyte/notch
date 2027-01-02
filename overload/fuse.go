@@ -53,24 +53,27 @@ func (p *FusePolicy) defaults() error {
 
 // A fuse remembers which of the last Window steps melted it, one bit each,
 // the latest lowest. Its throttle's Step drives it, under the throttle's
-// mutex; blown is atomic for Throttle.Blown.
+// mutex; blown and blows are atomic for Throttle.Blown and metrics.
 type fuse struct {
 	policy FusePolicy
 	melts  uint64
 	healAt time.Time
 	blown  atomic.Bool
+	blows  atomic.Uint64
 }
 
 // step records whether the step at now melted the fuse, and reports
 // whether the fuse blew or healed then. A blown fuse ignores melts, and
-// forgets them when it heals.
+// when it heals it forgets prior melts and returns without re-blowing on
+// pre-heal readings.
 func (f *fuse) step(now time.Time, melt bool) (blew, healed bool) {
 	if f.blown.Load() {
 		if now.Before(f.healAt) {
 			return false, false
 		}
 		f.blown.Store(false)
-		f.melts, healed = 0, true
+		f.melts = 0
+		return false, true
 	}
 	f.melts <<= 1
 	if melt {
@@ -78,11 +81,12 @@ func (f *fuse) step(now time.Time, melt bool) (blew, healed bool) {
 	}
 	f.melts &= 1<<f.policy.Window - 1
 	if bits.OnesCount64(f.melts) < f.policy.Melts {
-		return false, healed
+		return false, false
 	}
 	f.blown.Store(true)
+	f.blows.Add(1)
 	f.healAt = now.Add(f.policy.Reset)
-	return true, healed
+	return true, false
 }
 
 // healsIn returns how long a blown fuse stays blown after now.

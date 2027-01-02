@@ -16,7 +16,7 @@ import (
 	"github.com/novabyte/notch"
 	"github.com/novabyte/notch/collectors"
 	"github.com/novabyte/notch/httpmetrics"
-	"github.com/novabyte/notch/x/overload"
+	"github.com/novabyte/notch/overload"
 )
 
 // ExampleThrottle steps a throttle on a clock of its own: a second of slow
@@ -49,10 +49,10 @@ func ExampleThrottle() {
 	// Output: hot=true throughput=1000 limit=700
 }
 
-// ExampleThrottle_Wrap protects a server instrumented with httpmetrics and
-// the Go runtime collectors with the heuristics of ServerHeuristics. Its
-// health checks and metrics are Critical, so the throttle never sheds them,
-// and its clients are the API keys of their requests.
+// ExampleThrottle_Wrap protects a server instrumented with httpmetrics,
+// an overload.Pool, and the Go runtime collectors. Its health checks and
+// metrics are Critical, so the throttle never sheds them, and its clients
+// are the API keys of their requests.
 func ExampleThrottle_Wrap() {
 	reg := notch.NewRegistry()
 	if err := collectors.RegisterGo(reg.Scope()); err != nil {
@@ -61,9 +61,10 @@ func ExampleThrottle_Wrap() {
 	if err := collectors.RegisterGoRuntimeMetrics(reg.Scope()); err != nil {
 		panic(err)
 	}
+	pool := notch.Must(overload.NewPool(reg.Scope(), "worker", 16))
 	server := notch.Must(httpmetrics.NewServer(reg.Scope()))
 	throttle := notch.Must(overload.NewThrottle(reg.Scope(), overload.ThrottleConfig{
-		Heuristics: overload.ServerHeuristics(100 * time.Millisecond),
+		Heuristics: pool.Heuristics(100 * time.Millisecond),
 		Throughput: overload.HTTPThroughput(),
 		Classify: func(r *http.Request) overload.Request {
 			switch r.URL.Path {

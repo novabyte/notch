@@ -31,7 +31,7 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                package: ['.', './collectors', './notchtest', './otlp', './x/overload', './internal/e2e/diff']
+                package: ['.', './collectors', './notchtest', './otlp', './overload', './internal/e2e/diff']
         steps:
         -   uses: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         -   uses: 'actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5'

@@ -32,6 +32,12 @@ func init() {
 		}
 		return nil
 	}
+	link.ScopeMeta = func(scope any) (string, []string, []string) {
+		if s, _ := scope.(*Scope); s.valid() {
+			return s.prefix, s.names, s.values
+		}
+		return "", nil, nil
+	}
 	link.SetCounter = func(c any, v uint64) {
 		c.(*Counter).set(v)
 	}

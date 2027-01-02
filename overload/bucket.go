@@ -5,33 +5,48 @@ package overload
 
 import (
 	"math"
+	"math/rand/v2"
 	"sync/atomic"
 	"time"
 )
 
-// A bucket is a token bucket kept in one atomic word by the generic cell
+const (
+	// bucketShards is the number of GCRA sub-buckets used at high rates to
+	// avoid single-word CAS contention across CPU cores. Must be a power of 2.
+	bucketShards = 8
+	// bucketShardMinRate is the minimum rate (requests/sec) at which sharding
+	// activates. Below this rate, a single shard gives exact pacing.
+	bucketShardMinRate = 2000
+)
+
+type bucketShard struct {
+	tat atomic.Int64
+	_   [120]byte
+}
+
+// A bucket is a token bucket kept in atomic words by the generic cell
 // rate algorithm (GCRA): tat, the theoretical arrival time of the next
 // request at the bucket's rate, in nanoseconds since base. A request at t
 // is admitted if tat is at most tolerance ahead of t, and moves tat one
 // interval forward with a compare-and-swap; a shed request only loads
-// atomics. tolerance plays the part of the bucket's size: a bucket that
-// stayed idle admits 1 + tolerance / interval requests at once. While open,
-// the bucket admits without touching tat. stepped is when the bucket's
-// throttle last stepped, in nanoseconds since base.
+// atomics. At high rates with non-zero burst, the bucket splits its rate
+// across bucketShards cache-line-padded shards to scale across cores.
 type bucket struct {
-	open      atomic.Bool
-	interval  atomic.Int64
-	tolerance atomic.Int64
-	stepped   atomic.Int64
-	base      time.Time
-	_         [128]byte
-	tat       atomic.Int64
-	_         [120]byte
+	open          atomic.Bool
+	interval      atomic.Int64
+	tolerance     atomic.Int64
+	nshards       atomic.Int32
+	stepped       atomic.Int64
+	base          time.Time
+	deterministic bool
+	_             [56]byte
+	shards        [bucketShards]bucketShard
 }
 
-func newBucket(base time.Time) *bucket {
-	b := &bucket{base: base}
+func newBucket(base time.Time, deterministic bool) *bucket {
+	b := &bucket{base: base, deterministic: deterministic}
 	b.open.Store(true)
+	b.nshards.Store(1)
 	return b
 }
 
@@ -42,7 +57,17 @@ func (b *bucket) since(t time.Time) int64 {
 
 // allow reports whether to admit a request at t, the bucket being closed.
 func (b *bucket) allow(t int64) bool {
-	return admit(&b.tat, t, b.interval.Load(), b.tolerance.Load())
+	iv := b.interval.Load()
+	tol := b.tolerance.Load()
+	n := b.nshards.Load()
+	if n <= 1 {
+		return admit(&b.shards[0].tat, t, iv, tol)
+	}
+	i := rand.Uint32() & (bucketShards - 1)
+	if admit(&b.shards[i].tat, t, iv, tol) {
+		return true
+	}
+	return admit(&b.shards[(i+1)&(bucketShards-1)].tat, t, iv, tol)
 }
 
 // set changes the rate to limit requests per second, with a tolerance of
@@ -58,21 +83,33 @@ func (b *bucket) set(now time.Time, limit float64, burst time.Duration) {
 		return
 	}
 	t := b.since(now)
-	interval := intervalOf(limit)
-	tolerance := min(int64(burst), maxTolerance)
-	b.interval.Store(interval)
-	b.tolerance.Store(tolerance)
-	empty := t + interval + tolerance
-	if b.open.Load() {
-		b.tat.Store(empty)
-		b.open.Store(false)
-		return
+	n := int32(1)
+	if !b.deterministic && burst > 0 && limit >= bucketShardMinRate && limit*burst.Seconds() >= float64(bucketShards) {
+		n = bucketShards
 	}
-	for {
-		tat := b.tat.Load()
-		if tat <= empty || b.tat.CompareAndSwap(tat, empty) {
-			return
+	iv := intervalOf(limit / float64(n))
+	tol := min(int64(burst), maxTolerance)
+	wasOpen := b.open.Load()
+	oldN := b.nshards.Load()
+	empty := t + iv + tol
+
+	for i := range int(n) {
+		if wasOpen || int32(i) >= oldN {
+			b.shards[i].tat.Store(empty)
+			continue
 		}
+		for {
+			tat := b.shards[i].tat.Load()
+			if tat <= empty || b.shards[i].tat.CompareAndSwap(tat, empty) {
+				break
+			}
+		}
+	}
+	b.interval.Store(iv)
+	b.tolerance.Store(tol)
+	b.nshards.Store(n)
+	if wasOpen {
+		b.open.Store(false)
 	}
 }
 

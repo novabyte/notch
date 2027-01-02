@@ -33,6 +33,7 @@ package sim
 
 import (
 	"container/heap"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -40,7 +41,7 @@ import (
 	"time"
 
 	"github.com/novabyte/notch"
-	"github.com/novabyte/notch/x/overload"
+	"github.com/novabyte/notch/overload"
 )
 
 // WaitHistogram is the histogram of the time requests waited for a worker,
@@ -76,6 +77,10 @@ type Phase struct {
 	// over Bots clients, on top of Rate.
 	BotRate float64
 	Bots    int
+	// RetryProb is the probability a shed legitimate request is retried
+	// once after RetryDelay (simulating closed-loop client retries).
+	RetryProb  float64
+	RetryDelay time.Duration
 }
 
 // Config describes a simulation.
@@ -146,6 +151,9 @@ const (
 type request struct {
 	arrival, ready time.Duration
 	kind           kind
+	req            overload.Request
+	lease          overload.Lease
+	retried        bool
 }
 
 // completions is a min-heap of the times busy workers finish, with their
@@ -179,6 +187,23 @@ type phaseStats struct {
 
 // Run runs the simulation and returns the results of its phases.
 func Run(cfg Config) ([]Result, error) {
+	if cfg.Workers < 1 {
+		return nil, fmt.Errorf("%w: sim Workers %d", notch.ErrInvalid, cfg.Workers)
+	}
+	if cfg.Timeout < 0 || cfg.SLO < 0 {
+		return nil, fmt.Errorf("%w: sim negative duration", notch.ErrInvalid)
+	}
+	if len(cfg.Phases) == 0 {
+		return nil, fmt.Errorf("%w: sim requires at least one phase", notch.ErrInvalid)
+	}
+	for i, p := range cfg.Phases {
+		if p.Duration <= 0 || p.Rate < 0 || p.Service < 0 || p.Heavy < 0 || p.BotRate < 0 ||
+			p.SlowShare < 0 || p.SlowShare >= 1 || p.LowShare < 0 || p.LowShare > 1 ||
+			p.RetryProb < 0 || p.RetryProb > 1 || p.RetryDelay < 0 ||
+			p.BotRate > 0 && p.Bots < 1 {
+			return nil, fmt.Errorf("%w: sim invalid phase %d (%q)", notch.ErrInvalid, i, p.Name)
+		}
+	}
 	reg := notch.NewRegistry()
 	buckets := cfg.Buckets
 	if buckets == nil {
@@ -223,7 +248,10 @@ func Run(cfg Config) ([]Result, error) {
 		throttle.Step()
 	}
 
-	rng := rand.New(rand.NewPCG(cfg.Seed, cfg.Seed^0x9e3779b97f4a7c15))
+	// Separate arrival and service RNG streams so different throttle
+	// policies with the same Seed see identical offered traffic.
+	arrivalRNG := rand.New(rand.NewPCG(cfg.Seed, cfg.Seed^0x9e3779b97f4a7c15))
+	serviceRNG := rand.New(rand.NewPCG(cfg.Seed^0xbf58476d1ce4e5b9, cfg.Seed^0x94d049bb133111eb))
 	stats := make([]phaseStats, len(cfg.Phases))
 	ends := make([]time.Duration, len(cfg.Phases))
 	var end time.Duration
@@ -237,7 +265,7 @@ func Run(cfg Config) ([]Result, error) {
 	}
 	service := func(p Phase) time.Duration {
 		half := float64(p.Service) / 2
-		return time.Duration(half + rng.ExpFloat64()*half)
+		return time.Duration(half + serviceRNG.ExpFloat64()*half)
 	}
 	clientKeys := func(prefix string, n int) []string {
 		keys := make([]string, n)
@@ -266,7 +294,7 @@ func Run(cfg Config) ([]Result, error) {
 				from = ends[i]
 				continue
 			}
-			next := from + time.Duration(rng.ExpFloat64()/r*float64(time.Second))
+			next := from + time.Duration(arrivalRNG.ExpFloat64()/r*float64(time.Second))
 			// The process is memoryless: a draw that crosses into the next
 			// phase starts again there, at its rate.
 			if next > ends[i] && i < len(ends)-1 {
@@ -280,6 +308,7 @@ func Run(cfg Config) ([]Result, error) {
 	var queue []request
 	busy := &completions{}
 	uploads := &completions{}
+	retries := &completions{}
 	arrival := nextArrival(0)
 	nextStep := step
 	wasBlown := false
@@ -288,9 +317,17 @@ func Run(cfg Config) ([]Result, error) {
 		pooled.Add(-1)
 		d := w.done - w.req.arrival
 		lat.Observe(d.Seconds())
-		ps := &stats[phaseAt(w.done)]
+		if d > cfg.Timeout {
+			w.req.lease.DoneError()
+		} else {
+			w.req.lease.Done()
+		}
+		// Attribute outcome to arrival phase so Served never exceeds Offered.
+		arrPhase := phaseAt(w.req.arrival)
+		ps := &stats[arrPhase]
 		switch w.req.kind {
 		case slow:
+			ps.attackServed++
 			return
 		case heavy, bot:
 			if d <= cfg.Timeout {
@@ -309,7 +346,7 @@ func Run(cfg Config) ([]Result, error) {
 		}
 		ps.served++
 		ps.latencies = append(ps.latencies, d)
-		if i := phaseAt(w.req.arrival); i == phaseAt(w.done) && w.req.arrival >= ends[i]-cfg.Phases[i].Duration+2*time.Second {
+		if w.req.arrival >= ends[arrPhase]-cfg.Phases[arrPhase].Duration+2*time.Second {
 			ps.settled = append(ps.settled, d)
 		}
 		if d <= cfg.SLO {
@@ -327,8 +364,9 @@ func Run(cfg Config) ([]Result, error) {
 				active.Add(-1)
 				pooled.Add(-1)
 				lat.Observe((t - r.arrival).Seconds())
+				r.lease.DoneError()
 				if r.kind == legit {
-					stats[phaseAt(t)].timedOut++
+					stats[phaseAt(r.arrival)].timedOut++
 				}
 				continue
 			}
@@ -344,6 +382,36 @@ func Run(cfg Config) ([]Result, error) {
 		}
 	}
 
+	admitRequest := func(p Phase, ps *phaseStats, k kind, req overload.Request, retried bool) {
+		var lease overload.Lease
+		if throttle != nil {
+			var dec overload.Decision
+			lease, dec = throttle.Acquire(req)
+			if !dec.Admitted {
+				if k == legit {
+					ps.shed++
+					if !retried && p.RetryProb > 0 && arrivalRNG.Float64() < p.RetryProb {
+						delay := p.RetryDelay
+						if delay == 0 {
+							delay = dec.RetryAfter
+						}
+						if delay > 0 && t+delay < end {
+							heap.Push(retries, work{done: t + delay, req: request{kind: k, req: req, retried: true}})
+						}
+					}
+				}
+				return
+			}
+		}
+		active.Add(1)
+		r := request{arrival: t, ready: t, kind: k, req: req, lease: lease, retried: retried}
+		if k == slow {
+			heap.Push(uploads, work{done: t + p.SlowFor, req: r})
+			return
+		}
+		enqueue(r)
+	}
+
 	for {
 		next := min(arrival, nextStep)
 		if busy.Len() > 0 {
@@ -351,6 +419,9 @@ func Run(cfg Config) ([]Result, error) {
 		}
 		if uploads.Len() > 0 {
 			next = min(next, (*uploads)[0].done)
+		}
+		if retries.Len() > 0 {
+			next = min(next, (*retries)[0].done)
 		}
 		if next >= end {
 			break
@@ -364,27 +435,33 @@ func Run(cfg Config) ([]Result, error) {
 			r := heap.Pop(uploads).(work).req
 			r.ready = t
 			enqueue(r)
+		case retries.Len() > 0 && (*retries)[0].done == t:
+			rw := heap.Pop(retries).(work)
+			p := cfg.Phases[phaseAt(t)]
+			ps := &stats[phaseAt(t)]
+			ps.offered++
+			admitRequest(p, ps, rw.req.kind, rw.req.req, true)
 		case arrival == t:
 			arrival = nextArrival(t)
 			p := cfg.Phases[phaseAt(t)]
 			ps := &stats[phaseAt(t)]
 			k, req := legit, overload.Request{}
 			if extra := p.Heavy + p.BotRate; extra > 0 {
-				switch x := rng.Float64() * (p.Rate + extra); {
+				switch x := arrivalRNG.Float64() * (p.Rate + extra); {
 				case x < p.Heavy:
 					k, req.Key = heavy, "heavy"
 				case x < extra:
-					k, req.Key = bot, botKeys[p.Bots][rng.IntN(p.Bots)]
+					k, req.Key = bot, botKeys[p.Bots][arrivalRNG.IntN(p.Bots)]
 				}
 			}
 			if k == legit {
-				if p.SlowShare > 0 && rng.Float64() < p.SlowShare {
+				if p.SlowShare > 0 && arrivalRNG.Float64() < p.SlowShare {
 					k = slow
-				} else if p.LowShare > 0 && rng.Float64() < p.LowShare {
+				} else if p.LowShare > 0 && arrivalRNG.Float64() < p.LowShare {
 					k, req.Priority = low, overload.Low
 				}
 				if p.Clients > 0 {
-					req.Key = legitKeys[p.Clients][rng.IntN(p.Clients)]
+					req.Key = legitKeys[p.Clients][arrivalRNG.IntN(p.Clients)]
 				}
 			}
 			switch k {
@@ -398,19 +475,7 @@ func Run(cfg Config) ([]Result, error) {
 			if !cfg.Fair {
 				req.Key = ""
 			}
-			if throttle != nil && !throttle.Admit(req) {
-				if k == legit {
-					ps.shed++
-				}
-				continue
-			}
-			active.Add(1)
-			r := request{arrival: t, ready: t, kind: k}
-			if k == slow {
-				heap.Push(uploads, work{done: t + p.SlowFor, req: r})
-				continue
-			}
-			enqueue(r)
+			admitRequest(p, ps, k, req, false)
 		default:
 			nextStep += step
 			rep := throttle.Step()
@@ -588,12 +653,16 @@ func Priorities(seed uint64, th *overload.ThrottleConfig) Config {
 	return cfg
 }
 
-// Protection is the throttle configuration with the latency heuristic of
-// ServerHeuristics: the p99 latency of the server's requests against the
-// SLO, cut from the throughput, both read from its metrics.
+// Protection is the throttle configuration with a latency heuristic: the
+// p99 latency of the server's requests against the SLO, cut from the
+// throughput, both read from its metrics.
 func Protection(slo time.Duration) *overload.ThrottleConfig {
 	return &overload.ThrottleConfig{
-		Heuristics: overload.ServerHeuristics(slo)[:1],
+		Heuristics: []overload.Heuristic{{
+			Name:      "http_p99",
+			Signal:    overload.Quantile("http_server_request_duration_seconds", 0.99).MinSamples(15),
+			Threshold: slo.Seconds(),
+		}},
 		Throughput: overload.HTTPThroughput(),
 	}
 }

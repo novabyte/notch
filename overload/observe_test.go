@@ -394,27 +394,19 @@ func TestSignalString(t *testing.T) {
 	}
 }
 
-// TestServerHeuristics reads the heuristics from the metrics of a real
-// server instrumented with httpmetrics and the Go runtime collectors, and
-// reports the runtime's heuristics unresolved without
-// collectors.RegisterGoRuntimeMetrics.
-func TestServerHeuristics(t *testing.T) {
-	hs := ServerHeuristics(time.Second)
-	var names []string
-	for _, h := range hs {
-		names = append(names, h.Name)
-	}
-	if want := []string{"http_p99", "sched_p99"}; !slices.Equal(names, want) {
-		t.Fatalf("names = %v, want %v", names, want)
-	}
-	if hs[0].Threshold != 1 || hs[1].Threshold != 0.5 || hs[0].Binary || hs[1].Binary {
-		t.Errorf("http_p99 = %+v, sched_p99 = %+v, want http_p99 above 1 and sched_p99 above 0.5", hs[0], hs[1])
+// TestHTTPAndRuntimeSignals reads HTTP latency, throughput, in-flight, and
+// Go scheduler signals from a real server instrumented with httpmetrics and
+// the Go runtime collectors, and reports them unresolved before registration.
+func TestHTTPAndRuntimeSignals(t *testing.T) {
+	base := []Heuristic{
+		{Name: "http_p99", Signal: Quantile("http_server_request_duration_seconds", 0.99).MinSamples(15), Threshold: 1},
+		{Name: "sched_p99", Signal: Quantile("go_sched_latencies_seconds", 0.99).MinSamples(100), Threshold: 0.5, Binary: true},
 	}
 	reg := notch.NewRegistry()
 	if err := collectors.RegisterGo(reg.Scope()); err != nil {
 		t.Fatal(err)
 	}
-	for _, r := range notch.Must(newObserver(reg, ServerHeuristics(time.Second)...)).Observe(time.Now()) {
+	for _, r := range notch.Must(newObserver(reg, base...)).Observe(time.Now()) {
 		if !r.Unresolved {
 			t.Errorf("%s without the runtime metrics nor a server: resolved", r.Name)
 		}
@@ -427,7 +419,10 @@ func TestServerHeuristics(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	})))
 	defer ts.Close()
-	hs = append(ServerHeuristics(time.Second), Heuristic{Name: "throughput", Signal: HTTPThroughput(), Threshold: math.Inf(1)}, ConcurrencyHeuristic(time.Second, 20))
+	hs := append(base,
+		Heuristic{Name: "throughput", Signal: HTTPThroughput(), Threshold: math.Inf(1)},
+		Heuristic{Name: "inflight", Signal: InFlight("http_server_active_requests", "http_server_request_duration_seconds_count", 20), Threshold: 1},
+	)
 	o := notch.Must(newObserver(reg, hs...))
 	start := time.Now()
 	o.Observe(start)
@@ -903,5 +898,81 @@ func TestRateAbsentResetsBase(t *testing.T) {
 	vec.With("a").Add(120)
 	if rs := o.Observe(t0.Add(3 * time.Second)); !rs[0].Valid || rs[0].Value != 120 {
 		t.Fatalf("after reappearance: got %+v, want 120", rs[0])
+	}
+}
+
+func TestPerSeriesDeltaOnSeriesExpiry(t *testing.T) {
+	reg := notch.NewRegistry()
+	c := notch.Must(reg.Scope().CounterVec("reqs_total", "", []string{"route"}))
+	h := notch.Must(reg.Scope().HistogramVec("lat_seconds", "", []string{"route"}, []float64{0.05, 0.1, 0.5}))
+	o := notch.Must(newObserver(reg,
+		Heuristic{Name: "rate", Signal: Rate("reqs_total"), Threshold: 1000},
+		Heuristic{Name: "p99", Signal: Quantile("lat_seconds", 0.99), Threshold: 0.2},
+	))
+	t0 := time.Unix(1_700_000_000, 0)
+	c.With("/a").Add(100000)
+	c.With("/b").Add(50000)
+	for range 100 {
+		h.With("/a").Observe(0.01)
+		h.With("/b").Observe(0.4)
+	}
+	o.Observe(t0)
+
+	// Delete /b (which held 50,000 counts) while /a advances by only 10.
+	// With aggregate-before-delta this caused a 100,010/s spike; per-series
+	// delta must report exactly 10/s and /a's 0.01s latency.
+	c.Delete("/b")
+	h.Delete("/b")
+	c.With("/a").Add(10)
+	for range 10 {
+		h.With("/a").Observe(0.01)
+	}
+	rs := o.Observe(t0.Add(time.Second))
+	if !rs[0].Valid || rs[0].Value != 10 {
+		t.Errorf("rate after series expiry = %+v, want 10", rs[0])
+	}
+	if !rs[1].Valid || rs[1].Value > 0.05 {
+		t.Errorf("p99 after series expiry = %+v, want <= 0.05", rs[1])
+	}
+}
+
+func TestSignalWhereNotAndInScope(t *testing.T) {
+	reg := notch.NewRegistry()
+	scope := reg.Scope().Sub("edge").Tagged(notch.Labels{"env": "prod"})
+	c := notch.Must(scope.CounterVec("requests_total", "", []string{"code", "route"}))
+	plain := notch.Must(scope.Counter("plain_total", ""))
+	c.With("200", "/api").Add(100)
+	c.With("500", "/api").Add(50)
+	c.With("200", "/stream").Add(80)
+	plain.Add(25)
+
+	sig := Gauge("requests_total").
+		WhereNot(notch.Labels{"code": "500"}).
+		WhereNot(notch.Labels{"route": "/stream"}).
+		In(scope)
+	// WhereNot on a label that plain_total lacks must not reject the family.
+	plainSig := Gauge("plain_total").WhereNot(notch.Labels{"code": "500"}).In(scope)
+
+	o := notch.Must(newObserver(reg,
+		Heuristic{Name: "good", Signal: sig, Threshold: 1000},
+		Heuristic{Name: "plain", Signal: plainSig, Threshold: 1000},
+	))
+	rs := o.Observe(time.Now())
+	if !rs[0].Valid || rs[0].Value != 100 {
+		t.Errorf("WhereNot+In = %+v, want 100", rs[0])
+	}
+	if !rs[1].Valid || rs[1].Value != 25 {
+		t.Errorf("WhereNot missing label = %+v, want 25", rs[1])
+	}
+}
+
+func TestObserveContextCanceled(t *testing.T) {
+	reg := notch.NewRegistry()
+	notch.Must(reg.Scope().Gauge("g", "")).Set(1)
+	o := notch.Must(newObserver(reg, Heuristic{Name: "g", Signal: Gauge("g"), Threshold: 2}))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, ok := o.ObserveContext(ctx, time.Now()); ok {
+		t.Error("ObserveContext with canceled ctx returned ok=true, want false")
 	}
 }

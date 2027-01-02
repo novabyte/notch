@@ -14,51 +14,51 @@ import (
 	"github.com/novabyte/notch"
 )
 
-// textObserver is the observer as it was when it scraped the registry with
-// AppendText and parsed the text format, the reference the tests compare
-// the observer's readings with. It reads the classic buckets of histograms
-// with native buckets, the only ones the text format has. A signal whose
-// type doesn't fit its samples, or whose value isn't finite but for
-// InFlight's +Inf, has no value.
+// textObserver is a reference observer that scrapes the registry with
+// AppendText and computes per-series deltas by label set, for FuzzObserve
+// parity checks.
 type textObserver struct {
 	reg      *notch.Registry
 	nodes    []*textNode
 	sels     []*textSelector
 	buf      []byte
-	scratch  []float64
 	now      time.Time
 	readings []Reading
 }
 
 type textNode struct {
-	op       signalOp
-	sel      *textSelector
-	q        float64
-	min      float64
-	floor    float64
-	num, den *textNode
-	base     textSample
-	baseAt   time.Time
-	based    bool
+	op         signalOp
+	sel        *textSelector
+	q          float64
+	min        float64
+	floor      float64
+	num, den   *textNode
+	seriesBase map[string]*textSeries
+	baseAt     time.Time
+	based      bool
 }
 
-// A textSelector's where has the label values escaped as in the text
-// format.
 type textSelector struct {
-	name  string
-	where []labelPair
-	cur   textSample
-	pos   int
+	name     string
+	where    []labelPair
+	notWhere []labelPair
+	cur      textSample
+	series   map[string]*textSeries
 }
 
-type textSample struct {
-	found  bool
+type textSeries struct {
 	value  float64
 	hist   bool
 	les    []float64
 	counts []float64
 	sum    float64
 	count  float64
+}
+
+type textSample struct {
+	found bool
+	value float64
+	hist  bool
 }
 
 func newTextObserver(reg *notch.Registry, hs ...Heuristic) (*textObserver, error) {
@@ -90,17 +90,23 @@ func (o *textObserver) compile(s Signal) (*textNode, error) {
 	default:
 		return nil, fmt.Errorf("%w: zero Signal", notch.ErrInvalid)
 	}
-	var where []labelPair
+	if s.op == opRate || s.op == opMean || s.op == opQuantile {
+		n.seriesBase = map[string]*textSeries{}
+	}
+	var where, notWhere []labelPair
 	for _, p := range s.where {
 		where = append(where, labelPair{p.name, escapeLabelValue(p.value)})
 	}
+	for _, p := range s.notWhere {
+		notWhere = append(notWhere, labelPair{p.name, escapeLabelValue(p.value)})
+	}
 	for _, sel := range o.sels {
-		if sel.name == s.name && slices.Equal(sel.where, where) {
+		if sel.name == s.name && slices.Equal(sel.where, where) && slices.Equal(sel.notWhere, notWhere) {
 			n.sel = sel
 			return n, nil
 		}
 	}
-	n.sel = &textSelector{name: s.name, where: where}
+	n.sel = &textSelector{name: s.name, where: where, notWhere: notWhere, series: map[string]*textSeries{}}
 	o.sels = append(o.sels, n.sel)
 	return n, nil
 }
@@ -108,8 +114,8 @@ func (o *textObserver) compile(s Signal) (*textNode, error) {
 func (o *textObserver) Observe(now time.Time) []Reading {
 	o.buf = o.reg.AppendText(o.buf[:0])
 	for _, s := range o.sels {
-		s.cur.reset()
-		s.pos = 0
+		s.cur = textSample{}
+		clear(s.series)
 	}
 	o.parse(o.buf)
 	o.now = now
@@ -119,12 +125,6 @@ func (o *textObserver) Observe(now time.Time) []Reading {
 		r.Hot = r.Valid && r.Value > r.Threshold
 	}
 	return o.readings
-}
-
-func (s *textSample) reset() {
-	s.found, s.hist = false, false
-	s.value, s.sum, s.count = 0, 0, 0
-	s.les, s.counts = s.les[:0], s.counts[:0]
 }
 
 func (o *textObserver) parse(b []byte) {
@@ -163,7 +163,7 @@ func (o *textObserver) parseLine(line []byte) {
 	var v float64
 	for _, s := range o.sels {
 		suffix, ok := s.match(name)
-		if !ok || !matchLabels(labels, s.where) {
+		if !ok || !matchLabels(labels, s.where) || matchesAnyLabel(labels, s.notWhere) {
 			continue
 		}
 		if !parsed {
@@ -201,16 +201,27 @@ func (s *textSelector) match(name []byte) (int, bool) {
 	return 0, false
 }
 
+func (s *textSelector) seriesFor(key string) *textSeries {
+	ts := s.series[key]
+	if ts == nil {
+		ts = &textSeries{}
+		s.series[key] = ts
+	}
+	return ts
+}
+
 func (s *textSelector) add(suffix int, labels []byte, v float64) {
 	c := &s.cur
 	switch suffix {
 	case suffixNone:
 		c.found = true
 		c.value += v
+		key := string(stripLabel(labels, "le"))
+		s.seriesFor(key).value += v
 	case suffixSum:
-		c.sum += v
+		s.seriesFor(string(labels)).sum += v
 	case suffixCount:
-		c.count += v
+		s.seriesFor(string(labels)).count += v
 	case suffixBucket:
 		raw, ok := labelValue(labels, "le")
 		if !ok {
@@ -221,23 +232,11 @@ func (s *textSelector) add(suffix int, labels []byte, v float64) {
 			return
 		}
 		c.found, c.hist = true, true
-		switch {
-		case s.pos == len(c.les):
-			c.les = append(c.les, le)
-			c.counts = append(c.counts, 0)
-		case c.les[s.pos] != le:
-			i := slices.Index(c.les, le)
-			if i < 0 {
-				return
-			}
-			s.pos = i
-		}
-		c.counts[s.pos] += v
-		if math.IsInf(le, 1) {
-			s.pos = 0
-		} else {
-			s.pos++
-		}
+		key := string(stripLabel(labels, "le"))
+		ts := s.seriesFor(key)
+		ts.hist = true
+		ts.les = append(ts.les, le)
+		ts.counts = append(ts.counts, v)
 	}
 }
 
@@ -269,80 +268,107 @@ func (o *textObserver) eval(n *textNode) (float64, bool) {
 		}
 		return a / b * min(1, a/n.floor), true
 	}
-	cur := &n.sel.cur
-	// The samples of a histogram's name are its buckets, and Quantile and
-	// Mean read only those.
+	sel := n.sel
+	cur := &sel.cur
 	found := cur.found && cur.hist == (n.op == opQuantile || n.op == opMean)
 	if n.op == opGauge {
 		return finite(cur.value, found)
 	}
 	if !found {
-		var zero textSample
-		n.rebase(&zero, o.now)
+		clear(n.seriesBase)
+		n.baseAt, n.based = o.now, true
 		return 0, false
 	}
 	if !n.based {
-		n.rebase(cur, o.now)
+		n.rebase(sel, o.now)
 		return 0, false
 	}
 	dt := o.now.Sub(n.baseAt).Seconds()
 	if dt <= 0 {
 		return 0, false
 	}
-	base := &n.base
 	var v float64
 	switch n.op {
 	case opRate:
-		d := cur.value - base.value
-		if d < 0 {
-			d = cur.value
+		var total float64
+		for k, ts := range sel.series {
+			d := ts.value
+			if base := n.seriesBase[k]; base != nil && ts.value >= base.value {
+				d = ts.value - base.value
+			}
+			total += d
 		}
-		v = d / dt
+		v = total / dt
 	case opMean:
-		dc, ds := cur.count-base.count, cur.sum-base.sum
-		if dc < 0 {
-			dc, ds = cur.count, cur.sum
+		var dcTotal, dsTotal float64
+		for k, ts := range sel.series {
+			dc, ds := ts.count, ts.sum
+			if base := n.seriesBase[k]; base != nil && ts.count >= base.count {
+				dc = ts.count - base.count
+				ds = ts.sum - base.sum
+			}
+			dcTotal += dc
+			dsTotal += ds
 		}
-		if dc <= 0 || dc < n.min {
+		if dcTotal <= 0 || dcTotal < n.min {
 			return 0, false
 		}
-		v = ds / dc
+		v = dsTotal / dcTotal
 	case opQuantile:
-		if !cur.hist || len(cur.les) < 2 {
+		if !cur.hist {
 			return 0, false
 		}
-		d := append(o.scratch[:0], cur.counts...)
-		o.scratch = d
-		if slices.Equal(cur.les, base.les) {
-			for i := range d {
-				d[i] -= base.counts[i]
-				if d[i] < 0 {
-					copy(d, cur.counts)
-					break
+		var les, acc []float64
+		for k, ts := range sel.series {
+			if len(ts.les) < 2 {
+				continue
+			}
+			if les == nil {
+				les = ts.les
+				acc = make([]float64, len(les))
+			}
+			d := slices.Clone(ts.counts)
+			if base := n.seriesBase[k]; base != nil && slices.Equal(ts.les, base.les) {
+				for j := range d {
+					d[j] -= base.counts[j]
+					if d[j] < 0 {
+						copy(d, ts.counts)
+						break
+					}
 				}
 			}
+			for j := range acc {
+				acc[j] += d[j]
+			}
 		}
-		total := d[len(d)-1]
+		if len(les) < 2 {
+			return 0, false
+		}
+		total := acc[len(acc)-1]
 		if total <= 0 || total < n.min {
 			return 0, false
 		}
-		v = quantile(n.q, cur.les, d)
+		v = quantile(n.q, les, acc)
 	}
-	n.rebase(cur, o.now)
+	n.rebase(sel, o.now)
 	return finite(v, true)
 }
 
-func (n *textNode) rebase(cur *textSample, now time.Time) {
-	b := &n.base
-	b.found, b.hist = cur.found, cur.hist
-	b.value, b.sum, b.count = cur.value, cur.sum, cur.count
-	b.les = append(b.les[:0], cur.les...)
-	b.counts = append(b.counts[:0], cur.counts...)
+func (n *textNode) rebase(sel *textSelector, now time.Time) {
+	clear(n.seriesBase)
+	for k, ts := range sel.series {
+		n.seriesBase[k] = &textSeries{
+			value:  ts.value,
+			hist:   ts.hist,
+			les:    slices.Clone(ts.les),
+			counts: slices.Clone(ts.counts),
+			sum:    ts.sum,
+			count:  ts.count,
+		}
+	}
 	n.baseAt, n.based = now, true
 }
 
-// labelsEnd returns the index of the brace that closes the label set b
-// starts with, or -1.
 func labelsEnd(b []byte) int {
 	quoted := false
 	for i := 1; i < len(b); i++ {
@@ -360,8 +386,6 @@ func labelsEnd(b []byte) int {
 	return -1
 }
 
-// labelValue returns the escaped value of the label name in labels, the
-// pairs between the braces of a sample.
 func labelValue(labels []byte, name string) ([]byte, bool) {
 	for len(labels) > 0 {
 		eq := bytes.IndexByte(labels, '=')
@@ -389,6 +413,38 @@ func labelValue(labels []byte, name string) ([]byte, bool) {
 	return nil, false
 }
 
+func stripLabel(labels []byte, name string) []byte {
+	var out []byte
+	for len(labels) > 0 {
+		eq := bytes.IndexByte(labels, '=')
+		if eq < 0 || eq+1 >= len(labels) || labels[eq+1] != '"' {
+			break
+		}
+		j := eq + 2
+		for j < len(labels) && labels[j] != '"' {
+			if labels[j] == '\\' {
+				j++
+			}
+			j++
+		}
+		if j >= len(labels) {
+			break
+		}
+		pair := labels[:j+1]
+		if string(labels[:eq]) != name {
+			if len(out) > 0 {
+				out = append(out, ',')
+			}
+			out = append(out, pair...)
+		}
+		labels = labels[j+1:]
+		if len(labels) > 0 && labels[0] == ',' {
+			labels = labels[1:]
+		}
+	}
+	return out
+}
+
 func matchLabels(labels []byte, where []labelPair) bool {
 	for _, p := range where {
 		v, ok := labelValue(labels, p.name)
@@ -397,4 +453,13 @@ func matchLabels(labels []byte, where []labelPair) bool {
 		}
 	}
 	return true
+}
+
+func matchesAnyLabel(labels []byte, notWhere []labelPair) bool {
+	for _, p := range notWhere {
+		if v, ok := labelValue(labels, p.name); ok && string(v) == p.value {
+			return true
+		}
+	}
+	return false
 }

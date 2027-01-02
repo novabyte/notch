@@ -4,6 +4,7 @@
 package overload
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"net/http"
@@ -176,18 +177,21 @@ func BenchmarkObserve(b *testing.B) {
 		b.Run(c.name, func(b *testing.B) {
 			reg, observe := benchServer(b, c.opts, c.unread)
 			observe()
-			hs := ServerHeuristics(time.Second)
+			hs := []Heuristic{
+				{Name: "http_p99", Signal: Quantile("http_server_request_duration_seconds", 0.99).MinSamples(15), Threshold: 1},
+				{Name: "sched_p99", Signal: Quantile("go_sched_latencies_seconds", 0.99).MinSamples(100), Threshold: 0.5},
+			}
 			if c.mean {
 				hs[0].Signal = Mean("http_server_request_duration_seconds")
 			}
 			o := notch.Must(newObserver(reg, hs...))
 			now := time.Now()
-			o.Observe(now)
+			o.ObserveContext(context.Background(), now)
 			b.ReportAllocs()
 			for b.Loop() {
 				observe()
 				now = now.Add(time.Second)
-				o.Observe(now)
+				o.ObserveContext(context.Background(), now)
 			}
 		})
 	}
@@ -209,7 +213,10 @@ func BenchmarkStep(b *testing.B) {
 			reg, observe := benchServer(b, c.opts, false)
 			now := time.Now()
 			th := notch.Must(NewThrottle(reg.Scope(), ThrottleConfig{
-				Heuristics: ServerHeuristics(time.Second),
+				Heuristics: []Heuristic{
+					{Name: "http_p99", Signal: Quantile("http_server_request_duration_seconds", 0.99).MinSamples(15), Threshold: 1},
+					{Name: "sched_p99", Signal: Quantile("go_sched_latencies_seconds", 0.99).MinSamples(100), Threshold: 0.5},
+				},
 				Throughput: HTTPThroughput(),
 				Now:        func() time.Time { return now },
 			}))

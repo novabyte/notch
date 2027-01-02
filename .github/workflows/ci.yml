@@ -70,14 +70,14 @@ jobs:
                 if [ "${{ runner.os }}" = "Windows" ]; then
                     go test ./...
                 else
-                    go test -race $(go list ./... | grep -v '/x/overload/internal/sim$')
+                    go test -race $(go list ./... | grep -v '/overload/internal/sim$')
                 fi
         -   name: 'Allocation tests'
             if: "runner.os != 'Windows'"
             run: 'go test -run Allocations ./...'
         -   name: 'Overload simulation'
             if: "runner.os != 'Windows'"
-            run: 'go test ./x/overload/internal/sim/'
+            run: 'go test ./overload/internal/sim/'
         -   name: 'OpenMetrics 2.0 parser tests'
             if: "runner.os == 'Linux'"
             run: "go -C internal/e2e test -count=1 -run '^TestOpenMetrics2Parser$' ./scrape/"

@@ -30,10 +30,10 @@ Notch was created and is maintained by Chris Molozian ([@novabyte](https://githu
 * **HTTP instrumentation** - The `httpmetrics` package records latency and requests in flight using OpenTelemetry names. With stable routes and series, the default wrappers add no allocations per client request and one per server request (the response writer).
 * **Log counts** - The `slogmetrics` package wraps a `log/slog` handler to count the records a program logs, by level, as `log_messages_total{level}`, without allocating per record.
 * **OTLP export** - The `otlp` package pushes cumulative metrics to an OpenTelemetry Collector or Prometheus over OTLP/HTTP in protobuf, with explicit configuration, optional gzip compression, retries that honor `Retry-After`, an optional request size limit and a final export on shutdown.
-* **Overload protection** - The experimental `x/overload` package adapts admission to server capacity, with optional fair shares, priorities and protocol-specific retry responses. It needs no RPC libraries.
+* **Overload protection** - The `overload` package adapts admission to server capacity using saturation heuristics, an optional `Pool` helper, hard `MaxInFlight` backstops, per-client fair shares, priorities, live mode switching (`ModeEnforce`/`ModeDryRun`/`ModeOff`), and protocol-specific retry responses. It needs no RPC libraries.
 * **Test helpers** - The `notchtest` package reads a registry's samples in tests and compares its output with expected text, with a line diff on mismatch.
 
-Have a look at the [package documentation](https://pkg.go.dev/github.com/novabyte/notch) for the reference, and at [`example_test.go`](example_test.go), [`collectors/example_test.go`](collectors/example_test.go), [`otlp/example_test.go`](otlp/example_test.go), [`httpmetrics/example_test.go`](httpmetrics/example_test.go), [`slogmetrics/example_test.go`](slogmetrics/example_test.go), [`x/overload/example_test.go`](x/overload/example_test.go) and [`notchtest/example_test.go`](notchtest/example_test.go) for runnable examples.
+Have a look at the [package documentation](https://pkg.go.dev/github.com/novabyte/notch) for the reference, and at [`example_test.go`](example_test.go), [`collectors/example_test.go`](collectors/example_test.go), [`otlp/example_test.go`](otlp/example_test.go), [`httpmetrics/example_test.go`](httpmetrics/example_test.go), [`slogmetrics/example_test.go`](slogmetrics/example_test.go), [`overload/example_test.go`](overload/example_test.go) and [`notchtest/example_test.go`](notchtest/example_test.go) for runnable examples.
 
 ## Getting Started
 
@@ -95,7 +95,7 @@ server := notch.Must(httpmetrics.NewServer(scope))
 throttle := notch.Must(overload.NewThrottle(scope, overload.ThrottleConfig{
     Heuristics: overload.SaturationHeuristics(100*time.Millisecond, "worker_wait_seconds", "worker_requests"),
     Throughput: overload.HTTPThroughput(),
-    DryRun:     true,
+    Mode:       overload.ModeDryRun,
     Classify: func(r *http.Request) overload.Request {
         switch r.URL.Path {
         case "/metrics", "/healthz", "/grpc.health.v1.Health/Check":
@@ -109,15 +109,15 @@ go throttle.Run(ctx)
 handler := throttle.Wrap(server.Wrap(mux))
 ```
 
-Serve `handler` for the lifetime of the server. Cancel `ctx` to stop the control loop; `Close` unregisters its metrics. See [the worker-pool example](x/overload/example_test.go) for the two application metrics. For fair shares, classify by a trusted client identity.
+Serve `handler` for the lifetime of the server. Cancel `ctx` to stop the control loop; `Close` stops limiting and unregisters its metrics. Use `overload.NewPool` or see [the worker-pool example](overload/example_test.go) for the two application metrics. For fair shares, classify by a trusted client identity.
 
-Measure queueing rather than total RPC duration when streams, slow clients or downstream delays can inflate latency. Choose a target several times the normal time spent holding a worker. If that time approaches a quarter of the target, the controller can keep shedding after a spike. Check for unresolved signals and compare `overload_would_shed_total` with useful throughput and recovery before disabling `DryRun`.
+Measure queueing rather than total RPC duration when streams, slow clients or downstream delays can inflate latency. Choose a target several times the normal time spent holding a worker. Check for unresolved signals and compare `overload_would_shed_total` with useful throughput and recovery before switching to `overload.ModeEnforce` (via config or `throttle.SetMode`).
 
-When shedding is enabled, rejected HTTP and unary Connect requests receive 503 with `Retry-After`. Rejected Connect streams receive an `unavailable` end-of-stream error. Rejected gRPC and gRPC-Web calls receive status 14; gRPC also receives retry pushback. Admission happens once per stream, not per message. Only retry operations that are safe to repeat.
+When shedding is enabled, overloaded HTTP and unary Connect requests receive 503 with `Retry-After` (429 for fair-share sheds). Rejected Connect streams receive an `unavailable` (or `resource_exhausted`) end-of-stream error with `Retry-After`. Rejected gRPC and gRPC-Web calls receive status 14 (or 8 for fair-share sheds) with retry pushback. Admission happens once per stream, not per message. Only retry operations that are safe to repeat.
 
 ## Versioning
 
-Notch's pre-1.0 releases are v0.x, so it can run in production before its API is frozen at v1.0.0. Until then, a minor release may change the API, as Go allows for v0 modules; [CHANGELOG.md](CHANGELOG.md) lists each breaking change. The `x/overload` package and OpenMetrics 2.0 output are experimental and outside that promise: they may change in any release.
+Notch's pre-1.0 releases are v0.x, so it can run in production before its API is frozen at v1.0.0. Until then, a minor release may change the API, as Go allows for v0 modules; [CHANGELOG.md](CHANGELOG.md) lists each breaking change. OpenMetrics 2.0 output is experimental and outside that promise: it may change in any release.
 
 ## Contribute
 

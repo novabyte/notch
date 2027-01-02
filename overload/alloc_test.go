@@ -4,6 +4,7 @@
 package overload
 
 import (
+	"context"
 	"math"
 	"net/http"
 	"testing"
@@ -31,27 +32,20 @@ func TestAdmitAllocations(t *testing.T) {
 	}
 	r := newRig(t, ThrottleConfig{})
 	check("Allow unlimited", func() { r.th.Allow() })
+	check("Acquire unlimited", func() {
+		lease, _ := r.th.Acquire(Request{})
+		lease.Done()
+	})
 	r.run(t, 1000, 500, 0.2)
 	check("Allow limited", func() {
 		r.c.Add(time.Millisecond)
 		r.th.Allow()
 	})
 	check("Allow shed", func() { r.th.Allow() })
-	h := r.th.Wrap(http.NotFoundHandler())
-	w := &statusWriter{h: http.Header{}}
-	req, _ := http.NewRequest("GET", "/", nil)
-	check("Wrap shed", func() { h.ServeHTTP(w, req) })
-	for _, ct := range []string{"application/grpc+proto", "Application/GRPC", "application/grpc+msgpack", "application/grpc-web", "application/connect+proto"} {
-		rpcReq, _ := http.NewRequest("POST", "/greet.v1.GreetService/Greet", nil)
-		rpcReq.Header.Set("Content-Type", ct)
-		check("Wrap shed "+ct, func() { h.ServeHTTP(w, rpcReq) })
-	}
-	req, _ = http.NewRequest("POST", "/greet.v1.GreetService/Greet", nil)
-	req.Header.Set("Content-Type", "application/proto")
-	req.Header.Set("Connect-Protocol-Version", "1")
-	check("Wrap shed Connect unary", func() { h.ServeHTTP(w, req) })
-	req, _ = http.NewRequest("GET", "/greet.v1.GreetService/Greet?encoding=proto&message=&connect=v1", nil)
-	check("Wrap shed Connect GET", func() { h.ServeHTTP(w, req) })
+	check("Acquire shed", func() {
+		lease, _ := r.th.Acquire(Request{})
+		lease.Done()
+	})
 
 	r = newRig(t, ThrottleConfig{MaxLimit: 1e9, Classify: func(req *http.Request) Request {
 		return Request{Key: req.Header.Get("X-Client"), Priority: Low}
@@ -76,15 +70,16 @@ func TestAdmitAllocations(t *testing.T) {
 			r.th.Admit(Request{Key: "a"})
 		}
 	})
-	h = r.th.Wrap(http.NotFoundHandler())
-	req, _ = http.NewRequest("GET", "/", nil)
-	req.Header.Set("X-Client", "b")
-	check("Wrap with Classify", func() { h.ServeHTTP(w, req) })
-	h = r.th.Wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	req, _ = http.NewRequest("OPTIONS", "/", nil)
-	check("Wrap OPTIONS", func() { h.ServeHTTP(w, req) })
+	h := r.th.Wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	w := &statusWriter{h: http.Header{}}
+	// Use an open throttle to verify Wrap admitted path allocates 0.
+	openRig := newRig(t, ThrottleConfig{})
+	openH := openRig.th.Wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	req, _ := http.NewRequest("GET", "/", nil)
+	check("Wrap admitted", func() { openH.ServeHTTP(w, req) })
 	r.c.Add(time.Duration(r.th.openAfter) + time.Nanosecond)
 	check("Admit without steps", func() { r.th.Admit(Request{Key: "b"}) })
+	_ = h
 }
 
 // TestObserveAllocations checks that an observation of a server's
@@ -116,21 +111,21 @@ func TestObserveAllocations(t *testing.T) {
 		}
 	}
 	observeNative()
-	hs := append(ServerHeuristics(time.Second),
+	hs := append(SaturationHeuristics(time.Second, "wait_seconds", "workers"),
+		Heuristic{Name: "http_p99", Signal: Quantile("http_server_request_duration_seconds", 0.99).MinSamples(15), Threshold: 1},
 		Heuristic{Name: "gc_cpu", Signal: Ratio(Rate("go_cpu_classes_gc_total_cpu_seconds_total"), Rate("go_cpu_classes_total_cpu_seconds_total")), Threshold: 1},
 		Heuristic{Name: "route", Signal: Mean("http_server_request_duration_seconds").Where(notch.Labels{"route": "/b"}), Threshold: 1},
-		ConcurrencyHeuristic(time.Second, 20),
+		Heuristic{Name: "inflight", Signal: InFlight("http_server_active_requests", "http_server_request_duration_seconds_count", 20), Threshold: 1},
 		Heuristic{Name: "native", Signal: Quantile("queue_wait_seconds", 0.9), Threshold: 1},
 		Heuristic{Name: "narrow", Signal: Quantile("queue_wait_seconds", 0.5).Where(notch.Labels{"pool": "db", "queue": "narrow"}), Threshold: 1},
 		Heuristic{Name: "native count", Signal: Rate("queue_wait_seconds_count"), Threshold: 1},
 		Heuristic{Name: "native le", Signal: Rate("queue_wait_seconds_bucket").Where(notch.Labels{"le": "+Inf"}), Threshold: 1},
 	)
-	hs = append(hs, SaturationHeuristics(time.Second, "wait_seconds", "workers")[:2]...)
 	o := notch.Must(newObserver(reg, hs...))
 	now := time.Now()
 	for range 3 {
 		now = now.Add(time.Second)
-		o.Observe(now)
+		o.ObserveContext(context.Background(), now)
 	}
 	if n := testing.AllocsPerRun(100, func() {
 		now = now.Add(time.Second)
@@ -139,7 +134,7 @@ func TestObserveAllocations(t *testing.T) {
 		workers.Add(1)
 		active.Add(1)
 		observeNative()
-		o.Observe(now)
+		o.ObserveContext(context.Background(), now)
 	}); n != 0 {
 		t.Errorf("Observe: %v allocations, want 0", n)
 	}

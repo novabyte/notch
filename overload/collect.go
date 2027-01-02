@@ -5,6 +5,7 @@ package overload
 
 import (
 	"context"
+	"encoding/binary"
 	"math"
 	"slices"
 	"strconv"
@@ -35,57 +36,94 @@ type registryReader struct {
 	num    []byte
 }
 
-// selectSignal shares one sample across signals with the same name and
-// labels. Only quantiles need to merge histogram buckets.
+// selectSignal shares one sample across signals with the same name,
+// Where, and WhereNot filters. Only quantiles need to retain histogram
+// buckets, and only Rate/Mean/Quantile need per-series snapshots.
 func (o *registryReader) selectSignal(s Signal) *selector {
 	scalar := s.op == opGauge || s.op == opRate
+	perSeries := s.op == opRate || s.op == opMean || s.op == opQuantile
 	for _, sel := range o.sels {
-		if sel.name == s.name && slices.Equal(sel.where, s.where) {
+		if sel.name == s.name && slices.Equal(sel.where, s.where) && slices.Equal(sel.notWhere, s.notWhere) {
 			sel.buckets = sel.buckets || s.op == opQuantile
 			sel.scalar = sel.scalar || scalar
+			sel.perSeries = sel.perSeries || perSeries
 			return sel
 		}
 	}
 	sel := &selector{
-		name: s.name, where: s.where, labels: make([]int, 0, len(s.where)),
-		scalar: scalar, buckets: s.op == opQuantile,
+		name:      s.name,
+		where:     s.where,
+		notWhere:  s.notWhere,
+		labels:    make([]int, 0, len(s.where)),
+		notLabels: make([]int, 0, len(s.notWhere)),
+		scalar:    scalar,
+		buckets:   s.op == opQuantile,
+		perSeries: perSeries,
 	}
 	o.sels = append(o.sels, sel)
 	return sel
 }
 
-func (o *registryReader) read() {
+// read collects the selected families from the registry, bounded by ctx.
+// It returns false if ctx was canceled or expired before collection
+// completed.
+func (o *registryReader) read(ctx context.Context) bool {
 	if len(o.sels) == 0 {
-		return
+		return true
+	}
+	if ctx.Err() != nil {
+		return false
 	}
 	for _, s := range o.sels {
 		s.cur.reset()
+		s.seriesLen = 0
 		s.bound = false
 	}
 	defer func() {
-		// Drop borrowed data even if a registry function panics.
 		o.series.LabelValues = nil
 		o.family = link.Family{}
 		o.active = o.active[:0]
 	}()
-	link.CollectNamed(context.Background(), o.reg, o.want, o, &o.family, &o.series)
+	link.CollectNamed(ctx, o.reg, o.want, o, &o.family, &o.series)
+	return ctx.Err() == nil
 }
 
 // A selector collects the values its name selects from the series that
-// match its labels. Its role, labels and le are set for the family
-// link.CollectNamed is reading: labels holds the index in the family's
-// label names of each label of where (-1 for le), and le, if not -1, is the
-// bucket a _bucket selector's le selects. bound reports whether a family
-// of the last observation had its name and labels.
+// match its Where and WhereNot filters. Its role, labels, notLabels and le
+// are set for the family link.CollectNamed is reading.
 type selector struct {
-	name            string
-	where           []labelPair
-	scalar, buckets bool
-	cur             sample
-	role            role
-	labels          []int
-	le              int
-	bound           bool
+	name                       string
+	where                      []labelPair
+	notWhere                   []labelPair
+	scalar, buckets, perSeries bool
+	cur                        sample
+	series                     []seriesData
+	seriesLen                  int
+	role                       role
+	labels                     []int
+	notLabels                  []int
+	le                         int
+	bound                      bool
+}
+
+// seriesData holds one series's snapshot for per-series delta tracking,
+// reusing its buffers across observations so steady-state reads do not
+// allocate.
+type seriesData struct {
+	key     []byte
+	created int64
+	value   float64
+	hist    bool
+	sum     float64
+	count   float64
+	les     []float64
+	counts  []float64
+	native  bool
+	schema  int32
+	zt      float64
+	zero    uint64
+	pos     []link.Bucket
+	neg     []link.Bucket
 }
 
 // A role is what a selector reads from the series of a family.
@@ -99,11 +137,7 @@ const (
 	roleBucket                 // a histogram's cumulative bucket counts
 )
 
-// A sample holds the values of a selector, summed over its series. les are
-// the classic bucket bounds, +Inf last, and counts their cumulative counts.
-// If native is set, the native buckets of the series are merged at the
-// lowest schema among them: zero in the zero bucket, which spans ±zt, and
-// the others in pos and neg, as in link.Series.
+// A sample holds the aggregate values of a selector for gauges.
 type sample struct {
 	found  bool
 	value  float64
@@ -205,6 +239,10 @@ func (s *selector) bind(f *link.Family, num *[]byte) bool {
 		}
 		s.labels = append(s.labels, i)
 	}
+	s.notLabels = s.notLabels[:0]
+	for _, p := range s.notWhere {
+		s.notLabels = append(s.notLabels, labelIndex(f.LabelNames, p.name))
+	}
 	s.role = r
 	return true
 }
@@ -215,51 +253,127 @@ func (s *selector) matches(values []string) bool {
 			return false
 		}
 	}
+	for i, j := range s.notLabels {
+		if j >= 0 && j < len(values) && values[j] == s.notWhere[i].value {
+			return false
+		}
+	}
 	return true
 }
 
 func (o *registryReader) add(sel *selector, s *link.Series) {
 	c := &sel.cur
 	c.found = true
+	var val float64
 	switch sel.role {
 	case roleValue:
 		switch o.family.Kind {
 		case link.Counter:
-			c.value += float64(s.Uint)
+			val = float64(s.Uint)
 		case link.IntGauge:
-			c.value += float64(s.Int)
+			val = float64(s.Int)
 		default:
-			c.value += s.Float
+			val = s.Float
 		}
+		c.value += val
 	case roleCount:
-		c.value += float64(s.Count)
+		val = float64(s.Count)
+		c.value += val
 	case roleSum:
-		c.value += s.Sum
+		val = s.Sum
+		c.value += val
 	case roleBucket:
 		var n uint64
 		for i, k := range s.Counts {
 			n += k
 			if i == sel.le {
-				c.value += float64(n)
-				return
+				val = float64(n)
+				break
 			}
 			if sel.le < 0 {
-				c.value += float64(n)
+				val += float64(n)
 			}
 		}
+		c.value += val
 	case roleHist:
 		c.hist = true
 		c.sum += s.Sum
 		c.count += float64(s.Count)
-		if !sel.buckets {
-			return
-		}
-		if o.family.Native {
-			o.addNative(c, s)
-		} else {
-			c.addClassic(o.family.Bounds, s.Counts)
+		if sel.buckets {
+			if o.family.Native {
+				if !c.native || s.Schema < c.schema {
+					c.native = true
+					c.schema = s.Schema
+				}
+			}
+			if !sel.perSeries {
+				if o.family.Native {
+					o.addNative(c, s)
+				} else {
+					c.addClassic(o.family.Bounds, s.Counts)
+				}
+			}
 		}
 	}
+	if !sel.perSeries {
+		return
+	}
+	sd := sel.nextSeries()
+	sd.key = appendSeriesKey(sd.key[:0], o.family.Name, s.LabelValues)
+	sd.created = int64(s.Created)
+	sd.value = val
+	sd.hist = sel.role == roleHist
+	sd.native = false
+	sd.sum = 0
+	sd.count = 0
+	sd.les = sd.les[:0]
+	sd.counts = sd.counts[:0]
+	sd.pos = sd.pos[:0]
+	sd.neg = sd.neg[:0]
+	if sel.role == roleHist {
+		sd.sum = s.Sum
+		sd.count = float64(s.Count)
+		if sel.buckets {
+			if o.family.Native {
+				sd.native = true
+				sd.schema = s.Schema
+				sd.zt = s.ZeroThreshold
+				sd.zero = s.ZeroCount
+				sd.pos = append(sd.pos, s.Positive...)
+				sd.neg = append(sd.neg, s.Negative...)
+			} else if len(s.Counts) == len(o.family.Bounds)+1 {
+				sd.les = append(append(sd.les, o.family.Bounds...), math.Inf(1))
+				var n uint64
+				for _, k := range s.Counts {
+					n += k
+					sd.counts = append(sd.counts, float64(n))
+				}
+			}
+		}
+	}
+}
+
+func (s *selector) nextSeries() *seriesData {
+	if s.seriesLen < len(s.series) {
+		sd := &s.series[s.seriesLen]
+		s.seriesLen++
+		return sd
+	}
+	s.series = append(s.series, seriesData{})
+	s.seriesLen++
+	return &s.series[len(s.series)-1]
+}
+
+// appendSeriesKey encodes a family name and label values unambiguously into
+// b without allocations.
+func appendSeriesKey(b []byte, family string, values []string) []byte {
+	b = binary.AppendUvarint(b, uint64(len(family)))
+	b = append(b, family...)
+	for _, v := range values {
+		b = binary.AppendUvarint(b, uint64(len(v)))
+		b = append(b, v...)
+	}
+	return b
 }
 
 // addClassic adds the bucket counts of a series, not cumulative, +Inf last,

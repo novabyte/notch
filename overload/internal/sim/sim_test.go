@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/novabyte/notch/internal/race"
-	"github.com/novabyte/notch/x/overload"
+	"github.com/novabyte/notch/overload"
 )
 
 const slo = 100 * time.Millisecond
@@ -121,7 +121,14 @@ func TestThrottled(t *testing.T) {
 // those that hold them long, and make httpmetrics' requests in flight shed
 // them once they hold enough at once; the saturation heuristics shed none.
 func TestSlowClients(t *testing.T) {
-	inflight := &overload.ThrottleConfig{Heuristics: []overload.Heuristic{overload.ConcurrencyHeuristic(slo/4, 20)}, Throughput: overload.HTTPThroughput()}
+	inflight := &overload.ThrottleConfig{
+		Heuristics: []overload.Heuristic{{
+			Name:      "inflight",
+			Signal:    overload.InFlight("http_server_active_requests", "http_server_request_duration_seconds_count", 20),
+			Threshold: (slo / 4).Seconds(),
+		}},
+		Throughput: overload.HTTPThroughput(),
+	}
 	for _, c := range []struct {
 		name      string
 		th        *overload.ThrottleConfig
@@ -264,20 +271,28 @@ func TestPriorities(t *testing.T) {
 // TestSlowService checks the server whose requests take a third of the SLO
 // (SlowService) with the saturation throttle, whose pool_inflight sits near
 // its threshold in normal operation: the throttle sheds nothing then,
-// serves 85% of the capacity during the spike and the slowdown, and in the
-// brownout half of what the slowed workers complete, without blowing its
-// fuse. It sheds over half of the recovery's requests, though, and the
-// latency throttle, whose p99 sits near the SLO, sheds in normal operation:
-// such a server needs a target several times what its requests take.
+// serves 85% of the capacity during the spike and the slowdown, in the
+// brownout half of what the slowed workers complete without blowing its
+// fuse, and recovers cleanly afterward.
 func TestSlowService(t *testing.T) {
 	for seed := range uint64(5) {
-		rs := run(t, SlowService(seed, Saturation(slo)))
+		cfg := SlowService(seed, Saturation(slo))
+		// Give recovery 45s to climb from the brownout's ~95 rps floor back to
+		// full 800 rps without stalling (before the Increase floor fix, this
+		// stalled for 14-29 minutes).
+		cfg.Phases[4].Duration = 45 * time.Second
+		lastLimit := math.NaN()
+		cfg.Trace = func(_ time.Duration, rep overload.Report) { lastLimit = rep.Limit }
+		rs := run(t, cfg)
 		if seed == 0 {
 			t.Logf("saturation:\n%s", table(rs))
 		}
-		normal, spike, slow, brownout := rs[0], rs[1], rs[2], rs[3]
+		normal, spike, slow, brownout, recovery := rs[0], rs[1], rs[2], rs[3], rs[4]
 		if normal.Shed > 0 || spike.Served < 0.85*1600 || slow.Served < 0.85*800 || brownout.Served < 0.5*48/0.45 || brownout.Blown > 0 {
 			t.Errorf("seed %d:\n%s", seed, table(rs))
+		}
+		if recovery.Served < 0.6*recovery.Offered || !math.IsInf(lastLimit, 1) {
+			t.Errorf("seed %d: recovery stalled (served %.0f/%.0f, lastLimit=%v):\n%s", seed, recovery.Served, recovery.Offered, lastLimit, table(rs))
 		}
 	}
 }
@@ -335,4 +350,119 @@ func table(results []Result) string {
 			r.Phase, r.Offered, r.Shed, r.Served, r.Good, r.TimedOut, p50, p99, settled, limit, blown)
 	}
 	return b.String()
+}
+
+// TestTotalHang checks that a complete dependency stall (workers hang past
+// the timeout so completions drop to 0) engages shedding under
+// SaturationHeuristics rather than leaving unlimited admission open, and
+// recovers once workers unhang.
+func TestTotalHang(t *testing.T) {
+	cfg := Config{
+		Workers: 16,
+		Timeout: 2 * time.Second,
+		SLO:     slo,
+		Seed:    1,
+		Phases: []Phase{
+			{Name: "normal", Duration: 5 * time.Second, Rate: 400, Service: 10 * time.Millisecond},
+			{Name: "hang", Duration: 10 * time.Second, Rate: 400, Service: 20 * time.Second},
+			{Name: "recovery", Duration: 25 * time.Second, Rate: 400, Service: 10 * time.Millisecond},
+		},
+		Throttle: Saturation(slo),
+	}
+	rs := run(t, cfg)
+	t.Logf("total hang:\n%s", table(rs))
+	if rs[0].Shed > 0 {
+		t.Errorf("normal phase shed %.1f/s", rs[0].Shed)
+	}
+	if rs[1].Shed < 0.5*rs[1].Offered {
+		t.Errorf("hang phase did not shed under total stall: shed %.1f/%.1f", rs[1].Shed, rs[1].Offered)
+	}
+}
+
+// TestLowRPS checks that a low-throughput service (~60 rps normal, 200 rps
+// spike) stays stable without oscillation and recovers cleanly.
+func TestLowRPS(t *testing.T) {
+	cfg := Config{
+		Workers: 4,
+		Timeout: time.Second,
+		SLO:     200 * time.Millisecond,
+		Seed:    1,
+		Phases: []Phase{
+			{Name: "normal", Duration: 10 * time.Second, Rate: 28, Service: 50 * time.Millisecond},
+			{Name: "spike", Duration: 20 * time.Second, Rate: 200, Service: 50 * time.Millisecond},
+			{Name: "recovery", Duration: 20 * time.Second, Rate: 28, Service: 50 * time.Millisecond},
+		},
+		Throttle: Saturation(200 * time.Millisecond),
+	}
+	rs := run(t, cfg)
+	t.Logf("low rps:\n%s", table(rs))
+	if rs[0].Shed > 0 {
+		t.Errorf("normal phase shed %.1f/s", rs[0].Shed)
+	}
+	if rs[1].Good < 0.6*80 {
+		t.Errorf("spike phase good=%.1f/s, want >= 48/s", rs[1].Good)
+	}
+	if rs[2].Served < 0.85*rs[2].Offered {
+		t.Errorf("recovery served %.1f/%.1f", rs[2].Served, rs[2].Offered)
+	}
+}
+
+// TestRetryStorm checks that closed-loop client retries during a spike do
+// not collapse the saturation throttle.
+func TestRetryStorm(t *testing.T) {
+	cfg := Config{
+		Workers: 16,
+		Timeout: time.Second,
+		SLO:     slo,
+		Seed:    1,
+		Phases: []Phase{
+			{Name: "normal", Duration: 10 * time.Second, Rate: 800, Service: 10 * time.Millisecond},
+			{Name: "retry storm", Duration: 20 * time.Second, Rate: 2400, Service: 10 * time.Millisecond, RetryProb: 0.5, RetryDelay: 100 * time.Millisecond},
+			{Name: "recovery", Duration: 15 * time.Second, Rate: 800, Service: 10 * time.Millisecond},
+		},
+		Throttle: Saturation(slo),
+	}
+	rs := run(t, cfg)
+	t.Logf("retry storm:\n%s", table(rs))
+	if rs[1].Good < 0.75*1600 || rs[2].Good < 0.85*rs[2].Offered {
+		t.Errorf("retry storm degraded:\n%s", table(rs))
+	}
+}
+
+// TestFuseMeltsOne checks that FusePolicy{Melts: 1, Window: 1} heals
+// cleanly after a brownout instead of permanently re-blowing on the heal
+// step.
+func TestFuseMeltsOne(t *testing.T) {
+	th := Protection(slo)
+	th.Fuse = overload.FusePolicy{Melts: 1, Window: 1, Reset: 2 * time.Second}
+	cfg := Config{
+		Workers: 16,
+		Timeout: time.Second,
+		SLO:     slo,
+		Seed:    1,
+		Phases: []Phase{
+			{Name: "normal", Duration: 5 * time.Second, Rate: 800, Service: 10 * time.Millisecond},
+			{Name: "brownout", Duration: 6 * time.Second, Rate: 800, Service: 150 * time.Millisecond},
+			{Name: "recovery", Duration: 15 * time.Second, Rate: 800, Service: 10 * time.Millisecond},
+		},
+		Throttle: th,
+	}
+	rs := run(t, cfg)
+	t.Logf("melts=1:\n%s", table(rs))
+	if rs[1].Blows == 0 {
+		t.Errorf("expected fuse blow during brownout:\n%s", table(rs))
+	}
+	if rs[2].Served < 0.8*rs[2].Offered {
+		t.Errorf("melts=1 failed to recover after heal:\n%s", table(rs))
+	}
+}
+
+// TestConfigValidation checks that Run rejects invalid simulation configs.
+func TestConfigValidation(t *testing.T) {
+	if _, err := Run(Config{}); err == nil {
+		t.Error("empty Config succeeded, want error")
+	}
+	if _, err := Run(Config{Workers: 1, Phases: []Phase{{Duration: -time.Second}}}); err == nil {
+		t.Error("negative phase duration succeeded, want error")
+	}
 }

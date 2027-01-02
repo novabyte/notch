@@ -4,6 +4,7 @@
 package overload
 
 import (
+	"fmt"
 	"hash/maphash"
 	"math"
 	"slices"
@@ -12,31 +13,61 @@ import (
 	"time"
 )
 
-// A Priority orders requests for shedding.
-type Priority uint8
+// A Priority orders requests for shedding: Low < Normal < Critical.
+// The zero value is Normal.
+type Priority int8
 
 const (
-	// Normal requests are admitted at the throttle's limit.
-	Normal Priority = iota
 	// Low requests, such as batch jobs or prefetches, are shed for an
 	// Interval after the throttle sheds a Normal request, so they take only
 	// the capacity Normal ones leave.
-	Low
+	Low Priority = -1
+	// Normal requests are admitted at the throttle's limit.
+	Normal Priority = 0
 	// Critical requests, such as health checks and scrapes of the server's
 	// metrics, are always admitted and don't count against the limit, so
 	// keep them few and cheap.
-	Critical
+	Critical Priority = 1
 )
 
-// A Request describes a request for Admit.
+// String returns the priority name.
+func (p Priority) String() string {
+	switch p {
+	case Low:
+		return "low"
+	case Normal:
+		return "normal"
+	case Critical:
+		return "critical"
+	default:
+		return fmt.Sprintf("Priority(%d)", int(p))
+	}
+}
+
+const numPriorities = 3
+
+var priorityNames = [numPriorities]string{"low", "normal", "critical"}
+
+func normalizePriority(p Priority) Priority {
+	if p < Low || p > Critical {
+		return Normal
+	}
+	return p
+}
+
+func priorityIndex(p Priority) int {
+	return int(normalizePriority(p) - Low)
+}
+
+// A Request describes a request for Admit and Acquire.
 type Request struct {
 	// Key identifies the client the request is from, such as its address
-	// or API key. While the throttle limits requests, a client that asks
-	// for more than its fair share of the limit gets only that share, so
-	// it can't crowd out the others (see ThrottleConfig.MaxClients). The
-	// requests with an empty Key are one anonymous client's, so a flood
-	// without keys can't crowd out the clients with keys either. The
-	// throttle keeps a hash of each key, not the key.
+	// or authenticated identity. While the throttle limits requests, a
+	// client that asks for more than its fair share of the limit gets only
+	// that share, so it can't crowd out the others (see
+	// ThrottleConfig.MaxClients). Requests with an empty Key share one
+	// anonymous client, so a flood without keys can't crowd out keyed
+	// clients either. The throttle keeps only a hash of each key.
 	Key      string
 	Priority Priority
 }
@@ -50,6 +81,11 @@ const clientBurst = 250 * time.Millisecond
 // for.
 const idleIntervals = 8
 
+// overflowBuckets spreads clients beyond MaxClients across hashed buckets
+// so a key-exhaustion flood cannot collapse all overflowed legitimate
+// clients into one single bucket.
+const overflowBuckets = 64
+
 // clients tracks the clients of a throttle's requests for fairness: how
 // many requests each asked for since the previous step, and a GCRA bucket
 // each (see bucket) that caps it at the fair share the step computed. The
@@ -59,26 +95,28 @@ const idleIntervals = 8
 // asks for in a counter of its own, since every request of a server
 // without keys is its.
 type clients struct {
-	seed      maphash.Seed
-	limit     int64
-	idleFor   float64 // seconds
-	n         atomic.Int64
-	shards    [16]clientShard
-	overflow  *client
-	anon      client
-	anonAsked counter
-	share     atomic.Uint64
-	interval  atomic.Int64
-	tolerance atomic.Int64
+	seed         maphash.Seed
+	limit        int64
+	idleFor      float64 // seconds
+	n            atomic.Int64
+	shards       [16]clientShard
+	overflow     [overflowBuckets]client
+	overflowHits counter
+	anon         client
+	anonAsked    counter
+	share        atomic.Uint64
+	interval     atomic.Int64
+	tolerance    atomic.Int64
 
 	// demands is only used by step, under the throttle's mutex.
 	demands []float64
 }
 
 type clientShard struct {
-	mu sync.RWMutex
-	m  map[uint64]*client
-	_  [96]byte
+	mu   sync.RWMutex
+	m    map[uint64]*client
+	peak int
+	_    [88]byte
 }
 
 type client struct {
@@ -90,7 +128,7 @@ type client struct {
 // newClients returns the clients of a throttle that tracks up to limit of
 // them and forgets those idle for longer than idleFor.
 func newClients(limit int, idleFor time.Duration) *clients {
-	cs := &clients{seed: maphash.MakeSeed(), limit: int64(limit), idleFor: idleFor.Seconds(), overflow: &client{}}
+	cs := &clients{seed: maphash.MakeSeed(), limit: int64(limit), idleFor: idleFor.Seconds()}
 	cs.share.Store(math.Float64bits(math.Inf(1)))
 	cs.tolerance.Store(int64(clientBurst))
 	for i := range cs.shards {
@@ -102,18 +140,18 @@ func newClients(limit int, idleFor time.Duration) *clients {
 // allow counts a request of the client key at t, in nanoseconds since the
 // throttle's base, and reports whether its fair share admits it, with the
 // client whose token it took and the interval it added, if it took one
-// (see refund). A client the table has no room for shares the overflow
-// client's.
+// (see refund). A client the table has no room for hashes into one of the
+// overflow buckets.
 func (cs *clients) allow(key string, t int64) (*client, int64, bool) {
+	capped := !math.IsInf(math.Float64frombits(cs.share.Load()), 1)
 	var c *client
 	if key == "" {
 		c = &cs.anon
 		cs.anonAsked.inc()
 	} else {
-		c = cs.get(key)
-		c.asked.Add(1)
+		c = cs.getAndCount(key, t, capped)
 	}
-	if math.IsInf(math.Float64frombits(cs.share.Load()), 1) {
+	if !capped {
 		return nil, 0, true
 	}
 	interval := cs.interval.Load()
@@ -124,36 +162,70 @@ func (cs *clients) allow(key string, t int64) (*client, int64, bool) {
 }
 
 // refund gives c back the token of duration dt that allow took, for a
-// request the throttle then shed.
-func (cs *clients) refund(c *client, dt int64) {
-	if c != nil {
-		c.tat.Add(-dt)
+// request the throttle then shed. It never pushes tat below t so a
+// concurrent step clamp or preemption cannot manufacture free burst.
+func (cs *clients) refund(c *client, dt, t int64) {
+	if c == nil || dt <= 0 {
+		return
+	}
+	for {
+		old := c.tat.Load()
+		if old <= t {
+			return
+		}
+		next := max(t, old-dt)
+		if c.tat.CompareAndSwap(old, next) {
+			return
+		}
 	}
 }
 
-func (cs *clients) get(key string) *client {
+// getAndCount looks up or inserts the client for key and increments its
+// asked counter while holding the shard lock, preventing step's idle
+// eviction from racing with and losing the increment.
+func (cs *clients) getAndCount(key string, t int64, capped bool) *client {
 	h := maphash.String(cs.seed, key)
 	sh := &cs.shards[h&uint64(len(cs.shards)-1)]
 	sh.mu.RLock()
 	c := sh.m[h]
-	sh.mu.RUnlock()
 	if c != nil {
+		c.asked.Add(1)
+		sh.mu.RUnlock()
 		return c
 	}
+	sh.mu.RUnlock()
+
 	if cs.n.Load() >= cs.limit {
-		return cs.overflow
+		return cs.overflowClient(h)
 	}
 	sh.mu.Lock()
-	defer sh.mu.Unlock()
 	if c = sh.m[h]; c != nil {
+		c.asked.Add(1)
+		sh.mu.Unlock()
 		return c
 	}
 	if cs.n.Add(1) > cs.limit {
 		cs.n.Add(-1)
-		return cs.overflow
+		sh.mu.Unlock()
+		return cs.overflowClient(h)
 	}
 	c = &client{}
+	if capped {
+		c.tat.Store(t + cs.tolerance.Load())
+	}
+	c.asked.Add(1)
 	sh.m[h] = c
+	if len(sh.m) > sh.peak {
+		sh.peak = len(sh.m)
+	}
+	sh.mu.Unlock()
+	return c
+}
+
+func (cs *clients) overflowClient(h uint64) *client {
+	cs.overflowHits.inc()
+	c := &cs.overflow[(h>>4)&(overflowBuckets-1)]
+	c.asked.Add(1)
 	return c
 }
 
@@ -167,7 +239,9 @@ const fairHeadroom = 0.9
 // at the fair share of fairHeadroom of limit until the next step, which it
 // returns (+Inf if that covers what they all asked for). When the share
 // becomes capped at t, in nanoseconds since the throttle's base, the
-// clients start without the burst they saved while it wasn't.
+// clients start without the burst they saved while it wasn't; when an
+// existing cap changes, every client's tat is clamped so rising shares do
+// not leave clients locked out by stale old-rate debt.
 func (cs *clients) step(dt, limit float64, t int64) float64 {
 	d := cs.demands[:0]
 	add := func(asked uint64) bool {
@@ -193,16 +267,30 @@ func (cs *clients) step(dt, limit float64, t int64) float64 {
 				cs.n.Add(-1)
 			}
 		}
+		if sh.peak >= 64 && len(sh.m) <= sh.peak/8 {
+			m := make(map[uint64]*client, len(sh.m))
+			for k, v := range sh.m {
+				m[k] = v
+			}
+			sh.m = m
+			sh.peak = len(m)
+		}
 		sh.mu.Unlock()
 	}
-	read(cs.overflow)
+	for i := range cs.overflow {
+		read(&cs.overflow[i])
+	}
 	add(cs.anonAsked.swap())
 	cs.demands = d
 	share := fairShare(d, fairHeadroom*limit)
 	if !math.IsInf(share, 1) {
-		cs.interval.Store(intervalOf(share))
+		iv := intervalOf(share)
+		tol := cs.tolerance.Load()
+		cs.interval.Store(iv)
 		if math.IsInf(math.Float64frombits(cs.share.Load()), 1) {
-			cs.spend(t + cs.tolerance.Load())
+			cs.spend(t + tol)
+		} else {
+			cs.clamp(t + iv + tol)
 		}
 	}
 	cs.share.Store(math.Float64bits(share))
@@ -220,16 +308,37 @@ func (cs *clients) spend(tat int64) {
 			}
 		}
 	}
+	cs.forEach(move)
+}
+
+// clamp lowers the theoretical arrival time of every client to at most
+// maxTAT so clients penalized at a low share recover immediately when
+// their fair share rises.
+func (cs *clients) clamp(maxTAT int64) {
+	lower := func(c *client) {
+		for {
+			old := c.tat.Load()
+			if old <= maxTAT || c.tat.CompareAndSwap(old, maxTAT) {
+				return
+			}
+		}
+	}
+	cs.forEach(lower)
+}
+
+func (cs *clients) forEach(fn func(*client)) {
 	for i := range cs.shards {
 		sh := &cs.shards[i]
 		sh.mu.RLock()
 		for _, c := range sh.m {
-			move(c)
+			fn(c)
 		}
 		sh.mu.RUnlock()
 	}
-	move(cs.overflow)
-	move(&cs.anon)
+	for i := range cs.overflow {
+		fn(&cs.overflow[i])
+	}
+	fn(&cs.anon)
 }
 
 // fairShare returns the max-min fair share of limit among demands: the

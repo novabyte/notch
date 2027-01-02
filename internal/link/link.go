@@ -1,7 +1,7 @@
 // Copyright 2026 Chris Molozian, and Notch Authors.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package link gives the collectors, httpmetrics, otlp and x/overload
+// Package link gives the collectors, httpmetrics, otlp and overload
 // packages the parts of package notch they need that aren't exported. Package notch sets the
 // functions when it's initialized. Registries, scopes and handles are
 // passed as any, since this package can't import notch.
@@ -114,6 +114,11 @@ var (
 	// creates metrics in, for Collect, Clock and ReadStats, or nil for a
 	// nil or zero scope.
 	RegistryOf func(scope any) any
+
+	// ScopeMeta returns the name prefix and constant label names and values
+	// of scope, a *notch.Scope, or empty values for a nil or zero scope.
+	// The returned slices are immutable.
+	ScopeMeta func(scope any) (prefix string, names, values []string)
 
 	// SetCounter replaces the value of an unstriped *notch.Counter.
 	SetCounter func(c any, v uint64)

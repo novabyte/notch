@@ -31,32 +31,77 @@ func (o *registryReader) addNative(c *sample, s *link.Series) {
 	c.neg, o.merged = mergeBuckets(o.merged[:0], c.neg, s.Negative, shift), c.neg
 }
 
-// nativeQuantile returns the quantile of n from the native buckets of cur,
-// of the observations since the base of n. A base of a higher schema is
-// merged down to cur's, which keeps its counts, and a cur of a higher schema
-// is merged down to the base's to subtract it. If a count went down, which
-// is a reset, the observations are all of cur's, at its schema.
-func (o *observer) nativeQuantile(n *node, cur *sample) (float64, bool) {
-	d := nativeBuckets{schema: cur.schema, zt: cur.zt, zero: float64(cur.zero), count: cur.count, sum: cur.sum, pos: cur.pos, neg: cur.neg}
-	if b := &n.base; b.native {
-		for b.schema > cur.schema {
-			b.pos, b.neg = link.Downscale(b.pos), link.Downscale(b.neg)
-			b.schema--
+// mergeNativeDelta folds a per-series native delta (schema, zt, zero, count,
+// sum, pos, neg) into the aggregated native delta acc, downscaling either
+// side to the lower schema.
+func (o *observer) mergeNativeDelta(acc *nativeBuckets, hasAcc *bool, schema int32, zt float64, zero uint64, count, sum float64, pos, neg []link.Bucket) {
+	if !*hasAcc {
+		*hasAcc = true
+		acc.schema = schema
+		acc.zt = zt
+		acc.zero = float64(zero)
+		acc.count = count
+		acc.sum = sum
+		acc.pos = append(o.accPos[:0], pos...)
+		acc.neg = append(o.accNeg[:0], neg...)
+		o.accPos, o.accNeg = acc.pos, acc.neg
+		return
+	}
+	for acc.schema > schema {
+		acc.pos, acc.neg = link.Downscale(acc.pos), link.Downscale(acc.neg)
+		acc.schema--
+	}
+	acc.zt = max(acc.zt, zt)
+	acc.zero += float64(zero)
+	acc.count += count
+	acc.sum += sum
+	shift := schema - acc.schema
+	o.accTmp = mergeBuckets(o.accTmp[:0], acc.pos, pos, shift)
+	acc.pos, o.accTmp = o.accTmp, acc.pos
+	o.accTmp = mergeBuckets(o.accTmp[:0], acc.neg, neg, shift)
+	acc.neg, o.accTmp = o.accTmp, acc.neg
+	o.accPos, o.accNeg = acc.pos, acc.neg
+}
+
+// nativeQuantileSeries computes the per-series native histogram delta
+// across all matching series of sel against n.seriesBase and returns the
+// quantile. Expiring or resetting one series only affects that series and
+// never corrupts surviving series.
+func (o *observer) nativeQuantileSeries(n *node, sel *selector) (float64, bool) {
+	var acc nativeBuckets
+	hasAcc := false
+	for i := range sel.seriesLen {
+		sd := &sel.series[i]
+		if !sd.native {
+			continue
 		}
-		shift := cur.schema - b.schema
-		o.pos = mergeBuckets(o.pos[:0], nil, cur.pos, shift)
-		o.neg = mergeBuckets(o.neg[:0], nil, cur.neg, shift)
-		if cur.count >= b.count && cur.zero >= b.zero && subtract(&o.pos, b.pos) && subtract(&o.neg, b.neg) {
-			d = nativeBuckets{
-				schema: b.schema, zt: cur.zt, zero: float64(cur.zero - b.zero),
-				count: cur.count - b.count, sum: cur.sum - b.sum, pos: o.pos, neg: o.neg,
+		schema, zt, zero, count, sum := sd.schema, sd.zt, sd.zero, sd.count, sd.sum
+		pos, neg := sd.pos, sd.neg
+		if snap := n.seriesBase[string(sd.key)]; snap != nil && snap.native && snap.created == sd.created {
+			for snap.schema > sd.schema {
+				snap.pos, snap.neg = link.Downscale(snap.pos), link.Downscale(snap.neg)
+				snap.schema--
+			}
+			shift := sd.schema - snap.schema
+			o.pos = mergeBuckets(o.pos[:0], nil, sd.pos, shift)
+			o.neg = mergeBuckets(o.neg[:0], nil, sd.neg, shift)
+			if sd.count >= snap.count && sd.zero >= snap.zero && subtract(&o.pos, snap.pos) && subtract(&o.neg, snap.neg) {
+				schema = snap.schema
+				zero = sd.zero - snap.zero
+				count = sd.count - snap.count
+				sum = sd.sum - snap.sum
+				pos, neg = o.pos, o.neg
 			}
 		}
+		if count <= 0 {
+			continue
+		}
+		o.mergeNativeDelta(&acc, &hasAcc, schema, zt, zero, count, sum, pos, neg)
 	}
-	if d.count <= 0 || d.count < n.min {
+	if !hasAcc || acc.count <= 0 || acc.count < n.min {
 		return 0, false
 	}
-	return d.quantile(n.q)
+	return acc.quantile(n.q)
 }
 
 // nativeBuckets are the native buckets of count observations at schema:

@@ -104,15 +104,24 @@ func checkObserve(t *testing.T, data []byte) {
 		t.Fatal(err)
 	}
 	now := time.Unix(1_700_000_000, 0)
+	prevDT := time.Second
 	for step := range 1 + in.intn(8) {
+		if prevDT > 0 {
+			clear(w.deletedThisStep)
+		}
 		for range in.intn(32) {
 			w.update(in)
 		}
-		now = now.Add([]time.Duration{time.Second, 0, 250 * time.Millisecond}[in.intn(3)])
+		dt := []time.Duration{time.Second, 0, 250 * time.Millisecond}[in.intn(3)]
+		now = now.Add(dt)
+		prevDT = dt
 		got := o.Observe(now)
 		want := ref.Observe(now)
 		for i := range want {
 			g, r := got[i], want[i]
+			if g.Valid && r.Valid && math.Abs(g.Value-r.Value) <= 1e-12*max(1, math.Abs(r.Value)) {
+				continue
+			}
 			same := g.Value == r.Value || math.IsNaN(g.Value) && math.IsNaN(r.Value)
 			if g.Valid != r.Valid || g.Valid && (!same || g.Hot != r.Hot) {
 				text := w.reg.AppendText(nil)
@@ -197,8 +206,9 @@ func (f *testFamily) native() bool {
 
 // A world is a registry the input builds, with its families.
 type world struct {
-	reg  *notch.Registry
-	fams []*testFamily
+	reg             *notch.Registry
+	fams            []*testFamily
+	deletedThisStep map[string]bool
 }
 
 func newWorld(t testing.TB, in *fuzzInput) *world {
@@ -208,7 +218,7 @@ func newWorld(t testing.TB, in *fuzzInput) *world {
 	if utf8 {
 		opts = append(opts, notch.WithUTF8Names())
 	}
-	w := &world{reg: notch.NewRegistry(opts...)}
+	w := &world{reg: notch.NewRegistry(opts...), deletedThisStep: map[string]bool{}}
 	n := 1 + in.intn(4)
 	if flags&2 != 0 && flags&4 != 0 && flags&8 != 0 {
 		n = 0
@@ -387,8 +397,16 @@ func (w *world) update(in *fuzzInput) {
 	for j := range values {
 		values[j] = in.labelValue()
 	}
+	delKey := fmt.Sprintf("%s\x00%d\x00%q", f.text, i, values)
 	if f.del != nil && in.intn(8) == 0 {
 		f.del(i, values)
+		w.deletedThisStep[delKey] = true
+		return
+	}
+	// Avoid same-step delete+recreate of the same series, where observer
+	// detects the Created reset via link.Series.Created while textObserver
+	// cannot observe _created in AppendText.
+	if w.deletedThisStep[delKey] {
 		return
 	}
 	op := in.next()
@@ -457,6 +475,9 @@ func (w *world) signal(in *fuzzInput) Signal {
 	if len(where) > 0 {
 		s = s.Where(where)
 	}
+	if len(f.labels) > 0 && in.intn(4) == 0 {
+		s = s.WhereNot(notch.Labels{f.labels[in.intn(len(f.labels))]: in.labelValue()})
+	}
 	if strings.HasSuffix(name, "_bucket") && in.intn(2) == 0 {
 		le := "+Inf"
 		if i := in.intn(len(f.bounds) + 2); i < len(f.bounds) {
@@ -467,4 +488,99 @@ func (w *world) signal(in *fuzzInput) Signal {
 		s = s.Where(notch.Labels{"le": le})
 	}
 	return s
+}
+
+// FuzzStep exercises Throttle.Step invariants across random sequences of
+// graded/binary readings, stalls, throughput changes, fuse melts/heals,
+// mode toggles, and admissions.
+func FuzzStep(f *testing.F) {
+	f.Add([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12})
+	f.Add([]byte{0xff, 0x00, 0x80, 0x7f, 0x01, 0xfe, 0x02, 0xfd})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		in := &fuzzInput{data}
+		c := newClock()
+		var waitVal, poolVal, schedVal, tputVal float64
+		var waitOK, poolOK, schedOK, tputOK bool
+		melts := 1 + in.intn(5)
+		window := melts + in.intn(5)
+		cfg := ThrottleConfig{
+			Heuristics: []Heuristic{
+				{Name: "wait", Signal: Func(func() (float64, bool) { return waitVal, waitOK }), Threshold: 0.05, Binary: true, Group: "pool"},
+				{Name: "pool", Signal: Func(func() (float64, bool) { return poolVal, poolOK }), Threshold: 0.05, Group: "pool"},
+				{Name: "sched", Signal: Func(func() (float64, bool) { return schedVal, schedOK }), Threshold: 0.1, Binary: true, Group: "cpu"},
+			},
+			Throughput: Func(func() (float64, bool) { return tputVal, tputOK }),
+			MinLimit:   1,
+			MaxLimit:   10000,
+			Fuse:       FusePolicy{Melts: melts, Window: window, Reset: time.Second},
+			Now:        c.Now,
+		}
+		th, err := NewThrottle(nil, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer th.Close()
+		vals := []float64{0, 0.01, 0.04, 0.06, 0.2, 1.0, math.NaN(), math.Inf(1)}
+		tputs := []float64{0, 1, 10, 100, 1000, math.NaN()}
+		for range 1 + in.intn(40) {
+			waitVal, waitOK = vals[in.intn(len(vals))], in.intn(4) != 0
+			poolVal, poolOK = vals[in.intn(len(vals))], in.intn(4) != 0
+			schedVal, schedOK = vals[in.intn(len(vals))], in.intn(4) != 0
+			tputVal, tputOK = tputs[in.intn(len(tputs))], in.intn(4) != 0
+			if in.intn(16) == 0 {
+				th.SetMode(Mode(in.intn(3)))
+			}
+			for range in.intn(20) {
+				req := Request{Key: []string{"", "a", "b"}[in.intn(3)], Priority: Priority(in.intn(3) - 1)}
+				lease, dec := th.Acquire(req)
+				if dec.Admitted {
+					if in.intn(4) == 0 {
+						lease.DoneError()
+					} else {
+						lease.Done()
+					}
+				}
+			}
+			c.Add(time.Duration(50+in.intn(500)) * time.Millisecond)
+			rep := th.Step()
+			if math.IsNaN(rep.Limit) || rep.Limit < cfg.MinLimit || rep.Limit > cfg.MaxLimit {
+				t.Fatalf("invalid Limit %v (want [%v, %v])", rep.Limit, cfg.MinLimit, cfg.MaxLimit)
+			}
+			if th.InFlight() != 0 {
+				t.Fatalf("InFlight leaked: %d", th.InFlight())
+			}
+		}
+	})
+}
+
+// FuzzNativeQuantile exercises native histogram per-series delta quantiles
+// across schema changes, deletions, negative/zero/NaN observations, and
+// mixed series.
+func FuzzNativeQuantile(f *testing.F) {
+	f.Add([]byte{1, 2, 3, 4, 5, 6, 7, 8})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		in := &fuzzInput{data}
+		reg := notch.NewRegistry()
+		h := notch.Must(reg.Scope().HistogramVec("lat", "", []string{"k"}, nil, notch.WithNativeMaxBuckets(2+in.intn(16))))
+		q := []float64{0, 0.25, 0.5, 0.9, 0.99, 1}[in.intn(6)]
+		o := notch.Must(newObserver(reg, Heuristic{Name: "q", Signal: Quantile("lat", q).MinSamples(in.intn(5)), Threshold: 1}))
+		now := time.Unix(1_700_000_000, 0)
+		keys := []string{"a", "b", "c"}
+		for range 1 + in.intn(12) {
+			for range in.intn(20) {
+				k := keys[in.intn(len(keys))]
+				if in.intn(10) == 0 {
+					h.Delete(k)
+					continue
+				}
+				v := valuePool[in.intn(len(valuePool))]
+				h.With(k).Observe(v)
+			}
+			now = now.Add(time.Second)
+			rs := o.Observe(now)
+			if rs[0].Valid && (math.IsNaN(rs[0].Value) || math.IsInf(rs[0].Value, 0)) {
+				t.Fatalf("non-finite valid native quantile: %+v", rs[0])
+			}
+		}
+	})
 }

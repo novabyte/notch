@@ -4,6 +4,7 @@
 package overload
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"slices"
@@ -18,33 +19,54 @@ import (
 // observation reads the families of the registry its signals name, and
 // their series, through link.CollectNamed, as values rather than text to
 // parse, in buffers it reuses, so it doesn't allocate once they've grown.
-// It reads the metrics that are already there, such as the Go runtime's
-// from collectors.RegisterGoRuntimeMetrics and the HTTP server's from
-// httpmetrics, and keeps none of its own. Observe isn't safe for concurrent
-// use.
+// Observe isn't safe for concurrent use.
 type observer struct {
-	reader   registryReader
-	nodes    []*node
-	all      []*node // every node compile made
-	now      time.Time
-	readings []Reading
-	pos, neg []link.Bucket
-	scratch  []float64
+	reader         registryReader
+	nodes          []*node
+	all            []*node // every node compile made
+	now            time.Time
+	readings       []Reading
+	pos, neg       []link.Bucket
+	accPos, accNeg []link.Bucket
+	accTmp         []link.Bucket
+	scratch        []float64
+	scratchOne     []float64
 }
 
-// A node computes a signal. The nodes of Rate, Quantile and Mean keep the
-// samples of their previous value, at baseAt, to compute the change from.
+// seriesSnap holds one series's baseline state for per-series delta
+// computation.
+type seriesSnap struct {
+	created int64
+	gen     uint64
+	value   float64
+	sum     float64
+	count   float64
+	les     []float64
+	counts  []float64
+	native  bool
+	schema  int32
+	zt      float64
+	zero    uint64
+	pos     []link.Bucket
+	neg     []link.Bucket
+}
+
+// A node computes a signal. The nodes of Rate, Quantile and Mean keep
+// per-series snapshots of their previous value, at baseAt, to compute the
+// change from without aggregate dip corruption when a series expires.
 type node struct {
-	op       signalOp
-	sel      *selector
-	q        float64
-	min      float64
-	floor    float64
-	num, den *node
-	fn       func() (float64, bool)
-	base     sample
-	baseAt   time.Time
-	based    bool
+	op         signalOp
+	sel        *selector
+	q          float64
+	min        float64
+	floor      float64
+	num, den   *node
+	fn         func() (float64, bool)
+	seriesBase map[string]*seriesSnap
+	peakSeries int
+	gen        uint64
+	baseAt     time.Time
+	based      bool
 }
 
 // newObserver returns an observer of the heuristics hs in the metrics of
@@ -73,6 +95,9 @@ func newObserver(reg *notch.Registry, hs ...Heuristic) (*observer, error) {
 }
 
 func (o *observer) compile(s Signal) (*node, error) {
+	if s.min < 0 || math.IsNaN(s.min) || math.IsInf(s.min, 0) {
+		return nil, fmt.Errorf("%w: MinSamples %v", notch.ErrInvalid, s.min)
+	}
 	n := &node{op: s.op, q: s.q, min: s.min, floor: s.floor, fn: s.fn}
 	o.all = append(o.all, n)
 	switch s.op {
@@ -82,7 +107,7 @@ func (o *observer) compile(s Signal) (*node, error) {
 		}
 		return n, nil
 	case opRatio, opInFlight:
-		if s.floor < 0 {
+		if s.floor < 0 || math.IsNaN(s.floor) || math.IsInf(s.floor, 0) {
 			return nil, fmt.Errorf("%w: InFlight floor %v", notch.ErrInvalid, s.floor)
 		}
 		var err error
@@ -103,6 +128,9 @@ func (o *observer) compile(s Signal) (*node, error) {
 	if s.op == opQuantile && !(s.q >= 0 && s.q <= 1) {
 		return nil, fmt.Errorf("%w: quantile %v", notch.ErrInvalid, s.q)
 	}
+	if s.op == opRate || s.op == opMean || s.op == opQuantile {
+		n.seriesBase = map[string]*seriesSnap{}
+	}
 	n.sel = o.reader.selectSignal(s)
 	return n, nil
 }
@@ -112,13 +140,20 @@ func (o *observer) compile(s Signal) (*node, error) {
 func (o *observer) forget() {
 	for _, n := range o.all {
 		n.based = false
+		if len(n.seriesBase) > 0 {
+			clear(n.seriesBase)
+		}
 	}
 }
 
-// Observe reads the registry and returns the readings of the heuristics,
-// in their order, at now. The slice is reused by the next call.
-func (o *observer) Observe(now time.Time) []Reading {
-	o.reader.read()
+// ObserveContext reads the registry bounded by ctx and returns the readings
+// of the heuristics in their order at now, plus ok reporting whether the
+// registry read completed before ctx expired. The slice is reused by the
+// next call.
+func (o *observer) ObserveContext(ctx context.Context, now time.Time) ([]Reading, bool) {
+	if !o.reader.read(ctx) {
+		return nil, false
+	}
 	o.now = now
 	for i, n := range o.nodes {
 		r := &o.readings[i]
@@ -126,7 +161,13 @@ func (o *observer) Observe(now time.Time) []Reading {
 		r.Hot = r.Valid && r.Value > r.Threshold
 		r.Unresolved = !o.resolved(n)
 	}
-	return o.readings
+	return o.readings, true
+}
+
+// Observe is ObserveContext with context.Background().
+func (o *observer) Observe(now time.Time) []Reading {
+	rs, _ := o.ObserveContext(context.Background(), now)
+	return rs
 }
 
 // resolved reports whether the selectors of n were bound at the last
@@ -193,75 +234,114 @@ func (o *observer) eval(n *node) (float64, bool) {
 		}
 		return a / b * min(1, a/n.floor), true
 	}
-	cur := &n.sel.cur
+	sel := n.sel
+	cur := &sel.cur
 	found := cur.found && n.fits()
 	if n.op == opGauge {
 		return finite(cur.value, found)
 	}
 	if !found {
-		var zero sample
-		n.rebase(&zero, o.now)
+		n.clearBase(o.now)
 		return 0, false
 	}
 	if !n.based {
-		n.rebase(cur, o.now)
+		n.rebase(sel, o.now)
 		return 0, false
 	}
 	dt := o.now.Sub(n.baseAt).Seconds()
 	if dt <= 0 {
 		return 0, false
 	}
-	base := &n.base
 	var v float64
 	switch n.op {
 	case opRate:
-		d := cur.value - base.value
-		if d < 0 {
-			d = cur.value
+		var total float64
+		for i := range sel.seriesLen {
+			sd := &sel.series[i]
+			d := sd.value
+			if snap := n.seriesBase[string(sd.key)]; snap != nil && snap.created == sd.created && sd.value >= snap.value {
+				d = sd.value - snap.value
+			}
+			total += d
 		}
-		v = d / dt
+		v = total / dt
 	case opMean:
-		dc, ds := cur.count-base.count, cur.sum-base.sum
-		if dc < 0 {
-			dc, ds = cur.count, cur.sum
+		var dcTotal, dsTotal float64
+		for i := range sel.seriesLen {
+			sd := &sel.series[i]
+			dc, ds := sd.count, sd.sum
+			if snap := n.seriesBase[string(sd.key)]; snap != nil && snap.created == sd.created && sd.count >= snap.count {
+				dc = sd.count - snap.count
+				ds = sd.sum - snap.sum
+			}
+			dcTotal += dc
+			dsTotal += ds
 		}
-		if dc <= 0 || dc < n.min {
+		if dcTotal <= 0 || dcTotal < n.min {
 			return 0, false
 		}
-		v = ds / dc
+		v = dsTotal / dcTotal
 	case opQuantile:
 		if !cur.hist {
 			return 0, false
 		}
-		if cur.native {
+		if sel.seriesLen > 0 && sel.series[0].native {
 			var ok bool
-			if v, ok = o.nativeQuantile(n, cur); !ok {
+			if v, ok = o.nativeQuantileSeries(n, sel); !ok {
 				return 0, false
 			}
 			break
 		}
-		if len(cur.les) < 2 {
+		var ok bool
+		if v, ok = o.classicQuantileSeries(n, sel); !ok {
 			return 0, false
 		}
-		d := append(o.scratch[:0], cur.counts...)
-		o.scratch = d
-		if slices.Equal(cur.les, base.les) {
-			for i := range d {
-				d[i] -= base.counts[i]
-				if d[i] < 0 {
-					copy(d, cur.counts)
+	}
+	n.rebase(sel, o.now)
+	return finite(v, true)
+}
+
+func (o *observer) classicQuantileSeries(n *node, sel *selector) (float64, bool) {
+	var les []float64
+	var acc []float64
+	for i := range sel.seriesLen {
+		sd := &sel.series[i]
+		if len(sd.les) < 2 || len(sd.counts) != len(sd.les) {
+			continue
+		}
+		if les == nil {
+			les = sd.les
+			acc = o.scratch[:0]
+			for range les {
+				acc = append(acc, 0)
+			}
+			o.scratch = acc
+		} else if !slices.Equal(les, sd.les) {
+			continue
+		}
+		d := append(o.scratchOne[:0], sd.counts...)
+		o.scratchOne = d
+		if snap := n.seriesBase[string(sd.key)]; snap != nil && snap.created == sd.created && slices.Equal(sd.les, snap.les) {
+			for j := range d {
+				d[j] -= snap.counts[j]
+				if d[j] < 0 {
+					copy(d, sd.counts)
 					break
 				}
 			}
 		}
-		total := d[len(d)-1]
-		if total <= 0 || total < n.min {
-			return 0, false
+		for j := range acc {
+			acc[j] += d[j]
 		}
-		v = quantile(n.q, cur.les, d)
 	}
-	n.rebase(cur, o.now)
-	return finite(v, true)
+	if len(les) < 2 {
+		return 0, false
+	}
+	total := acc[len(acc)-1]
+	if total <= 0 || total < n.min {
+		return 0, false
+	}
+	return quantile(n.q, les, acc), true
 }
 
 // finite returns v, ok, but no value for a v that isn't finite: a NaN, as
@@ -274,16 +354,57 @@ func finite(v float64, ok bool) (float64, bool) {
 	return v, true
 }
 
-func (n *node) rebase(cur *sample, now time.Time) {
-	b := &n.base
-	b.found, b.hist, b.native = cur.found, cur.hist, cur.native
-	b.value, b.sum, b.count = cur.value, cur.sum, cur.count
-	b.schema, b.zt, b.zero = cur.schema, cur.zt, cur.zero
-	if n.op == opQuantile {
-		b.les = append(b.les[:0], cur.les...)
-		b.counts = append(b.counts[:0], cur.counts...)
-		b.pos = append(b.pos[:0], cur.pos...)
-		b.neg = append(b.neg[:0], cur.neg...)
+func (n *node) clearBase(now time.Time) {
+	if len(n.seriesBase) > 0 {
+		clear(n.seriesBase)
+		if n.peakSeries >= 64 {
+			n.seriesBase = map[string]*seriesSnap{}
+			n.peakSeries = 0
+		}
+	}
+	n.baseAt, n.based = now, true
+}
+
+func (n *node) rebase(sel *selector, now time.Time) {
+	n.gen++
+	gen := n.gen
+	for i := range sel.seriesLen {
+		sd := &sel.series[i]
+		snap := n.seriesBase[string(sd.key)]
+		if snap == nil {
+			snap = &seriesSnap{}
+			n.seriesBase[string(sd.key)] = snap
+		}
+		snap.created = sd.created
+		snap.gen = gen
+		snap.value = sd.value
+		snap.sum = sd.sum
+		snap.count = sd.count
+		snap.native = sd.native
+		snap.schema = sd.schema
+		snap.zt = sd.zt
+		snap.zero = sd.zero
+		if n.op == opQuantile {
+			snap.les = append(snap.les[:0], sd.les...)
+			snap.counts = append(snap.counts[:0], sd.counts...)
+			snap.pos = append(snap.pos[:0], sd.pos...)
+			snap.neg = append(snap.neg[:0], sd.neg...)
+		}
+	}
+	for k, snap := range n.seriesBase {
+		if snap.gen != gen {
+			delete(n.seriesBase, k)
+		}
+	}
+	if len(n.seriesBase) > n.peakSeries {
+		n.peakSeries = len(n.seriesBase)
+	} else if n.peakSeries >= 64 && len(n.seriesBase) <= n.peakSeries/8 {
+		m := make(map[string]*seriesSnap, len(n.seriesBase))
+		for k, v := range n.seriesBase {
+			m[k] = v
+		}
+		n.seriesBase = m
+		n.peakSeries = len(m)
 	}
 	n.baseAt, n.based = now, true
 }
