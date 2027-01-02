@@ -235,25 +235,29 @@ func (r *Registry) encodeScrape(ctx context.Context, stop func() bool, b []byte,
 // exceptions. It reports whether it scraped: if ctx is done before the
 // scrape starts or stop reports true during it, it returns b and false.
 // With lb, it appends to the buffer lb takes instead, once the scrape starts.
+func (r *Registry) appendFamily(b []byte, f *family, list []*series, fm Format, esc escaping, created bool) []byte {
+	n := f.names(esc)
+	w := newSeriesWriter(f, n, fm, created)
+	b = append(b, n.header(fm)...)
+	if n.labelNames == nil {
+		for _, s := range list {
+			b = w.appendSeries(b, s, s.labels)
+		}
+	} else {
+		for _, s := range list {
+			r.labelBuf = appendRenamedLabels(r.labelBuf[:0], s.labels, f.keys(), n.labelNames)
+			r.maxLabelBuf = max(r.maxLabelBuf, len(r.labelBuf))
+			// labelBuf doesn't change while the string is in use.
+			labels := unsafe.String(unsafe.SliceData(r.labelBuf), len(r.labelBuf))
+			b = w.appendSeries(b, s, labels)
+		}
+	}
+	return b
+}
+
 func (r *Registry) appendExposition(ctx context.Context, stop func() bool, b []byte, lb *lazyBuffer, fm Format, esc escaping, created bool) ([]byte, bool) {
 	b, ok := r.encodeScrape(ctx, stop, b, lb, fm, func(b []byte, f *family, list []*series) []byte {
-		n := f.names(esc)
-		w := newSeriesWriter(f, n, fm, created)
-		b = append(b, n.header(fm)...)
-		if n.labelNames == nil {
-			for _, s := range list {
-				b = w.appendSeries(b, s, s.labels)
-			}
-		} else {
-			for _, s := range list {
-				r.labelBuf = appendRenamedLabels(r.labelBuf[:0], s.labels, f.keys(), n.labelNames)
-				r.maxLabelBuf = max(r.maxLabelBuf, len(r.labelBuf))
-				// labelBuf doesn't change while the string is in use.
-				labels := unsafe.String(unsafe.SliceData(r.labelBuf), len(r.labelBuf))
-				b = w.appendSeries(b, s, labels)
-			}
-		}
-		return b
+		return r.appendFamily(b, f, list, fm, esc, created)
 	})
 	if !ok {
 		return b, false
@@ -275,21 +279,7 @@ func (r *Registry) appendTextFamilies(dst []byte, found map[string]bool) []byte 
 			}
 			found[f.name] = true
 		}
-		n := f.names(escapeUnderscores)
-		w := newSeriesWriter(f, n, FormatText, false)
-		dst = append(dst, n.header(FormatText)...)
-		if n.labelNames == nil {
-			for _, s := range list {
-				dst = w.appendSeries(dst, s, s.labels)
-			}
-		} else {
-			for _, s := range list {
-				r.labelBuf = appendRenamedLabels(r.labelBuf[:0], s.labels, f.keys(), n.labelNames)
-				r.maxLabelBuf = max(r.maxLabelBuf, len(r.labelBuf))
-				labels := unsafe.String(unsafe.SliceData(r.labelBuf), len(r.labelBuf))
-				dst = w.appendSeries(dst, s, labels)
-			}
-		}
+		dst = r.appendFamily(dst, f, list, FormatText, escapeUnderscores, false)
 	})
 	return dst
 }

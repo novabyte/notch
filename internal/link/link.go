@@ -326,32 +326,3 @@ type Visitor interface {
 	Family(f *Family)
 	Series(s *Series)
 }
-
-// EscapeUnderscores replaces each rune of name that is not valid in a
-// classic Prometheus metric name (or label name when label is true) with
-// an underscore. Classic names are returned unchanged without allocating.
-func EscapeUnderscores(name string, label bool) string {
-	clean := true
-	for i, r := range name {
-		if !isClassicRune(r, i, label) {
-			clean = false
-			break
-		}
-	}
-	if clean {
-		return name
-	}
-	b := make([]byte, 0, len(name))
-	for i, r := range name {
-		if isClassicRune(r, i, label) {
-			b = append(b, byte(r))
-		} else {
-			b = append(b, '_')
-		}
-	}
-	return string(b)
-}
-
-func isClassicRune(r rune, i int, label bool) bool {
-	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '_' || r >= '0' && r <= '9' && i > 0 || r == ':' && !label
-}

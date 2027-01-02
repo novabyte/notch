@@ -2,11 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package notchtest reads the metrics of a notch.Registry in tests of the
-// code that records them. Samples, Value, Families and Exemplars collect
-// directly from the registry (running its OnCollect functions and collectors)
-// with full fidelity for UTF-8 names, units, start times, native histograms
-// and exemplars; Compare compares text-format output with normalized label
-// order.
+// code that records them. Samples, Value and Families collect directly from
+// the registry (running its OnCollect functions and collectors) with full
+// fidelity for UTF-8 names, units, start times, native histograms and
+// exemplars; Compare compares text-format output with normalized label order.
 //
 //	reg := notch.NewRegistry()
 //	srv := newServer(reg.Scope()) // the code under test
@@ -33,6 +32,6 @@
 // notch.WithUTF8Names): a counter's sample has the counter's name, and a
 // histogram's samples are its _bucket samples (with le labels), its _sum and
 // its _count. Values are float64s, so counts are exact up to 2^53. Use
-// Families and Exemplars to inspect family metadata, native histogram buckets,
-// start times and trace exemplars directly.
+// Families to inspect family metadata, native histogram buckets, start times
+// and trace exemplars directly.
 package notchtest

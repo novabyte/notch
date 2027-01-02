@@ -49,8 +49,6 @@ type Family struct {
 	Kind       string // "counter", "gauge", or "histogram"
 	LabelNames []string
 	Bounds     []float64
-	Native     bool
-	NoStart    bool
 	Series     []Series
 }
 
@@ -66,8 +64,8 @@ type Series struct {
 	Exemplars []Exemplar
 }
 
-// A NativeHistogram holds the exponential buckets of a series whose Family has
-// Native set.
+// A NativeHistogram holds the exponential buckets of a histogram series
+// recorded with notch.WithNativeBuckets.
 type NativeHistogram struct {
 	Schema        int32
 	ZeroThreshold float64
@@ -100,44 +98,43 @@ func Families(reg *notch.Registry, names ...string) ([]Family, error) {
 		return nil, fmt.Errorf("%w: nil registry", notch.ErrInvalid)
 	}
 	epoch, _ := link.Clock(reg)
-	var want map[string]bool
-	if len(names) > 0 {
-		want = make(map[string]bool, len(names))
-		for _, n := range names {
-			want[n] = false
-		}
-	}
+	want := makeWant(names)
 	v := &familyCollector{epoch: epoch, want: want}
 	link.Collect(context.Background(), reg, v, new(link.Family), new(link.Series))
-	for _, n := range names {
-		if !want[n] {
-			return nil, fmt.Errorf("notchtest: no family %q in the output (not registered, or without series)", n)
-		}
+	if err := checkFound(names, want); err != nil {
+		return nil, err
 	}
 	return v.families, nil
 }
 
-// Exemplars scrapes reg and returns all exemplars recorded on family across
-// its series. It returns an error if reg is nil or family is not in the output.
-func Exemplars(reg *notch.Registry, family string) ([]Exemplar, error) {
-	fams, err := Families(reg, family)
-	if err != nil {
-		return nil, err
+func makeWant(names []string) map[string]bool {
+	if len(names) == 0 {
+		return nil
 	}
-	var out []Exemplar
-	for _, s := range fams[0].Series {
-		out = append(out, s.Exemplars...)
+	want := make(map[string]bool, len(names))
+	for _, n := range names {
+		want[n] = false
 	}
-	return out, nil
+	return want
+}
+
+func checkFound(names []string, found map[string]bool) error {
+	for _, n := range names {
+		if !found[n] {
+			return fmt.Errorf("notchtest: no family %q in the output (not registered, or without series)", n)
+		}
+	}
+	return nil
 }
 
 type familyCollector struct {
-	epoch    time.Time
-	want     map[string]bool
-	keep     bool
-	cur      *Family
-	curKind  link.Kind
-	families []Family
+	epoch      time.Time
+	want       map[string]bool
+	cur        *Family
+	curKind    link.Kind
+	curNative  bool
+	curNoStart bool
+	families   []Family
 }
 
 func kindString(k link.Kind) string {
@@ -153,14 +150,14 @@ func kindString(k link.Kind) string {
 
 func (c *familyCollector) Family(f *link.Family) {
 	c.cur = nil
-	c.curKind = f.Kind
 	if c.want != nil {
 		if _, ok := c.want[f.Name]; !ok {
-			c.keep = false
 			return
 		}
 	}
-	c.keep = true
+	c.curKind = f.Kind
+	c.curNative = f.Native
+	c.curNoStart = f.NoStart || f.Func
 	c.families = append(c.families, Family{
 		Name:       f.Name,
 		Help:       f.Help,
@@ -168,14 +165,12 @@ func (c *familyCollector) Family(f *link.Family) {
 		Kind:       kindString(f.Kind),
 		LabelNames: slices.Clone(f.LabelNames),
 		Bounds:     slices.Clone(f.Bounds),
-		Native:     f.Native,
-		NoStart:    f.NoStart || f.Func,
 	})
 	c.cur = &c.families[len(c.families)-1]
 }
 
 func (c *familyCollector) Series(s *link.Series) {
-	if !c.keep || c.cur == nil {
+	if c.cur == nil {
 		return
 	}
 	if c.want != nil {
@@ -184,7 +179,7 @@ func (c *familyCollector) Series(s *link.Series) {
 	ser := Series{
 		Labels: buildLabels(c.cur.LabelNames, s.LabelValues),
 	}
-	if !c.cur.NoStart && (c.curKind == link.Counter || c.curKind == link.FloatCounter || c.curKind == link.Histogram) {
+	if !c.curNoStart && (c.curKind == link.Counter || c.curKind == link.FloatCounter || c.curKind == link.Histogram) {
 		ser.Created = c.epoch.Add(s.Created)
 	}
 	switch c.curKind {
@@ -200,25 +195,14 @@ func (c *familyCollector) Series(s *link.Series) {
 		if len(s.Counts) > 0 {
 			ser.Counts = slices.Clone(s.Counts)
 		}
-		if c.cur.Native {
-			nh := &NativeHistogram{
+		if c.curNative {
+			ser.Native = &NativeHistogram{
 				Schema:        s.Schema,
 				ZeroThreshold: s.ZeroThreshold,
 				ZeroCount:     s.ZeroCount,
+				Positive:      copyBuckets(s.Positive),
+				Negative:      copyBuckets(s.Negative),
 			}
-			if len(s.Positive) > 0 {
-				nh.Positive = make([]Bucket, len(s.Positive))
-				for i, b := range s.Positive {
-					nh.Positive[i] = Bucket{Key: b.Key, Count: b.Count}
-				}
-			}
-			if len(s.Negative) > 0 {
-				nh.Negative = make([]Bucket, len(s.Negative))
-				for i, b := range s.Negative {
-					nh.Negative[i] = Bucket{Key: b.Key, Count: b.Count}
-				}
-			}
-			ser.Native = nh
 		}
 	}
 	if len(s.Exemplars) > 0 {
@@ -240,6 +224,17 @@ func (c *familyCollector) Series(s *link.Series) {
 	c.cur.Series = append(c.cur.Series, ser)
 }
 
+func copyBuckets(bs []link.Bucket) []Bucket {
+	if len(bs) == 0 {
+		return nil
+	}
+	out := make([]Bucket, len(bs))
+	for i, b := range bs {
+		out[i] = Bucket{Key: b.Key, Count: b.Count}
+	}
+	return out
+}
+
 func buildLabels(names, values []string) notch.Labels {
 	if len(names) == 0 {
 		return nil
@@ -251,6 +246,13 @@ func buildLabels(names, values []string) notch.Labels {
 	return m
 }
 
+func withLabel(base notch.Labels, k, v string) notch.Labels {
+	m := make(notch.Labels, len(base)+1)
+	maps.Copy(m, base)
+	m[k] = v
+	return m
+}
+
 // Samples scrapes reg and returns the samples of the families named, or of
 // every family if none is, in scrape order: families sorted by name, and their
 // series sorted by labels. Families and label names are returned exactly as
@@ -259,101 +261,41 @@ func buildLabels(names, values []string) notch.Labels {
 // latency_seconds for a histogram. It returns an error if a family named isn't
 // in the output (not registered or without series).
 func Samples(reg *notch.Registry, families ...string) ([]Sample, error) {
-	if reg == nil {
-		return nil, fmt.Errorf("%w: nil registry", notch.ErrInvalid)
+	fams, err := Families(reg, families...)
+	if err != nil {
+		return nil, err
 	}
-	var want map[string]bool
-	if len(families) > 0 {
-		want = make(map[string]bool, len(families))
-		for _, f := range families {
-			want[f] = false
-		}
-	}
-	v := &sampleCollector{want: want}
-	link.Collect(context.Background(), reg, v, new(link.Family), new(link.Series))
-	for _, f := range families {
-		if !want[f] {
-			return nil, fmt.Errorf("notchtest: no family %q in the output (not registered, or without series)", f)
-		}
-	}
-	return v.samples, nil
-}
-
-type sampleCollector struct {
-	want    map[string]bool
-	keep    bool
-	fam     link.Family
-	samples []Sample
-}
-
-func (c *sampleCollector) Family(f *link.Family) {
-	c.fam = *f
-	if c.want != nil {
-		_, c.keep = c.want[f.Name]
-		return
-	}
-	c.keep = true
-}
-
-func (c *sampleCollector) Series(s *link.Series) {
-	if !c.keep {
-		return
-	}
-	if c.want != nil {
-		c.want[c.fam.Name] = true
-	}
-	switch c.fam.Kind {
-	case link.Counter:
-		c.samples = append(c.samples, Sample{
-			Name:   c.fam.Name,
-			Labels: buildLabels(c.fam.LabelNames, s.LabelValues),
-			Value:  float64(s.Uint),
-		})
-	case link.IntGauge:
-		c.samples = append(c.samples, Sample{
-			Name:   c.fam.Name,
-			Labels: buildLabels(c.fam.LabelNames, s.LabelValues),
-			Value:  float64(s.Int),
-		})
-	case link.FloatCounter, link.Gauge:
-		c.samples = append(c.samples, Sample{
-			Name:   c.fam.Name,
-			Labels: buildLabels(c.fam.LabelNames, s.LabelValues),
-			Value:  s.Float,
-		})
-	case link.Histogram:
-		if len(s.Counts) > 0 {
-			var cum uint64
-			for i, b := range c.fam.Bounds {
-				cum += s.Counts[i]
-				lbls := make(notch.Labels, len(c.fam.LabelNames)+1)
-				for j, n := range c.fam.LabelNames {
-					lbls[n] = s.LabelValues[j]
+	var out []Sample
+	for _, f := range fams {
+		for _, s := range f.Series {
+			if f.Kind != "histogram" {
+				out = append(out, Sample{Name: f.Name, Labels: s.Labels, Value: s.Value})
+				continue
+			}
+			if len(s.Counts) > 0 {
+				var cum uint64
+				for i, b := range f.Bounds {
+					cum += s.Counts[i]
+					out = append(out, Sample{
+						Name:   f.Name + "_bucket",
+						Labels: withLabel(s.Labels, "le", strconv.FormatFloat(b, 'g', -1, 64)),
+						Value:  float64(cum),
+					})
 				}
-				lbls["le"] = strconv.FormatFloat(b, 'g', -1, 64)
-				c.samples = append(c.samples, Sample{
-					Name:   c.fam.Name + "_bucket",
-					Labels: lbls,
+				cum += s.Counts[len(f.Bounds)]
+				out = append(out, Sample{
+					Name:   f.Name + "_bucket",
+					Labels: withLabel(s.Labels, "le", "+Inf"),
 					Value:  float64(cum),
 				})
 			}
-			cum += s.Counts[len(c.fam.Bounds)]
-			lbls := make(notch.Labels, len(c.fam.LabelNames)+1)
-			for j, n := range c.fam.LabelNames {
-				lbls[n] = s.LabelValues[j]
-			}
-			lbls["le"] = "+Inf"
-			c.samples = append(c.samples, Sample{
-				Name:   c.fam.Name + "_bucket",
-				Labels: lbls,
-				Value:  float64(cum),
-			})
+			out = append(out,
+				Sample{Name: f.Name + "_sum", Labels: maps.Clone(s.Labels), Value: s.Sum},
+				Sample{Name: f.Name + "_count", Labels: maps.Clone(s.Labels), Value: float64(s.Count)},
+			)
 		}
-		c.samples = append(c.samples,
-			Sample{Name: c.fam.Name + "_sum", Labels: buildLabels(c.fam.LabelNames, s.LabelValues), Value: s.Sum},
-			Sample{Name: c.fam.Name + "_count", Labels: buildLabels(c.fam.LabelNames, s.LabelValues), Value: float64(s.Count)},
-		)
 	}
+	return out, nil
 }
 
 // maxListed caps the samples an error of Value lists.
@@ -367,161 +309,40 @@ const maxListed = 10
 // for labels without a scope's constant ones; the error lists up to 10 samples
 // that have the name.
 func Value(reg *notch.Registry, name string, labels notch.Labels) (float64, error) {
-	if reg == nil {
-		return 0, fmt.Errorf("%w: nil registry", notch.ErrInvalid)
+	samples, err := Samples(reg)
+	if err != nil {
+		return 0, err
 	}
-	v := &valueCollector{
-		wantName:   name,
-		wantLabels: labels,
-	}
-	link.Collect(context.Background(), reg, v, new(link.Family), new(link.Series))
-	if v.found {
-		return v.val, nil
+	var same []Sample
+	var extra int
+	for _, s := range samples {
+		if s.Name != name {
+			continue
+		}
+		if maps.Equal(s.Labels, labels) {
+			return s.Value, nil
+		}
+		if len(same) < maxListed {
+			same = append(same, s)
+		} else {
+			extra++
+		}
 	}
 	b := fmt.Appendf(nil, "notchtest: no sample %s", appendSeries(nil, name, labels))
-	if len(v.same) == 0 {
+	if len(same) == 0 {
 		if len(labels) > 0 {
 			b = fmt.Appendf(b, ", and none named %s", name)
 		}
 		return 0, errors.New(string(b))
 	}
 	b = fmt.Appendf(b, "; samples named %s:", name)
-	for _, s := range v.same {
+	for _, s := range same {
 		b = fmt.Appendf(b, "\n\t%s", s)
 	}
-	if v.extra > 0 {
-		b = fmt.Appendf(b, "\n\t... and %d more", v.extra)
+	if extra > 0 {
+		b = fmt.Appendf(b, "\n\t... and %d more", extra)
 	}
 	return 0, errors.New(string(b))
-}
-
-type valueCollector struct {
-	wantName   string
-	wantLabels notch.Labels
-	fam        link.Family
-	mode       uint8 // 0=skip, 1=scalar, 2=hist_bucket, 3=hist_sum, 4=hist_count
-	found      bool
-	val        float64
-	same       []Sample
-	extra      int
-}
-
-func (c *valueCollector) Family(f *link.Family) {
-	c.fam = *f
-	c.mode = 0
-	if c.found {
-		return
-	}
-	if f.Kind == link.Histogram {
-		switch c.wantName {
-		case f.Name + "_bucket":
-			c.mode = 2
-		case f.Name + "_sum":
-			c.mode = 3
-		case f.Name + "_count":
-			c.mode = 4
-		}
-		return
-	}
-	if f.Name == c.wantName {
-		c.mode = 1
-	}
-}
-
-func (c *valueCollector) matchLabels(names, values []string, extraName, extraVal string) bool {
-	wantLen := len(names)
-	if extraName != "" {
-		wantLen++
-	}
-	if len(c.wantLabels) != wantLen {
-		return false
-	}
-	for i, n := range names {
-		v, ok := c.wantLabels[n]
-		if !ok || v != values[i] {
-			return false
-		}
-	}
-	if extraName != "" {
-		v, ok := c.wantLabels[extraName]
-		if !ok || v != extraVal {
-			return false
-		}
-	}
-	return true
-}
-
-func (c *valueCollector) recordMismatch(val float64, names, values []string, extraName, extraVal string) {
-	if len(c.same) >= maxListed {
-		c.extra++
-		return
-	}
-	var lbls notch.Labels
-	if len(names) > 0 || extraName != "" {
-		lbls = make(notch.Labels, len(names)+1)
-		for i, n := range names {
-			lbls[n] = values[i]
-		}
-		if extraName != "" {
-			lbls[extraName] = extraVal
-		}
-	}
-	c.same = append(c.same, Sample{Name: c.wantName, Labels: lbls, Value: val})
-}
-
-func (c *valueCollector) Series(s *link.Series) {
-	if c.mode == 0 || c.found {
-		return
-	}
-	switch c.mode {
-	case 1:
-		var val float64
-		switch c.fam.Kind {
-		case link.Counter:
-			val = float64(s.Uint)
-		case link.IntGauge:
-			val = float64(s.Int)
-		default:
-			val = s.Float
-		}
-		if c.matchLabels(c.fam.LabelNames, s.LabelValues, "", "") {
-			c.found, c.val = true, val
-			return
-		}
-		c.recordMismatch(val, c.fam.LabelNames, s.LabelValues, "", "")
-	case 2:
-		if len(s.Counts) == 0 {
-			return
-		}
-		var cum uint64
-		for i, b := range c.fam.Bounds {
-			cum += s.Counts[i]
-			le := strconv.FormatFloat(b, 'g', -1, 64)
-			if c.matchLabels(c.fam.LabelNames, s.LabelValues, "le", le) {
-				c.found, c.val = true, float64(cum)
-				return
-			}
-			c.recordMismatch(float64(cum), c.fam.LabelNames, s.LabelValues, "le", le)
-		}
-		cum += s.Counts[len(c.fam.Bounds)]
-		if c.matchLabels(c.fam.LabelNames, s.LabelValues, "le", "+Inf") {
-			c.found, c.val = true, float64(cum)
-			return
-		}
-		c.recordMismatch(float64(cum), c.fam.LabelNames, s.LabelValues, "le", "+Inf")
-	case 3:
-		if c.matchLabels(c.fam.LabelNames, s.LabelValues, "", "") {
-			c.found, c.val = true, s.Sum
-			return
-		}
-		c.recordMismatch(s.Sum, c.fam.LabelNames, s.LabelValues, "", "")
-	case 4:
-		if c.matchLabels(c.fam.LabelNames, s.LabelValues, "", "") {
-			c.found, c.val = true, float64(s.Count)
-			return
-		}
-		c.recordMismatch(float64(s.Count), c.fam.LabelNames, s.LabelValues, "", "")
-	}
 }
 
 // Compare scrapes reg and compares the text format output of the families
@@ -560,8 +381,8 @@ func Compare(reg *notch.Registry, want string, families ...string) error {
 }
 
 // normalizeSampleLine canonicalizes the label order of a text-format sample
-// line without changing the value token's formatting. Returns ("", false) for
-// comment lines or malformed sample lines.
+// line without changing its value token. Comment lines and label-free samples
+// are returned unchanged; malformed lines return ("", false).
 func normalizeSampleLine(line string) (string, bool) {
 	if strings.HasPrefix(line, "#") {
 		return line, true
@@ -570,42 +391,49 @@ func normalizeSampleLine(line string) (string, bool) {
 	if i <= 0 {
 		return "", false
 	}
-	name, rest := line[:i], line[i:]
-	if !strings.HasPrefix(rest, "{") {
+	if line[i] == ' ' {
 		return line, true
 	}
-	rest = rest[1:]
-	labels := notch.Labels{}
-	for {
-		if after, ok := strings.CutPrefix(rest, "}"); ok {
+	var pairs []string
+	rest := line[i+1:]
+	for !strings.HasPrefix(rest, "}") {
+		eq := strings.Index(rest, `="`)
+		if eq <= 0 || strings.ContainsAny(rest[:eq], `,}" =`) {
+			return "", false
+		}
+		j := eq + 2
+		for ; j < len(rest) && rest[j] != '"'; j++ {
+			if rest[j] == '\\' {
+				if j++; j == len(rest) || (rest[j] != '\\' && rest[j] != '"' && rest[j] != 'n') {
+					return "", false
+				}
+			}
+		}
+		if j == len(rest) {
+			return "", false
+		}
+		pairs = append(pairs, rest[:j+1])
+		rest = rest[j+1:]
+		if after, ok := strings.CutPrefix(rest, ","); ok {
 			rest = after
-			break
-		}
-		k, valRest, ok := strings.Cut(rest, `="`)
-		if !ok || k == "" || strings.ContainsAny(k, `,}" `) {
+		} else if !strings.HasPrefix(rest, "}") {
 			return "", false
 		}
-		if _, dup := labels[k]; dup {
-			return "", false
-		}
-		v, after, ok := unquote(valRest)
-		if !ok {
-			return "", false
-		}
-		labels[k] = v
-		if r, ok := strings.CutPrefix(after, ","); ok {
-			after = r
-		} else if !strings.HasPrefix(after, "}") {
-			return "", false
-		}
-		rest = after
 	}
-	if !strings.HasPrefix(rest, " ") {
+	if rest = rest[1:]; !strings.HasPrefix(rest, " ") {
 		return "", false
 	}
-	b := appendSeries(nil, name, labels)
-	b = append(b, rest...)
-	return string(b), true
+	if len(pairs) == 0 {
+		return line[:i] + rest, true
+	}
+	labelKey := func(p string) string { return p[:strings.IndexByte(p, '=')] }
+	slices.SortFunc(pairs, func(a, b string) int { return strings.Compare(labelKey(a), labelKey(b)) })
+	for k := 1; k < len(pairs); k++ {
+		if labelKey(pairs[k]) == labelKey(pairs[k-1]) {
+			return "", false
+		}
+	}
+	return line[:i] + "{" + strings.Join(pairs, ",") + "}" + rest, true
 }
 
 // scrape returns the lines, trimmed, of reg's text format output in the
@@ -616,18 +444,10 @@ func scrape(reg *notch.Registry, families []string) ([]string, error) {
 	if reg == nil {
 		return nil, fmt.Errorf("%w: nil registry", notch.ErrInvalid)
 	}
-	var found map[string]bool
-	if len(families) > 0 {
-		found = make(map[string]bool, len(families))
-		for _, f := range families {
-			found[f] = false
-		}
-	}
+	found := makeWant(families)
 	out := link.AppendTextFamilies(reg, nil, found)
-	for _, f := range families {
-		if !found[f] {
-			return nil, fmt.Errorf("notchtest: no family %q in the output (not registered, or without series)", f)
-		}
+	if err := checkFound(families, found); err != nil {
+		return nil, err
 	}
 	var lines []string
 	for line := range strings.Lines(string(out)) {
@@ -636,35 +456,6 @@ func scrape(reg *notch.Registry, families []string) ([]string, error) {
 		}
 	}
 	return lines, nil
-}
-
-// unquote returns the label value at the start of s, up to its closing
-// quote, unescaped, and the rest of s after the quote.
-func unquote(s string) (value, rest string, ok bool) {
-	var b strings.Builder
-	for i := 0; i < len(s); i++ {
-		switch c := s[i]; c {
-		case '"':
-			return b.String(), s[i+1:], true
-		case '\\':
-			if i++; i == len(s) {
-				return "", "", false
-			}
-			switch s[i] {
-			case '\\':
-				b.WriteByte('\\')
-			case '"':
-				b.WriteByte('"')
-			case 'n':
-				b.WriteByte('\n')
-			default:
-				return "", "", false
-			}
-		default:
-			b.WriteByte(c)
-		}
-	}
-	return "", "", false
 }
 
 // appendSeries appends name and labels, sorted by name, as the text format
@@ -760,20 +551,14 @@ func lcsDiff(b *strings.Builder, want, got []string) {
 	for i < n && j < m {
 		switch {
 		case want[i] == got[j]:
-			b.WriteString("  ")
-			b.WriteString(want[i])
-			b.WriteByte('\n')
+			writeLines(b, "  ", want[i:i+1])
 			i++
 			j++
 		case at(i+1, j) >= at(i, j+1):
-			b.WriteString("- ")
-			b.WriteString(want[i])
-			b.WriteByte('\n')
+			writeLines(b, "- ", want[i:i+1])
 			i++
 		default:
-			b.WriteString("+ ")
-			b.WriteString(got[j])
-			b.WriteByte('\n')
+			writeLines(b, "+ ", got[j:j+1])
 			j++
 		}
 	}

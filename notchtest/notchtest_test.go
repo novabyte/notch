@@ -15,7 +15,6 @@ import (
 	"testing"
 
 	"github.com/novabyte/notch"
-	"github.com/novabyte/notch/internal/link"
 )
 
 func newRegistry() *notch.Registry {
@@ -72,6 +71,20 @@ func TestSamples(t *testing.T) {
 		if got, err := Samples(reg, families...); err == nil || err.Error() != want {
 			t.Errorf("Samples(%q) = %v, %v, want error %q", families, got, err, want)
 		}
+	}
+
+	// Mutating a labeled histogram sample's map must not alias _sum/_count/_bucket maps.
+	lreg := notch.NewRegistry()
+	lh := notch.Must(lreg.Scope().HistogramVec("h", "H.", []string{"k"}, []float64{1}))
+	lh.With("v").Observe(0.5)
+	hs, err := Samples(lreg, "h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs[0].Labels["k"] = "mutated"
+	hs[len(hs)-2].Labels["k"] = "mutated_sum"
+	if hs[1].Labels["k"] != "v" || hs[len(hs)-1].Labels["k"] != "v" {
+		t.Errorf("histogram sample labels aliased: %v", hs)
 	}
 }
 
@@ -268,46 +281,18 @@ func TestFamiliesAndExemplars(t *testing.T) {
 		t.Fatalf("len(fams) = %d, want 1", len(fams))
 	}
 	f := fams[0]
-	if f.Name != "latency_seconds" || f.Unit != "seconds" || f.Kind != "histogram" || !f.Native {
+	if f.Name != "latency_seconds" || f.Unit != "seconds" || f.Kind != "histogram" {
 		t.Fatalf("unexpected family metadata: %+v", f)
 	}
-	if len(f.Series) != 1 || f.Series[0].Count != 2 || f.Series[0].Native == nil || len(f.Series[0].Native.Positive) == 0 {
+	if len(f.Series) != 1 || f.Series[0].Count != 2 || f.Series[0].Created.IsZero() || f.Series[0].Native == nil || len(f.Series[0].Native.Positive) == 0 {
 		t.Fatalf("unexpected histogram series: %+v", f.Series)
 	}
-	exs, err := Exemplars(reg, "latency_seconds")
-	if err != nil {
-		t.Fatal(err)
-	}
+	exs := f.Series[0].Exemplars
 	if len(exs) != 1 || exs[0].TraceID != tc.TraceID || exs[0].SpanID != tc.SpanID || exs[0].Bucket != 0 {
 		t.Errorf("Exemplars = %+v", exs)
 	}
 	if _, err := Families(nil); !errors.Is(err, notch.ErrInvalid) {
 		t.Errorf("Families(nil): %v, want ErrInvalid", err)
-	}
-	if _, err := Exemplars(nil, "x"); !errors.Is(err, notch.ErrInvalid) {
-		t.Errorf("Exemplars(nil): %v, want ErrInvalid", err)
-	}
-}
-
-func TestEscape(t *testing.T) {
-	for _, tc := range []struct {
-		name          string
-		metric, label string
-	}{
-		{"", "", ""},
-		{"a_b:c9", "a_b:c9", "a_b_c9"},
-		{"http.server.duration", "http_server_duration", "http_server_duration"},
-		{"9a", "_a", "_a"},
-		{"a-b c", "a_b_c", "a_b_c"},
-		{"花火", "__", "__"},
-		{"a\xffb", "a_b", "a_b"},
-	} {
-		if got := link.EscapeUnderscores(tc.name, false); got != tc.metric {
-			t.Errorf("EscapeUnderscores(%q, false) = %q, want %q", tc.name, got, tc.metric)
-		}
-		if got := link.EscapeUnderscores(tc.name, true); got != tc.label {
-			t.Errorf("EscapeUnderscores(%q, true) = %q, want %q", tc.name, got, tc.label)
-		}
 	}
 }
 
@@ -323,6 +308,7 @@ func TestNormalizeSampleLine(t *testing.T) {
 		{`a{c="d,e} f",b=""} -2.5`, `a{b="",c="d,e} f"} -2.5`},
 		{`a{b="\\\"\n"} 1e+30`, `a{b="\\\"\n"} 1e+30`},
 		{`a:b{c="=\""} +Inf`, `a:b{c="=\""} +Inf`},
+		{`a{a0="1",a="2"} 1`, `a{a="2",a0="1"} 1`},
 		{"a{b=\"c\",} 1", `a{b="c"} 1`},
 	} {
 		if got, ok := normalizeSampleLine(tc.line); !ok || got != tc.want {
@@ -385,8 +371,8 @@ func TestCounterFuncNoStartAndUTF8CompareExactSelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(fams) != 1 || !fams[0].NoStart || !fams[0].Series[0].Created.IsZero() {
-		t.Errorf("CounterFunc family = %+v, want NoStart=true and zero Created", fams)
+	if len(fams) != 1 || len(fams[0].Series) != 1 || !fams[0].Series[0].Created.IsZero() {
+		t.Errorf("CounterFunc family = %+v, want zero Created", fams)
 	}
 
 	// Registering UTF-8 name "a.b" must match "a.b" in Compare, and must NOT
