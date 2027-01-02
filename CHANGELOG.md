@@ -8,67 +8,44 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- `rpcmetrics`: New zero-dependency package recording ConnectRPC and `grpc-go` server/client call durations, active calls, canonical status codes, `error_type`, and trace exemplars with zero steady-state allocations (`Config`, `Start`/`End`/`EndPanic`, `CodeOK`).
-- `overload`: Promoted from `x/overload` to `overload` with `Acquire`/`Lease`/`Decision`, `MaxInFlight` hard concurrency backstop, `RPCThroughput`, `Mode` (`ModeEnforce`, `ModeDryRun`, `ModeOff`) with live `SetMode`, `Signal.In`, `Heuristic.Group`, and full SRE control-loop metrics.
-- `httpmetrics`: Added `error_type` label on server metrics (`""`, 5xx, `"panic"`, `"timeout"`, `"canceled"`), and `Server.Scope()`.
-- `collectors`: Added `RegisterDefaults`, optional metric-name selection on `RegisterGoRuntimeMetrics(scope, names...)`, and `RegisterSelf` metrics `notch_scrapes_rejected_total`, `notch_callback_panics_total`, and `notch_invalid_samples_total`.
-- `notchtest`: Added `Families` backed directly by registry collection for full metadata, native-histogram, start-time, and exemplar inspection.
-- `slogmetrics`: Added `Option` / `WithCounterOptions` to `NewHandler` and enabled `notch.WithAutoStripes()` by default on `log_messages_total`.
-- Core: Added `WithAutoStripes`, `WithoutStripes`, `WithMaxLabelValueLength` (default 1,024 bytes), `WithOnOverflow`, `WithOnCallbackPanic`, `Histogram.ObserveDurationWithExemplar`, `Histogram.ObserveSinceWithExemplar`, `WithFormats`, and `otlp.Config.OnWarning`.
+- `rpcmetrics`: New zero-dependency package recording ConnectRPC and `grpc-go` server and client call durations, active calls, canonical status codes, `error_type`, and trace exemplars without steady-state allocations (`Config`, `Start`/`End`/`EndPanic`, `CodeOK`, `Server.Scope`).
+- `overload`: Added zero-allocation `Acquire`/`Lease`/`Decision`, hard `MaxInFlight` concurrency backstops (`Throttle.InFlight`, `ReasonInFlight`), `RPCThroughput`, live operating modes (`ModeEnforce`, `ModeDryRun`, `ModeOff` via `Throttle.Mode`/`SetMode`), `ThrottleConfig.Logger`, `Signal.In`, `Heuristic.Group`, and control-loop health metrics (`overload_state`, `overload_inflight`, `overload_fuse_blows_total`, `overload_clients_overflow_total`, `overload_last_step_timestamp_seconds`).
+- `httpmetrics`: Added `Server.Scope()` for scoping overload throughput signals.
+- `collectors`: Added `RegisterDefaults` (skipping unsupported platform collectors), optional metric-name selection on `RegisterGoRuntimeMetrics(scope, names...)`, and `RegisterSelf` metrics for rejected scrapes, callback panics, and invalid samples.
+- `notchtest`: Added `Families` backed directly by registry collection for inspecting metadata, native histograms, start times, and exemplars.
+- `slogmetrics`: Added `Option` / `WithCounterOptions` to `NewHandler` and enabled auto-striping by default on `log_messages_total`.
+- Core: Added `WithDefaultMaxSeries`, `WithMaxLabelValueLength` (default 1,024 bytes), `WithAutoStripes`, `WithoutStripes`, `WithOnOverflow`, `WithOnCallbackPanic`, `Histogram.ObserveDurationWithExemplar`, `Histogram.ObserveSinceWithExemplar`, `WithFormats`, and `otlp.Config.OnWarning`.
+- Added `SECURITY.md` documenting private vulnerability reporting and operational security guidance.
 
 ### Changed
 
-- **Breaking:** `CounterFunc`, `GaugeFunc`, `CounterVecFunc`, `GaugeVecFunc`, and `Scope.OnCollect` callbacks now accept `context.Context`; `Registry.OnCollect` was removed in favor of `Scope.OnCollect`; `Values.Set` panics on arity mismatch; 0-label `Scope.*Vec` is rejected; collector families conflict with application metrics (`ErrConflict`).
+- **Breaking:** Variable-label vectors default to 2,000 series per family (including HTTP and RPC latency histograms). `WithDefaultMaxSeries` sets the registry default, `WithMaxSeries` overrides one family, and zero disables the limit. Fixed-cardinality vectors in `slogmetrics` and `overload` opt out with `WithMaxSeries(0)`.
+- **Breaking:** `CounterFunc`, `GaugeFunc`, `CounterVecFunc`, and `GaugeVecFunc` callbacks now accept `context.Context`. `Registry.OnCollect` was removed in favor of `Scope.OnCollect`, `Values.Set` panics on arity mismatch, 0-label `Scope.*Vec` is rejected, and collector families conflict with application metrics (`ErrConflict`).
 - **Breaking:** `WithNativeBuckets()` takes no arguments (`WithNativeBucketFactor` and `WithNativeMaxBuckets` configure it separately), `WithNativeReset` was removed, `WithStripes(n)` requires `n >= 2`, and `WithDefaultMaxSeries` panics on negative values.
-- **Breaking:** `Registry.Handler` replaced `WithoutOpenMetrics` / `WithOpenMetrics2` with `WithFormats(...Format)` and defaults `WithMaxRequestsInFlight` to `4` (`0` disables).
-- **Breaking:** `otlp` replaced `Config.Client` with `Config.Transport`, made `CompressionGzip` the default, changed `AppendRequest` to accept `context.Context` and return `([]byte, error)`, and separated warnings from `PartialSuccessError`.
-- **Breaking:** `httpmetrics` replaced functional `Option`s with `ServerConfig` and `ClientConfig` structs.
-- **Breaking:** `overload` replaced `DryRun` with `Mode`, removed `ServerHeuristics`, `ConcurrencyHeuristic`, `ThrottleConfig.Now` (using Go's monotonic clock and `testing/synctest` in tests), `ThrottleConfig.InitialLimit`, `ThrottleConfig.Reject`, `ThrottleConfig.Fuse` / `FusePolicy` (fixed `20/19/5s` defaults), and `overload_fuse_blown` (duplicated `overload_state{state="blown"}`), changed `Priority` to `int8` (`Low = -1`, `Normal = 0`, `Critical = 1`), and emits `0` (not `+Inf`) on unlimited Prometheus gauges.
-- **Breaking:** `collectors.RegisterProcess` is now Linux-only (matching `RegisterCgroup` and containerized Linux server deployments), returning `errors.ErrUnsupported` on macOS and Windows.
-- **Breaking:** `notchtest.Samples`, `Value`, and `Compare` select families by exact registered UTF-8 names without underscore-escaping collisions; `Compare` normalizes label order on sample lines and `Families` reports zero `Series.Created` for `CounterFunc` families.
+- **Breaking:** `Registry.Handler` replaced `WithoutOpenMetrics` and `WithOpenMetrics2` with `WithFormats(...Format)` and defaults `WithMaxRequestsInFlight` to 4 (`0` disables).
+- **Breaking:** `otlp` now focuses on cumulative OTLP/HTTP protobuf export with explicit `Config` and typed `Compression` (`CompressionGzip` default, `CompressionNone`). Removed `Exporter.AppendJSON`, `Temporality`, `Config.Protocol`, `Config.Temporality`, `Config.Client` (replaced by `Config.Transport`), `Config.EnvCredentials`, `Config.Getenv`, and `OTEL_*` environment parsing; `AppendRequest` now takes `context.Context` and returns `([]byte, error)`, non-fatal warnings report via `Config.OnWarning` rather than `PartialSuccessError`, and `NewExporter` rejects non-`http`/`https` endpoints and disables redirects.
+- **Breaking:** `httpmetrics` replaced functional options and `Route` middleware with `ServerConfig` and `ClientConfig` structs (`Server.Wrap` reads `http.ServeMux` patterns directly), and added an `error_type` label (`""`, 5xx, `"panic"`, `"timeout"`, `"canceled"`) to `http_server_request_duration_seconds`.
+- **Breaking:** Promoted `github.com/novabyte/notch/x/overload` to `github.com/novabyte/notch/overload`. `Throttle.Admit` now returns `Decision` instead of `bool`, `ThrottleConfig.DryRun` was replaced by `Mode`, `WaitHeuristic` takes `(name, histogram, target)`, `Priority` is now `int8` (`Low = -1`, `Normal = 0`, `Critical = 1`), `ServerHeuristics`, `ConcurrencyHeuristic`, `ThrottleConfig.Now`, `ThrottleConfig.InitialLimit`, and `ThrottleConfig.Fuse`/`FusePolicy` were removed, and unlimited Prometheus gauges emit `0` instead of `+Inf`.
+- **Breaking:** `collectors.RegisterProcess` is now Linux-only (matching `RegisterCgroup`), returning `errors.ErrUnsupported` on macOS and Windows. `RegisterGoRuntimeMetrics` now accepts variadic metric names (`func(*notch.Scope, ...string) error`).
+- **Breaking:** `notchtest.Samples`, `Value`, and `Compare` select families by exact registered UTF-8 names without underscore-escaping collisions, and `Compare` normalizes label order on sample lines.
+- Creating hundreds of thousands of series in a family before its first scrape no longer stalls when draining pending series, and families shrink oversized indexes, detached maps, and scrape buffers after bursts.
+- With `WithIdleTimeout`, growing families of at least 1,024 series sweep after 25% growth and reclaim idle slots on lookups at capacity even without scrapes.
+- `overload` shards its GCRA token bucket across 8 cache-line-padded shards above 5,000 RPS to reduce multi-core contention.
 
 ### Fixed
 
-- Core & wire: Fixed wall-clock drift on exemplars/`_created`, `WithIdleTimeout` protecting non-zero gauges, `index.insert` half-occupancy rebuilds, shrinking detached/scrape/cell maps and large scrape buffers (`r.shown`, `r.labelBuf`), `CloseLong` varint encoding, `_total_total` double-stripping, `Accept` header negotiation, `WithOnOverflow` panic isolation, and scrape context cancellation.
-- `otlp`: Rejects HTTP `<200` (including `101`) before reading bodies, closes redirected request bodies, handles `NaN`/`±Inf` in exponential histograms, detects malformed 2xx responses, shrinks buffers on zero-point/error exports and encoder scratch slices, recursively redacts nested `*url.Error` and body-read errors, and truncates error bytes before string allocation.
-- `overload`: Fixed fail-open panic ordering (logging strictly outside `stepMu` and failing fully open even with finite `MaxLimit`), skipped/timed-out steps no longer refresh staleness, `Classify` panics fail open, fair-share sheds no longer starve `Low` traffic server-wide, preserved idle state across 1→8 shard expansion above 2,000 RPS, restored zero-allocation shed responses across all protocols with `HEAD` handling, preserved `Flusher`/`Hijacker`/`ReaderFrom`/`StringWriter` and gRPC server-error goodput detection in `Wrap`, and filtered `HTTPThroughput()`/`RPCThroughput()` by `error_type=""`.
-- `httpmetrics` & `rpcmetrics`: Matched `DurationBuckets` rounding, fixed `ReadFrom` (`http.ErrContentLength`, `io.WriterTo`) and `FlushError` post-commit status tracking, captured `r.Method` pre-handler, cloned `Buckets`, kept `"seconds"` unit middleware-owned, closed `resp.Body` on client exemplar callback panics, and distinguished `"timeout"` from `"canceled"` on server requests.
-- `collectors`: Dropped system-wide `ENFILE` from `openFds = maxFds`, verified `PROC_SUPER_MAGIC` on Linux `statFds`, bounded procfs/cgroup file reads, fixed `readProcessStart` tick overflow, selected the most specific matching `cgroup2` mount, guarded empty cgroup roots, failed closed on unreadable/corrupt ancestor limits, returned `ErrUnsupported` when `RegisterProcess` reads 0 metrics, set `NoStart: true` on `RegisterSelf` historical counters, and skipped non-cumulative Go histograms and redundant midpoint sums.
-
-## [0.10.0] - 2026-12-30
-
-### Added
-
-- `x/overload`: `ThrottleConfig.Logger` allows injecting a `*slog.Logger` for panic recovery logging (defaults to `slog.Default()`).
-- `SECURITY.md` documenting private vulnerability reporting and operational security guidance.
-
-### Changed
-
-- **Breaking:** Variable-label vectors default to 2,000 series per family. `WithDefaultMaxSeries` sets the registry default, including for HTTP latency histograms. `WithMaxSeries` overrides it for one family. Zero means unlimited. Fixed-cardinality vectors in `slogmetrics` and `x/overload` opt out with `WithMaxSeries(0)`.
-- **Breaking:** `otlp` now focuses on cumulative OTLP/HTTP protobuf export with explicit `Config` and typed `Compression` (`CompressionNone`, `CompressionGzip`); JSON encoding, delta/LowMemory temporality, `OTEL_*` environment variable parsing, and HTTP/2 string-matching retry heuristics were removed.
-- **Breaking:** `collectors.RegisterProcess` now targets Linux and Windows (macOS process collection was removed) and uses standard library `os.Open` for `/proc` and cgroup reads.
-- **Breaking:** `httpmetrics` collapsed `ServerOption` and `ClientOption` into a single `Option` type and removed `Route` (wrap `http.ServeMux` directly with `Server.Wrap`—placing middleware that copies the request outside `Wrap` or inside mux handlers—or use `WithRoute` for other routers).
-- Creating hundreds of thousands of series in a family before its first scrape no longer pauses for several milliseconds each time the family's list of new series fills up.
-- With `WithIdleTimeout`, a growing family of at least 1,024 series can now check for idle series after 25% growth instead of doubling. A full family can reclaim idle slots on a lookup that would otherwise overflow, even without scrapes.
-- Families release empty detached-series maps and shrink oversized indexes and scrape lists after a burst.
-- OTLP exports stop encoding oversized requests early when `MaxRequestSize` is set. The limit applies before compression.
-
-### Fixed
-
-- An OTLP export or shutdown waiting for another scrape can return when its context expires without sending an incomplete request.
-- `otlp` checks already-canceled contexts before acquiring the export semaphore and copies `*url.Error` values instead of mutating them in place during URL redaction.
-- `httpmetrics` no longer mutates pooled response writers after handler return.
-- `x/overload` registers throttle vector metrics atomically and refunds the exact per-client token interval on rejection.
+- Kept exemplar and `_created` timestamps resilient to wall-clock jumps and scheduling pauses.
+- Prevented duplicate series, leftover entries, or panics during concurrent idle detach and reattach cycles.
+- Protected non-zero gauges from `WithIdleTimeout` expiry and isolated `WithOnOverflow` callback panics.
+- Honored context cancellation during scrapes and prevented double-stripping `_total_total` counter names or mis-negotiating `Accept` headers.
+- Unregistering a vector callback that panics no longer leaves its series behind.
+- `Histogram.ObserveDuration` and `ObserveSince` match `DurationBuckets` rounding, and `ExponentialBucketsRange` handles `hi/lo` overflow cleanly.
+- `otlp` stops encoding oversized requests early before compression, honors context deadlines while waiting for collection, synchronizes request body `Read`/`Close`, rejects HTTP `<200` responses before reading bodies, closes redirected request bodies, handles `NaN`/`±Inf` in exponential histograms, detects malformed 2xx responses, and recursively redacts credentials in nested errors without mutating `*url.Error`.
+- `overload` fails open before logging panics (even with finite `MaxLimit`), registers vector metrics atomically, refunds exact per-client token intervals on rejection, avoids starving `Low` traffic after another client's fair-share shed, avoids overcutting the limit while a post-overload queue drains, handles `HEAD` requests and gRPC media-type whitespace accurately, preserves `Flusher`/`Hijacker`/`ReaderFrom`/`StringWriter` and gRPC server-error goodput in `Wrap`, and filters `HTTPThroughput()`/`RPCThroughput()` to non-error completions.
+- `httpmetrics` no longer mutates pooled response writers after handler return, records client latency immediately on `RoundTrip` return, captures `r.Method` before calling handlers, clones `Buckets`, closes `resp.Body` if a client exemplar callback panics, tracks status across `ReadFrom`/`FlushError`, and distinguishes `"timeout"` from `"canceled"` on server requests.
+- `collectors` verifies procfs before trusting `/proc/self/fd` size on Linux, bounds procfs and cgroup file reads, selects the most specific matching `cgroup2` mount, retains previous cgroup limits on unreadable ancestors, returns `ErrUnsupported` when `RegisterProcess` reads no metrics, and skips non-cumulative Go runtime histograms.
 - `notchtest.Samples`, `Value`, and `Compare` return `notch.ErrInvalid` on a nil registry instead of panicking.
 - `slogmetrics` returns the receiver unchanged from `WithAttrs(nil)` and `WithAttrs([]slog.Attr{})`.
-- Unregistering a vector callback that panics no longer leaves its series behind, so a replacement can reuse the same labels.
-- `x/overload` recognizes gRPC media types with whitespace before parameters and no longer treats unrelated types such as `application/grpc-websocket` as gRPC-Web.
-- Deduplicated pending series changes before settling in `family.mergeChanges`, preventing duplicate series, leftover entries, or slice-bounds panics during concurrent idle detach/reattach cycles.
-- Synchronized `otlp` request body `Read` and `Close` so a concurrent transport close cannot release export buffer ownership while a read is still in progress.
-- `Histogram.ObserveDuration` and `ObserveSince` use `float64(d)/1e9` to match `DurationBuckets` rounding, and `ExponentialBucketsRange` falls back to log-space interpolation when `hi/lo` overflows.
-- `httpmetrics.Client` records elapsed latency immediately after `RoundTrip` returns, before error classification and series lookup.
-- `collectors.RegisterCgroup` retains the previous limit when any file in the cgroup limit hierarchy fails to read or parse.
-- Empty text and protobuf scrapes reset the format's size estimate and release a retained oversized scrape buffer once no format needs it.
 
 ## [0.9.0] - 2026-12-18
 
@@ -95,6 +72,5 @@ The first preview release. It requires Go 1.26 or later and has no dependencies 
 - The `otlp` package pushes metrics over OTLP/HTTP, in protobuf or JSON, to an OpenTelemetry Collector, Prometheus or another backend. It's configured by the standard `OTEL_*` environment variables, retries failed exports, exports one last time on `Shutdown`, and supports delta temporality.
 - **Experimental:** the `x/overload` package sheds load from HTTP, gRPC and ConnectRPC servers when heuristics it reads from their metrics show overload, such as their latency or the time requests wait for a resource. A `Throttle` adapts its limit several times a second, with fair shares per client and priorities, and answers the requests it sheds in their own protocol.
 
-[Unreleased]: https://github.com/novabyte/notch/compare/v0.10.0...HEAD
-[0.10.0]: https://github.com/novabyte/notch/compare/v0.9.0...v0.10.0
+[Unreleased]: https://github.com/novabyte/notch/compare/v0.9.0...HEAD
 [0.9.0]: https://github.com/novabyte/notch/releases/tag/v0.9.0
