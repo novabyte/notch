@@ -23,11 +23,8 @@ func printCounts(reg *notch.Registry) {
 
 func ExampleServer() {
 	reg := notch.NewRegistry()
-	srv := notch.Must(rpcmetrics.NewServer(reg.Scope(), rpcmetrics.ServerConfig{
+	srv := notch.Must(rpcmetrics.NewServer(reg.Scope(), rpcmetrics.Config{
 		System: rpcmetrics.SystemConnect,
-		Procedures: []string{
-			"/acme.users.v1.UserService/GetUser",
-		},
 	}))
 
 	ctx := context.Background()
@@ -38,11 +35,11 @@ func ExampleServer() {
 
 	// Failed call returning a Connect/gRPC error code over HTTP 200.
 	failed := srv.Start("/acme.users.v1.UserService/GetUser")
-	failed.End(ctx, rpcmetrics.CodeNotFound)
+	failed.End(ctx, "not_found")
 
-	// Unrecognized procedure collapsed to _OTHER by the allowlist.
-	unknown := srv.Start("/scanner.Probe/Random")
-	unknown.End(ctx, rpcmetrics.CodeUnimplemented)
+	// Malformed procedure name collapses to _OTHER; PascalCase gRPC codes are normalized.
+	unknown := srv.Start("not-a-procedure")
+	unknown.End(ctx, "Unimplemented")
 
 	printCounts(reg)
 	// Output:

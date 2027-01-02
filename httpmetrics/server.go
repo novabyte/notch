@@ -7,13 +7,11 @@ import (
 	"bufio"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/novabyte/notch"
 )
@@ -21,8 +19,7 @@ import (
 // ServerConfig configures a Server. Buckets, HistogramOptions and whether
 // Exemplars is non-nil are part of the metrics' identity, as options are in
 // package notch: a Server registered again in the same scope needs the same
-// ones. Route, Procedures, Filter and CapturePattern are not part of the
-// metrics' identity.
+// ones. Route is not part of the metrics' identity.
 type ServerConfig struct {
 	// Buckets sets the bucket upper bounds, in seconds, of the latency
 	// histogram. They must increase. Nil uses the OpenTelemetry default
@@ -53,49 +50,20 @@ type ServerConfig struct {
 	// Route returns the bounded http_route label for routers other than
 	// http.ServeMux, such as chi or gorilla/mux. Called once per recorded
 	// request after the handler returns or panics. A non-empty result takes
-	// precedence over Procedures and ServeMux patterns. Must return values
-	// from a bounded set (never raw URL paths) and be safe for concurrent use.
+	// precedence over ServeMux patterns. Must return values from a bounded set
+	// (never raw URL paths) and be safe for concurrent use.
 	Route func(*http.Request) string
-
-	// Procedures is an optional allowlist of RPC procedure paths (such as
-	// "/acme.users.v1.UserService/GetUser" or "acme.users.v1.UserService/GetUser")
-	// for ConnectRPC and gRPC handlers mounted under a service prefix or
-	// ServeHTTP. When Route returns empty and r.URL.Path matches an allowed
-	// procedure, that canonical "/pkg.Service/Method" path becomes http_route;
-	// unmatched paths fall back to the ServeMux pattern so unknown paths cannot
-	// cause cardinality explosion.
-	Procedures []string
-
-	// Filter reports whether a request should be instrumented. When non-nil and
-	// Filter(r) returns false, Wrap calls the next handler directly without
-	// wrapping the ResponseWriter or recording metrics (useful to skip health
-	// checks, readiness probes, or long-lived streams; serve /metrics on a
-	// separate internal listener).
-	Filter func(*http.Request) bool
-
-	// CapturePattern attaches an atomic pattern slot to r.Context() inside Wrap
-	// so RecordPattern(mux) placed inside request-copying middleware such as
-	// http.TimeoutHandler reports the matched ServeMux pattern back to Wrap.
-	// Leave false when wrapping http.ServeMux directly (or using middleware that
-	// preserves ResponseWriter unwrapping) to keep Wrap at 1 allocation per
-	// request.
-	CapturePattern bool
 }
 
 // A Server records metrics about the requests of the handlers it wraps:
 // http_server_request_duration_seconds by method, status code, route and error
 // type, and http_server_active_requests. It's safe for concurrent use.
 type Server struct {
-	scope          *notch.Scope
-	duration       *notch.HistogramVec
-	active         *notch.IntGauge
-	durationMetric string
-	activeMetric   string
-	trace          func(*http.Request) notch.TraceContext
-	route          func(*http.Request) string
-	procedures     map[string]string
-	filter         func(*http.Request) bool
-	capturePattern bool
+	scope    *notch.Scope
+	duration *notch.HistogramVec
+	active   *notch.IntGauge
+	trace    func(*http.Request) notch.TraceContext
+	route    func(*http.Request) string
 }
 
 // NewServer registers the server metrics in scope and returns a Server
@@ -103,24 +71,7 @@ type Server struct {
 // prefix and constant labels returns a Server that records into the same
 // series. Errors wrap notch.ErrInvalid or notch.ErrConflict.
 func NewServer(scope *notch.Scope, cfg ServerConfig) (*Server, error) {
-	var procs map[string]string
-	if len(cfg.Procedures) > 0 {
-		procs = make(map[string]string, len(cfg.Procedures))
-		for _, p := range cfg.Procedures {
-			p = strings.TrimSpace(p)
-			if p == "" {
-				return nil, fmt.Errorf("%w: empty procedure in ServerConfig.Procedures", notch.ErrInvalid)
-			}
-			if p[0] != '/' {
-				p = "/" + p
-			}
-			if strings.Count(p, "/") < 2 || strings.HasSuffix(p, "/") || strings.Contains(p, "//") {
-				return nil, fmt.Errorf("%w: invalid procedure %q", notch.ErrInvalid, p)
-			}
-			procs[p] = p
-		}
-	}
-	duration, active, durName, actName, err := register(
+	duration, active, err := register(
 		scope,
 		"server",
 		[]string{"http_request_method", "http_response_status_code", "http_route", "error_type"},
@@ -132,30 +83,17 @@ func NewServer(scope *notch.Scope, cfg ServerConfig) (*Server, error) {
 		return nil, err
 	}
 	return &Server{
-		scope:          scope,
-		duration:       duration,
-		active:         active,
-		durationMetric: durName,
-		activeMetric:   actName,
-		trace:          cfg.Exemplars,
-		route:          cfg.Route,
-		procedures:     procs,
-		filter:         cfg.Filter,
-		capturePattern: cfg.CapturePattern,
+		scope:    scope,
+		duration: duration,
+		active:   active,
+		trace:    cfg.Exemplars,
+		route:    cfg.Route,
 	}, nil
 }
 
 // Scope returns the scope the Server's metrics were registered in, for binding
 // overload.Signal.In(server.Scope()) on prefixed or tagged servers.
 func (s *Server) Scope() *notch.Scope { return s.scope }
-
-// DurationMetric returns the full registered name of the latency histogram,
-// including any scope prefix.
-func (s *Server) DurationMetric() string { return s.durationMetric }
-
-// ActiveMetric returns the full registered name of the active requests gauge,
-// including any scope prefix.
-func (s *Server) ActiveMetric() string { return s.activeMetric }
 
 // Wrap returns a handler that calls h and records its requests. A nil h is
 // http.DefaultServeMux, as in http.Server.
@@ -172,26 +110,23 @@ func (s *Server) ActiveMetric() string { return s.activeMetric }
 //
 // error_type is "panic" when h panicked (leaving status empty if none was sent
 // before the panic; the panic propagates), the three-digit status code for 5xx
-// (or <100) responses, "canceled" when the request's context ended before any
-// response header was sent (leaving status empty), and empty otherwise.
+// (or <100) responses, "timeout" or "canceled" when the request's context
+// ended before any response header was sent (leaving status empty), and empty
+// otherwise.
 //
-// The route is taken in order from ServerConfig.Route (if non-empty),
-// ServerConfig.Procedures matching r.URL.Path, a pattern recorded by
-// RecordPattern, or the path of the http.ServeMux pattern (r.Pattern, without
-// its method and host). Wrap http.ServeMux directly when possible; if
-// request-copying middleware such as http.TimeoutHandler sits between Wrap and
-// the mux, wrap the mux with RecordPattern and set ServerConfig.CapturePattern
-// to true. Place http.MaxBytesHandler outside Wrap if you want body-limit
-// rejections to avoid modifying the request before Wrap, or pair it with
-// RecordPattern.
+// The route is taken from ServerConfig.Route (if non-empty) or the path of the
+// http.ServeMux pattern (r.Pattern, without its method and host). Wrap
+// http.ServeMux directly when possible; middleware that copies the request
+// (such as http.TimeoutHandler) hides r.Pattern from an outer Wrap unless
+// placed outside Wrap.
 //
 // The http.ResponseWriter h gets keeps the http.Flusher and http.Hijacker
 // of the original, or of the writers its Unwrap methods return, as
 // http.ResponseController finds them, but not its http.Pusher or
 // http.CloseNotifier (use the request's context instead). It's an
 // io.ReaderFrom and an io.StringWriter, and its Unwrap method returns the
-// original. Without CapturePattern, it's allocated once per request (the one
-// allocation of recording it) and must not be used after h returns.
+// original. It's allocated once per request (the one allocation of recording
+// it) and must not be used after h returns.
 func (s *Server) Wrap(h http.Handler) http.Handler {
 	if h == nil {
 		h = http.DefaultServeMux
@@ -204,89 +139,12 @@ type handler struct {
 	next http.Handler
 }
 
-type patternKey struct{}
-
-type patternSlot struct {
-	pattern atomic.Pointer[string]
-}
-
-func storePattern(w http.ResponseWriter, r *http.Request, rt string) {
-	if slot, ok := r.Context().Value(patternKey{}).(*patternSlot); ok {
-		slot.pattern.Store(&rt)
-		return
-	}
-	for cur := w; cur != nil; {
-		if ps, ok := cur.(interface{ setPattern(string) }); ok {
-			ps.setPattern(rt)
-			return
-		}
-		u, ok := cur.(interface{ Unwrap() http.ResponseWriter })
-		if !ok {
-			break
-		}
-		cur = u.Unwrap()
-	}
-}
-
-// RecordPattern wraps mux (an http.ServeMux or handler that populates
-// r.Pattern) so its matched pattern is reported back to an outer Server.Wrap
-// across request-copying middleware such as http.TimeoutHandler.
-//
-// For *http.ServeMux, the pattern is recorded before the handler executes so
-// even a timed-out request under http.TimeoutHandler keeps its route. When the
-// intermediate middleware preserves ResponseWriter unwrapping (such as custom
-// context middleware or http.MaxBytesHandler), RecordPattern works with zero
-// extra context allocations. When the intermediate middleware replaces the
-// ResponseWriter without Unwrap (such as http.TimeoutHandler), also set
-// ServerConfig.CapturePattern to true.
-func RecordPattern(mux http.Handler) http.Handler {
-	if mux == nil {
-		mux = http.DefaultServeMux
-	}
-	if sm, ok := mux.(*http.ServeMux); ok {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if _, pattern := sm.Handler(r); pattern != "" {
-				if rt := patternRoute(r.Method, pattern); rt != "" {
-					storePattern(w, r, rt)
-				}
-			}
-			sm.ServeHTTP(w, r)
-		})
-	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reqMethod := r.Method
-		defer func() {
-			if r.Pattern == "" {
-				return
-			}
-			if rt := patternRoute(reqMethod, r.Pattern); rt != "" {
-				storePattern(w, r, rt)
-			}
-		}()
-		mux.ServeHTTP(w, r)
-	})
-}
-
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s := h.s
-	if s.filter != nil && !s.filter(r) {
-		h.next.ServeHTTP(w, r)
-		return
-	}
 	s.active.Inc()
 	reqMethod := r.Method
-	reqPath := ""
-	if s.procedures != nil && r.URL != nil {
-		reqPath = r.URL.Path
-	}
 	start := since()
 	rw := &responseWriter{w: w}
-	var slot *patternSlot
-	nextReq := r
-	if s.capturePattern {
-		slot = new(patternSlot)
-		nextReq = r.WithContext(context.WithValue(r.Context(), patternKey{}, slot))
-	}
 	panicked := true
 	defer func() {
 		s.active.Dec()
@@ -306,8 +164,8 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		case rw.hijacked:
 			// Hijacked without sending headers: leave status and error_type empty.
-		case nextReq.Context().Err() != nil:
-			if errors.Is(nextReq.Context().Err(), context.DeadlineExceeded) {
+		case r.Context().Err() != nil:
+			if errors.Is(r.Context().Err(), context.DeadlineExceeded) {
 				errType = "timeout"
 			} else {
 				errType = "canceled"
@@ -317,30 +175,19 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		rt := ""
 		if s.route != nil {
-			rt = s.route(nextReq)
+			rt = s.route(r)
 		}
-		if rt == "" && s.procedures != nil {
-			rt = s.procedures[reqPath]
-		}
-		if rt == "" && slot != nil {
-			if p := slot.pattern.Load(); p != nil {
-				rt = *p
-			}
-		}
-		if rt == "" && rw.pattern != "" {
-			rt = rw.pattern
-		}
-		if rt == "" && nextReq.Pattern != "" {
-			rt = patternRoute(reqMethod, nextReq.Pattern)
+		if rt == "" && r.Pattern != "" {
+			rt = patternRoute(reqMethod, r.Pattern)
 		}
 		d := s.duration.With(method(reqMethod), c, rt, errType)
 		if s.trace != nil {
-			d.ObserveWithExemplar(elapsed, s.trace(nextReq))
+			d.ObserveWithExemplar(elapsed, s.trace(r))
 		} else {
 			d.Observe(elapsed)
 		}
 	}()
-	h.next.ServeHTTP(rw.view(), nextReq)
+	h.next.ServeHTTP(rw.view(), r)
 	panicked = false
 }
 
@@ -365,11 +212,6 @@ type responseWriter struct {
 	// code is the final status code once sent, or 0.
 	code     int
 	hijacked bool
-	pattern  string
-}
-
-func (w *responseWriter) setPattern(p string) {
-	w.pattern = p
 }
 
 // view returns w with the http.Flusher and http.Hijacker that

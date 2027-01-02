@@ -42,7 +42,7 @@ func register(
 	buckets []float64,
 	extra []notch.Option,
 	hasExemplars bool,
-) (*notch.HistogramVec, *notch.IntGauge, string, string, error) {
+) (*notch.HistogramVec, *notch.IntGauge, error) {
 	var durationHelp, activeHelp string
 	if side == "server" {
 		durationHelp = "Duration of HTTP server requests, until the handler returned."
@@ -78,13 +78,9 @@ func register(
 		{Kind: link.IntGauge, Name: activeName, Help: activeHelp},
 	})
 	if err != nil {
-		return nil, nil, "", "", err
+		return nil, nil, err
 	}
-	prefix := ""
-	if link.ScopeMeta != nil {
-		prefix, _, _ = link.ScopeMeta(scope)
-	}
-	return ms[0].(*notch.HistogramVec), ms[1].(*notch.IntGauge), prefix + durationName, prefix + activeName, nil
+	return ms[0].(*notch.HistogramVec), ms[1].(*notch.IntGauge), nil
 }
 
 // method returns the label value of a request method: the method if it's

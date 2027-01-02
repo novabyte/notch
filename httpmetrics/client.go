@@ -51,12 +51,9 @@ type ClientConfig struct {
 // error type, and http_client_active_requests. It's safe for concurrent
 // use.
 type Client struct {
-	scope          *notch.Scope
-	duration       *notch.HistogramVec
-	active         *notch.IntGauge
-	durationMetric string
-	activeMetric   string
-	trace          func(*http.Request) notch.TraceContext
+	duration *notch.HistogramVec
+	active   *notch.IntGauge
+	trace    func(*http.Request) notch.TraceContext
 }
 
 // NewClient registers the client metrics in scope and returns a Client
@@ -64,7 +61,7 @@ type Client struct {
 // prefix and constant labels returns a Client that records into the same
 // series. Errors wrap notch.ErrInvalid or notch.ErrConflict.
 func NewClient(scope *notch.Scope, cfg ClientConfig) (*Client, error) {
-	duration, active, durName, actName, err := register(
+	duration, active, err := register(
 		scope,
 		"client",
 		[]string{"http_request_method", "http_response_status_code", "error_type"},
@@ -76,25 +73,11 @@ func NewClient(scope *notch.Scope, cfg ClientConfig) (*Client, error) {
 		return nil, err
 	}
 	return &Client{
-		scope:          scope,
-		duration:       duration,
-		active:         active,
-		durationMetric: durName,
-		activeMetric:   actName,
-		trace:          cfg.Exemplars,
+		duration: duration,
+		active:   active,
+		trace:    cfg.Exemplars,
 	}, nil
 }
-
-// Scope returns the scope the Client's metrics were registered in.
-func (c *Client) Scope() *notch.Scope { return c.scope }
-
-// DurationMetric returns the full registered name of the latency histogram,
-// including any scope prefix.
-func (c *Client) DurationMetric() string { return c.durationMetric }
-
-// ActiveMetric returns the full registered name of the active requests gauge,
-// including any scope prefix.
-func (c *Client) ActiveMetric() string { return c.activeMetric }
 
 // Wrap returns a round tripper that calls rt and records its requests. A
 // nil rt is http.DefaultTransport, as in http.Client.
@@ -170,12 +153,10 @@ func (t *transport) CloseIdleConnections() {
 // ends, or when http.Client.Timeout cancels the request just before its
 // context's deadline expires.
 func errorType(ctx context.Context, err error) string {
-	if ctx != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			err = ctxErr
-		} else if d, ok := ctx.Deadline(); ok && !time.Now().Before(d) {
-			return "timeout"
-		}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		err = ctxErr
+	} else if d, ok := ctx.Deadline(); ok && !time.Now().Before(d) {
+		return "timeout"
 	}
 	switch {
 	case errors.Is(err, context.Canceled):

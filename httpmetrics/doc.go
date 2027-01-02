@@ -39,15 +39,13 @@
 //
 // Methods other than CONNECT, DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT
 // and TRACE are "_OTHER", and status codes are their three digits. A server's
-// route is taken from ServerConfig.Route, ServerConfig.Procedures (for
-// ConnectRPC and gRPC handlers), RecordPattern, or the path of the
-// http.ServeMux pattern that matched the request. A server's error_type is
-// "panic" when the handler panicked, the status code for 5xx (or <100)
-// responses, "canceled" when the request context ended before any response
-// header was sent, and empty otherwise. A client's error_type is empty for a
-// successful response, the status code for 4xx/5xx (or <100) responses, and
-// "timeout", "canceled" or "_OTHER" for requests that failed without a
-// response.
+// route is taken from ServerConfig.Route or the path of the http.ServeMux
+// pattern that matched the request. A server's error_type is "panic" when the
+// handler panicked, the status code for 5xx (or <100) responses, "timeout" or
+// "canceled" when the request context ended before any response header was
+// sent, and empty otherwise. A client's error_type is empty for a successful
+// response, the status code for 4xx/5xx (or <100) responses, and "timeout",
+// "canceled" or "_OTHER" for requests that failed without a response.
 //
 // For ConnectRPC and gRPC services, HTTP middleware alone cannot observe RPC
 // errors sent in HTTP/2 trailers or streaming end-of-stream frames over HTTP
@@ -78,6 +76,5 @@
 // Once a series exists, recording a client request adds no allocations on the
 // hot path (http.Client.Timeout and transport errors themselves may still
 // allocate), and recording a server request allocates only the response writer
-// (1 allocation, unless CapturePattern is enabled), provided Route, Filter and
-// Exemplars do not allocate.
+// (1 allocation), provided Route and Exemplars do not allocate.
 package httpmetrics

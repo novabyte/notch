@@ -11,7 +11,7 @@
 // rpcmetrics with your RPC framework's interceptors using Start and End:
 //
 //	reg := notch.NewRegistry()
-//	srv := notch.Must(rpcmetrics.NewServer(reg.Scope(), rpcmetrics.ServerConfig{
+//	srv := notch.Must(rpcmetrics.NewServer(reg.Scope(), rpcmetrics.Config{
 //		System: rpcmetrics.SystemConnect,
 //	}))
 //
@@ -49,7 +49,7 @@
 //	// 	}()
 //	// 	resp, err := handler(ctx, req)
 //	// 	panicked = false
-//	// 	call.End(ctx, rpcmetrics.GRPCStatusCode(uint32(status.Code(err))))
+//	// 	call.End(ctx, status.Code(err).String())
 //	// 	return resp, err
 //	// }
 //	//
@@ -66,7 +66,7 @@
 //	// 	}()
 //	// 	err := handler(srv, ss)
 //	// 	panicked = false
-//	// 	call.End(ss.Context(), rpcmetrics.GRPCStatusCode(uint32(status.Code(err))))
+//	// 	call.End(ss.Context(), status.Code(err).String())
 //	// 	return err
 //	// }
 //	//
@@ -88,11 +88,9 @@
 // Status codes are normalized to canonical lowercase gRPC/Connect names
 // ("ok", "canceled", "unavailable", etc.) or "_OTHER" for unrecognized values.
 // error_type is empty for "ok", "panic" for Call.EndPanic, and the normalized
-// status code for all other errors.
-//
-// Set Procedures in ServerConfig or ClientConfig to restrict rpc_service and
-// rpc_method to a known allowlist of "/pkg.Service/Method" procedures; unknown
-// procedures are recorded as "_OTHER" to bound series cardinality.
+// status code for all other errors. Malformed procedure names that do not
+// match "/pkg.Service/Method" or "pkg.Service/Method" are recorded with
+// rpc_service="_OTHER" and rpc_method="_OTHER".
 //
 // Recording a call with Start and End does not allocate once the series
 // exists, provided any Exemplars callback does not allocate.

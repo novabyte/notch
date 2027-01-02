@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -45,10 +44,10 @@ func equalLines(t *testing.T, got, want []string) {
 func TestServerAndClient(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		reg := notch.NewRegistry()
-		srv := notch.Must(NewServer(reg.Scope(), ServerConfig{
+		srv := notch.Must(NewServer(reg.Scope(), Config{
 			System: SystemConnect,
 		}))
-		cli := notch.Must(NewClient(reg.Scope().Tagged(notch.Labels{"peer": "users"}), ClientConfig{
+		cli := notch.Must(NewClient(reg.Scope().Tagged(notch.Labels{"peer": "users"}), Config{
 			System: SystemGRPC,
 		}))
 
@@ -59,7 +58,7 @@ func TestServerAndClient(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 		c1.End(t.Context(), CodeOK)
 		// Idempotent End must not double-count or go negative.
-		c1.End(t.Context(), CodeUnavailable)
+		c1.End(t.Context(), codeUnavailable)
 
 		c2 := srv.Start("acme.users.v1.UserService/GetUser")
 		time.Sleep(100 * time.Millisecond)
@@ -70,20 +69,30 @@ func TestServerAndClient(t *testing.T) {
 		c3.EndPanic(t.Context())
 		c3.EndPanic(t.Context())
 
-		// Zero Call is a no-op.
+		// Malformed procedure name collapses to _OTHER.
+		c4 := srv.Start("/not-a-procedure")
+		time.Sleep(100 * time.Millisecond)
+		c4.End(t.Context(), "")
+
+		// Zero Call and nil *Call are no-ops.
 		var zero Call
 		zero.End(t.Context(), CodeOK)
 		zero.EndPanic(t.Context())
+		var nilCall *Call
+		nilCall.End(t.Context(), CodeOK)
+		nilCall.EndPanic(t.Context())
 
 		cc := cli.Start("/acme.users.v1.UserService/GetUser")
 		time.Sleep(100 * time.Millisecond)
-		cc.End(t.Context(), GRPCStatusCode(14))
+		cc.End(t.Context(), "Unavailable")
 
 		equalLines(t, samples(t, reg, "_count", "_sum", "active"), []string{
 			`rpc_client_active_requests{peer="users"} 0`,
 			`rpc_client_duration_seconds_sum{error_type="unavailable",peer="users",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="unavailable",rpc_system="grpc"} 0.1`,
 			`rpc_client_duration_seconds_count{error_type="unavailable",peer="users",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="unavailable",rpc_system="grpc"} 1`,
 			`rpc_server_active_requests 0`,
+			`rpc_server_duration_seconds_sum{error_type="",rpc_method="_OTHER",rpc_service="_OTHER",rpc_status_code="ok",rpc_system="connect_rpc"} 0.1`,
+			`rpc_server_duration_seconds_count{error_type="",rpc_method="_OTHER",rpc_service="_OTHER",rpc_status_code="ok",rpc_system="connect_rpc"} 1`,
 			`rpc_server_duration_seconds_sum{error_type="panic",rpc_method="DeleteUser",rpc_service="acme.users.v1.UserService",rpc_status_code="internal",rpc_system="connect_rpc"} 0.1`,
 			`rpc_server_duration_seconds_count{error_type="panic",rpc_method="DeleteUser",rpc_service="acme.users.v1.UserService",rpc_status_code="internal",rpc_system="connect_rpc"} 1`,
 			`rpc_server_duration_seconds_sum{error_type="not_found",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="not_found",rpc_system="connect_rpc"} 0.1`,
@@ -94,67 +103,45 @@ func TestServerAndClient(t *testing.T) {
 	})
 }
 
-func TestProceduresAllowlist(t *testing.T) {
-	reg := notch.NewRegistry()
-	srv := notch.Must(NewServer(reg.Scope(), ServerConfig{
-		System: SystemConnect,
-		Procedures: []string{
-			"/acme.users.v1.UserService/GetUser",
-			"acme.users.v1.UserService/ListUsers",
-		},
-	}))
-
-	c1 := srv.Start("/acme.users.v1.UserService/GetUser")
-	c1.End(t.Context(), "")
-	c2 := srv.Start("acme.users.v1.UserService/ListUsers")
-	c2.End(t.Context(), CodeOK)
-	c3 := srv.Start("/evil.Scanner/Random12345")
-	c3.End(t.Context(), CodeUnimplemented)
-	c4 := srv.Start("/not-a-procedure")
-	c4.End(t.Context(), CodeNotFound)
-
-	equalLines(t, samples(t, reg, "_count"), []string{
-		`rpc_server_duration_seconds_count{error_type="not_found",rpc_method="_OTHER",rpc_service="_OTHER",rpc_status_code="not_found",rpc_system="connect_rpc"} 1`,
-		`rpc_server_duration_seconds_count{error_type="unimplemented",rpc_method="_OTHER",rpc_service="_OTHER",rpc_status_code="unimplemented",rpc_system="connect_rpc"} 1`,
-		`rpc_server_duration_seconds_count{error_type="",rpc_method="GetUser",rpc_service="acme.users.v1.UserService",rpc_status_code="ok",rpc_system="connect_rpc"} 1`,
-		`rpc_server_duration_seconds_count{error_type="",rpc_method="ListUsers",rpc_service="acme.users.v1.UserService",rpc_status_code="ok",rpc_system="connect_rpc"} 1`,
-	})
-
-	if _, err := NewServer(notch.NewRegistry().Scope(), ServerConfig{Procedures: []string{"bad"}}); !errors.Is(err, notch.ErrInvalid) {
-		t.Errorf("invalid procedure: got %v, want ErrInvalid", err)
-	}
-}
-
-func TestCodes(t *testing.T) {
+func TestNormalizeCode(t *testing.T) {
 	t.Parallel()
-	for i := uint32(0); i <= 16; i++ {
-		name := GRPCStatusCode(i)
-		if name == "" || name == other {
-			t.Errorf("GRPCStatusCode(%d) = %q", i, name)
-		}
-		if got := NormalizeCode(name); got != name {
-			t.Errorf("NormalizeCode(%q) = %q", name, got)
-		}
-		if got := NormalizeCode(strings.ToUpper(name)); got != name {
-			t.Errorf("NormalizeCode(%q) = %q, want %q", strings.ToUpper(name), got, name)
-		}
+	cases := []struct {
+		want   string
+		inputs []string
+	}{
+		{CodeOK, []string{"", "ok", "OK", "Ok"}},
+		{codeCanceled, []string{"canceled", "CANCELED", "Canceled", "CANCELLED", "Cancelled", "cancelled"}},
+		{codeUnknown, []string{"unknown", "UNKNOWN", "Unknown"}},
+		{codeInvalidArgument, []string{"invalid_argument", "INVALID_ARGUMENT", "InvalidArgument"}},
+		{codeDeadlineExceeded, []string{"deadline_exceeded", "DEADLINE_EXCEEDED", "DeadlineExceeded"}},
+		{codeNotFound, []string{"not_found", "NOT_FOUND", "NotFound"}},
+		{codeAlreadyExists, []string{"already_exists", "ALREADY_EXISTS", "AlreadyExists"}},
+		{codePermissionDenied, []string{"permission_denied", "PERMISSION_DENIED", "PermissionDenied"}},
+		{codeResourceExhausted, []string{"resource_exhausted", "RESOURCE_EXHAUSTED", "ResourceExhausted"}},
+		{codeFailedPrecondition, []string{"failed_precondition", "FAILED_PRECONDITION", "FailedPrecondition"}},
+		{codeAborted, []string{"aborted", "ABORTED", "Aborted"}},
+		{codeOutOfRange, []string{"out_of_range", "OUT_OF_RANGE", "OutOfRange"}},
+		{codeUnimplemented, []string{"unimplemented", "UNIMPLEMENTED", "Unimplemented"}},
+		{codeInternal, []string{"internal", "INTERNAL", "Internal"}},
+		{codeUnavailable, []string{"unavailable", "UNAVAILABLE", "Unavailable"}},
+		{codeDataLoss, []string{"data_loss", "DATA_LOSS", "DataLoss"}},
+		{codeUnauthenticated, []string{"unauthenticated", "UNAUTHENTICATED", "Unauthenticated"}},
+		{other, []string{"bogus", "Code(17)", "200"}},
 	}
-	if got := GRPCStatusCode(17); got != other {
-		t.Errorf("GRPCStatusCode(17) = %q, want %q", got, other)
-	}
-	if got := NormalizeCode("cancelled"); got != CodeCanceled {
-		t.Errorf("NormalizeCode(cancelled) = %q, want %q", got, CodeCanceled)
-	}
-	if got := NormalizeCode("bogus"); got != other {
-		t.Errorf("NormalizeCode(bogus) = %q, want %q", got, other)
+	for _, tc := range cases {
+		for _, in := range tc.inputs {
+			if got := normalizeCode(in); got != tc.want {
+				t.Errorf("normalizeCode(%q) = %q, want %q", in, got, tc.want)
+			}
+		}
 	}
 }
 
-func TestRegistrationAndDescriptors(t *testing.T) {
+func TestRegistration(t *testing.T) {
 	reg := notch.NewRegistry()
 	scope := reg.Scope().Sub("api")
 	bounds := []float64{0.1, 1.0}
-	srv := notch.Must(NewServer(scope, ServerConfig{
+	srv := notch.Must(NewServer(scope, Config{
 		System:           SystemGRPC,
 		Buckets:          bounds,
 		HistogramOptions: []notch.Option{notch.WithUnit("bytes")}, // package owns "seconds"
@@ -163,12 +150,6 @@ func TestRegistrationAndDescriptors(t *testing.T) {
 
 	if srv.Scope() != scope {
 		t.Error("Scope() did not return registered scope")
-	}
-	if got := srv.DurationMetric(); got != "api_rpc_server_duration_seconds" {
-		t.Errorf("DurationMetric() = %q", got)
-	}
-	if got := srv.ActiveMetric(); got != "api_rpc_server_active_requests" {
-		t.Errorf("ActiveMetric() = %q", got)
 	}
 
 	c := srv.Start("/pkg.Svc/Call")
@@ -182,15 +163,15 @@ func TestRegistrationAndDescriptors(t *testing.T) {
 	}
 
 	// Idempotent re-registration with same identity succeeds.
-	if _, err := NewServer(scope, ServerConfig{System: SystemGRPC, Buckets: []float64{0.1, 1.0}}); err != nil {
+	if _, err := NewServer(scope, Config{System: SystemGRPC, Buckets: []float64{0.1, 1.0}}); err != nil {
 		t.Errorf("re-registering server: %v", err)
 	}
 	// Decreasing Buckets is invalid.
-	if _, err := NewServer(notch.NewRegistry().Scope(), ServerConfig{Buckets: []float64{2, 1}}); !errors.Is(err, notch.ErrInvalid) {
+	if _, err := NewServer(notch.NewRegistry().Scope(), Config{Buckets: []float64{2, 1}}); !errors.Is(err, notch.ErrInvalid) {
 		t.Errorf("decreasing Buckets: got %v, want ErrInvalid", err)
 	}
 	// Nil scope is invalid.
-	if _, err := NewClient(nil, ClientConfig{}); !errors.Is(err, notch.ErrInvalid) {
+	if _, err := NewClient(nil, Config{}); !errors.Is(err, notch.ErrInvalid) {
 		t.Errorf("nil scope: got %v, want ErrInvalid", err)
 	}
 }
@@ -203,7 +184,7 @@ func (u *unitCollector) Series(*link.Series)   {}
 func TestExemplars(t *testing.T) {
 	type traceKey struct{}
 	reg := notch.NewRegistry()
-	srv := notch.Must(NewServer(reg.Scope(), ServerConfig{
+	srv := notch.Must(NewServer(reg.Scope(), Config{
 		System: SystemConnect,
 		Exemplars: func(ctx context.Context) notch.TraceContext {
 			tc, _ := ctx.Value(traceKey{}).(notch.TraceContext)
@@ -238,11 +219,10 @@ func TestAllocations(t *testing.T) {
 		t.Skip("the race detector changes allocations")
 	}
 	reg := notch.NewRegistry()
-	srv := notch.Must(NewServer(reg.Scope(), ServerConfig{
-		System:     SystemConnect,
-		Procedures: []string{"/acme.users.v1.UserService/GetUser"},
+	srv := notch.Must(NewServer(reg.Scope(), Config{
+		System: SystemConnect,
 	}))
-	cli := notch.Must(NewClient(reg.Scope(), ClientConfig{
+	cli := notch.Must(NewClient(reg.Scope(), Config{
 		System: SystemGRPC,
 	}))
 	ctx := t.Context()
@@ -251,7 +231,7 @@ func TestAllocations(t *testing.T) {
 	c := srv.Start("/acme.users.v1.UserService/GetUser")
 	c.End(ctx, CodeOK)
 	cc := cli.Start("/acme.users.v1.UserService/GetUser")
-	cc.End(ctx, CodeUnavailable)
+	cc.End(ctx, codeUnavailable)
 
 	if n := testing.AllocsPerRun(1000, func() {
 		call := srv.Start("/acme.users.v1.UserService/GetUser")
@@ -261,7 +241,7 @@ func TestAllocations(t *testing.T) {
 	}
 	if n := testing.AllocsPerRun(1000, func() {
 		call := cli.Start("/acme.users.v1.UserService/GetUser")
-		call.End(ctx, CodeUnavailable)
+		call.End(ctx, codeUnavailable)
 	}); n != 0 {
 		t.Errorf("client Start+End: %v allocs/op, want 0", n)
 	}
@@ -269,10 +249,9 @@ func TestAllocations(t *testing.T) {
 	// EndPanic, Exemplars, and NewDiscard must also be 0 allocs/op.
 	exReg := notch.NewRegistry()
 	tc := notch.TraceContext{TraceID: [16]byte{1}, SpanID: [8]byte{2}}
-	exSrv := notch.Must(NewServer(exReg.Scope(), ServerConfig{
-		System:     SystemConnect,
-		Procedures: []string{"/acme.users.v1.UserService/GetUser"},
-		Exemplars:  func(context.Context) notch.TraceContext { return tc },
+	exSrv := notch.Must(NewServer(exReg.Scope(), Config{
+		System:    SystemConnect,
+		Exemplars: func(context.Context) notch.TraceContext { return tc },
 	}))
 	exCall := exSrv.Start("/acme.users.v1.UserService/GetUser")
 	exCall.End(ctx, CodeOK)
@@ -290,19 +269,11 @@ func TestAllocations(t *testing.T) {
 	}); n != 0 {
 		t.Errorf("server Start+EndPanic: %v allocs/op, want 0", n)
 	}
-	discSrv := notch.Must(NewServer(notch.NewDiscard(), ServerConfig{System: SystemGRPC}))
+	discSrv := notch.Must(NewServer(notch.NewDiscard(), Config{System: SystemGRPC}))
 	if n := testing.AllocsPerRun(1000, func() {
 		call := discSrv.Start("/acme.users.v1.UserService/GetUser")
 		call.End(ctx, CodeOK)
 	}); n != 0 {
 		t.Errorf("discard server Start+End: %v allocs/op, want 0", n)
-	}
-}
-
-func TestGRPCStatusCodeHighBitSafe(t *testing.T) {
-	for _, code := range []uint32{17, 1 << 31, math.MaxUint32} {
-		if got := GRPCStatusCode(code); got != other {
-			t.Errorf("GRPCStatusCode(%d) = %q, want %q", code, got, other)
-		}
 	}
 }

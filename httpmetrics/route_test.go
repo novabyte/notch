@@ -11,7 +11,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/novabyte/notch"
 )
@@ -119,116 +118,6 @@ func TestServerRouteFallback(t *testing.T) {
 			})
 		})
 	}
-}
-
-// TestServerProcedures checks bounded RPC procedure matching on ConnectRPC and
-// gRPC handlers mounted under a service prefix or ServeHTTP.
-func TestServerProcedures(t *testing.T) {
-	reg := notch.NewRegistry()
-	s := notch.Must(NewServer(reg.Scope(), ServerConfig{
-		Procedures: []string{
-			"/acme.users.v1.UserService/GetUser",
-			"acme.users.v1.UserService/ListUsers",
-		},
-	}))
-	mux := http.NewServeMux()
-	mux.HandleFunc("/acme.users.v1.UserService/", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-	h := s.Wrap(mux)
-	for _, path := range []string{
-		"/acme.users.v1.UserService/GetUser",
-		"/acme.users.v1.UserService/ListUsers",
-		"/acme.users.v1.UserService/RandomScannerPath",
-	} {
-		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", path, nil))
-	}
-	equalLines(t, samples(t, reg, "_count"), []string{
-		`http_server_request_duration_seconds_count{error_type="",http_request_method="POST",http_response_status_code="200",http_route="/acme.users.v1.UserService/"} 1`,
-		`http_server_request_duration_seconds_count{error_type="",http_request_method="POST",http_response_status_code="200",http_route="/acme.users.v1.UserService/GetUser"} 1`,
-		`http_server_request_duration_seconds_count{error_type="",http_request_method="POST",http_response_status_code="200",http_route="/acme.users.v1.UserService/ListUsers"} 1`,
-	})
-
-	for _, bad := range []string{"", " ", "no-slash", "/trailing/", "//svc/m", "/svc//m"} {
-		if _, err := NewServer(notch.NewRegistry().Scope(), ServerConfig{Procedures: []string{bad}}); !errors.Is(err, notch.ErrInvalid) {
-			t.Errorf("Procedures[%q]: got %v, want ErrInvalid", bad, err)
-		}
-	}
-
-	// Handler returning without writing header on expired deadline records error_type="timeout".
-	timeoutReg := notch.NewRegistry()
-	ts := notch.Must(NewServer(timeoutReg.Scope(), ServerConfig{}))
-	th := ts.Wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-	defer cancel()
-	th.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil).WithContext(ctx))
-	equalLines(t, samples(t, timeoutReg, "_count"), []string{
-		`http_server_request_duration_seconds_count{error_type="timeout",http_request_method="GET",http_response_status_code="",http_route=""} 1`,
-	})
-}
-
-// TestServerFilter checks that Filter skips recording when it returns false.
-func TestServerFilter(t *testing.T) {
-	reg := notch.NewRegistry()
-	s := notch.Must(NewServer(reg.Scope(), ServerConfig{
-		Filter: func(r *http.Request) bool {
-			return r.URL.Path != "/healthz" && r.URL.Path != "/metrics"
-		},
-	}))
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
-	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
-	mux.HandleFunc("GET /users/{id}", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
-	h := s.Wrap(mux)
-	for _, p := range []string{"/healthz", "/metrics", "/users/42"} {
-		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", p, nil))
-	}
-	equalLines(t, samples(t, reg, "_count"), []string{
-		`http_server_request_duration_seconds_count{error_type="",http_request_method="GET",http_response_status_code="200",http_route="/users/{id}"} 1`,
-	})
-}
-
-// TestServerRecordPattern checks that RecordPattern preserves ServeMux patterns
-// across request-copying middleware (both with CapturePattern for
-// http.TimeoutHandler and via ResponseWriter unwrapping for context middleware).
-func TestServerRecordPattern(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /users/{id}", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-	mux.HandleFunc("GET /slow", func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-r.Context().Done():
-		case <-time.After(time.Second):
-		}
-	})
-
-	t.Run("TimeoutHandler", func(t *testing.T) {
-		reg := notch.NewRegistry()
-		s := notch.Must(NewServer(reg.Scope(), ServerConfig{CapturePattern: true}))
-		h := s.Wrap(http.TimeoutHandler(RecordPattern(mux), 30*time.Millisecond, "timeout"))
-		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/users/7", nil))
-		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/slow", nil))
-		equalLines(t, samples(t, reg, "_count"), []string{
-			`http_server_request_duration_seconds_count{error_type="",http_request_method="GET",http_response_status_code="200",http_route="/users/{id}"} 1`,
-			`http_server_request_duration_seconds_count{error_type="503",http_request_method="GET",http_response_status_code="503",http_route="/slow"} 1`,
-		})
-	})
-
-	t.Run("ContextMiddlewareWithoutCapturePattern", func(t *testing.T) {
-		reg := notch.NewRegistry()
-		s := notch.Must(NewServer(reg.Scope(), ServerConfig{}))
-		ctxMW := func(next http.Handler) http.Handler {
-			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), routeKey{}, "val")))
-			})
-		}
-		h := s.Wrap(ctxMW(RecordPattern(mux)))
-		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/users/9", nil))
-		equalLines(t, samples(t, reg, "_count"), []string{
-			`http_server_request_duration_seconds_count{error_type="",http_request_method="GET",http_response_status_code="200",http_route="/users/{id}"} 1`,
-		})
-	})
 }
 
 // TestServerCallbackPanic checks that a panicking Route or

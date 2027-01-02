@@ -761,15 +761,11 @@ func TestRegistration(t *testing.T) {
 		}
 	}
 
-	// Descriptors expose scope and prefixed metric names.
+	// Scope returns the registered scope for overload.Signal.In(server.Scope()).
 	subScope := notch.NewRegistry().Scope().Sub("api")
 	subSrv := notch.Must(NewServer(subScope, ServerConfig{}))
-	if subSrv.Scope() != subScope || subSrv.DurationMetric() != "api_http_server_request_duration_seconds" || subSrv.ActiveMetric() != "api_http_server_active_requests" {
-		t.Errorf("descriptors = (%v, %q, %q)", subSrv.Scope(), subSrv.DurationMetric(), subSrv.ActiveMetric())
-	}
-	subCli := notch.Must(NewClient(subScope, ClientConfig{}))
-	if subCli.Scope() != subScope || subCli.DurationMetric() != "api_http_client_request_duration_seconds" || subCli.ActiveMetric() != "api_http_client_active_requests" {
-		t.Errorf("client descriptors = (%v, %q, %q)", subCli.Scope(), subCli.DurationMetric(), subCli.ActiveMetric())
+	if subSrv.Scope() != subScope {
+		t.Errorf("Scope() = %v, want %v", subSrv.Scope(), subScope)
 	}
 }
 
@@ -923,9 +919,6 @@ func TestServerAllocations(t *testing.T) {
 	reg := notch.NewRegistry()
 	s := notch.Must(NewServer(reg.Scope(), ServerConfig{}))
 	routed := notch.Must(NewServer(reg.Scope(), ServerConfig{Route: contextRoute}))
-	procd := notch.Must(NewServer(reg.Scope(), ServerConfig{Procedures: []string{"/acme.v1.Svc/Call"}}))
-	filtered := notch.Must(NewServer(reg.Scope(), ServerConfig{Filter: func(*http.Request) bool { return true }}))
-	captured := notch.Must(NewServer(reg.Scope(), ServerConfig{CapturePattern: true}))
 	// Exemplars are part of the histogram's identity: they need another
 	// registry.
 	exReg := notch.NewRegistry()
@@ -952,7 +945,6 @@ func TestServerAllocations(t *testing.T) {
 	rreq := withRouteContext(httptest.NewRequest("GET", "/items/1", nil), &routeContext{route: "/items/{id}"})
 	treq := httptest.NewRequest("GET", "/users/1", nil)
 	treq.Header.Set(traceKey, "a")
-	preq := httptest.NewRequest("POST", "/acme.v1.Svc/Call", nil)
 	for _, tc := range []struct {
 		name string
 		h    http.Handler
@@ -962,9 +954,6 @@ func TestServerAllocations(t *testing.T) {
 		{"pattern", s.Wrap(handler), req, 1},
 		{"ReadFrom", s.Wrap(copier), req, 1},
 		{"WithRoute", routed.Wrap(handler), rreq, 1},
-		{"Procedures", procd.Wrap(handler), preq, 1},
-		{"Filter", filtered.Wrap(handler), req, 1},
-		{"CapturePattern", captured.Wrap(handler), req, 4},
 		{"WithExemplars", exemplared.Wrap(handler), treq, 1},
 		{"NewDiscard", discarded.Wrap(handler), req, 1},
 	} {
@@ -1085,7 +1074,7 @@ func BenchmarkServer(b *testing.B) {
 
 // TestServerMethodCapturedPreHandler checks that mutating r.Method inside a
 // handler does not alter the recorded incoming request method, and checks
-// server error_type for 5xx and canceled requests.
+// server error_type for 5xx, canceled, and timed-out requests.
 func TestServerMethodCapturedPreHandler(t *testing.T) {
 	reg := notch.NewRegistry()
 	s := notch.Must(NewServer(reg.Scope(), ServerConfig{}))
@@ -1094,8 +1083,8 @@ func TestServerMethodCapturedPreHandler(t *testing.T) {
 		switch r.URL.Path {
 		case "/500":
 			w.WriteHeader(http.StatusInternalServerError)
-		case "/cancel":
-			// Context already canceled before headers.
+		case "/cancel", "/timeout":
+			// Context already canceled or expired before headers.
 		default:
 			w.WriteHeader(http.StatusOK)
 		}
@@ -1105,9 +1094,13 @@ func TestServerMethodCapturedPreHandler(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, "PUT", "/cancel", nil))
+	tctx, tcancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer tcancel()
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(tctx, "PATCH", "/timeout", nil))
 
 	equalLines(t, samples(t, reg, "_count"), []string{
 		`http_server_request_duration_seconds_count{error_type="500",http_request_method="GET",http_response_status_code="500",http_route=""} 1`,
+		`http_server_request_duration_seconds_count{error_type="timeout",http_request_method="PATCH",http_response_status_code="",http_route=""} 1`,
 		`http_server_request_duration_seconds_count{error_type="",http_request_method="POST",http_response_status_code="200",http_route=""} 1`,
 		`http_server_request_duration_seconds_count{error_type="canceled",http_request_method="PUT",http_response_status_code="",http_route=""} 1`,
 	})
